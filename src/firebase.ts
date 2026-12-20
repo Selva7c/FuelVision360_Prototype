@@ -1,0 +1,151 @@
+import { initializeApp, type FirebaseApp } from 'firebase/app';
+import { getAuth, type Auth } from 'firebase/auth';
+import { doc, getDocFromServer, getFirestore, type Firestore } from 'firebase/firestore';
+import appletConfig from '../firebase-applet-config.json';
+
+export const BOOTSTRAPPED_SUPER_ADMIN_EMAIL = 'kumar.selva.c@gmail.com';
+export const DEFAULT_STATION_ID = 'station-main';
+
+interface ResolvedFirebaseConfig {
+  apiKey: string;
+  authDomain: string;
+  projectId: string;
+  storageBucket: string;
+  messagingSenderId: string;
+  appId: string;
+  firestoreDatabaseId?: string;
+}
+
+const resolvedConfig: ResolvedFirebaseConfig = {
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || appletConfig.apiKey || '',
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || appletConfig.authDomain || '',
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || appletConfig.projectId || '',
+  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || appletConfig.storageBucket || '',
+  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || appletConfig.messagingSenderId || '',
+  appId: import.meta.env.VITE_FIREBASE_APP_ID || appletConfig.appId || '',
+  firestoreDatabaseId: import.meta.env.VITE_FIREBASE_DATABASE_ID || appletConfig.firestoreDatabaseId || '',
+};
+
+export const isFirebaseConfigured = Boolean(
+  resolvedConfig.apiKey &&
+  resolvedConfig.projectId &&
+  resolvedConfig.appId &&
+  resolvedConfig.projectId !== 'remixed-project-id'
+);
+
+export const firebaseProjectId = resolvedConfig.projectId;
+export const firestoreDatabaseId = resolvedConfig.firestoreDatabaseId || '(default)';
+
+let app: FirebaseApp | null = null;
+let dbInstance: Firestore | null = null;
+let authInstance: Auth | null = null;
+
+if (isFirebaseConfigured) {
+  app = initializeApp({
+    apiKey: resolvedConfig.apiKey,
+    authDomain: resolvedConfig.authDomain,
+    projectId: resolvedConfig.projectId,
+    storageBucket: resolvedConfig.storageBucket,
+    messagingSenderId: resolvedConfig.messagingSenderId,
+    appId: resolvedConfig.appId,
+  });
+  dbInstance = resolvedConfig.firestoreDatabaseId
+    ? getFirestore(app, resolvedConfig.firestoreDatabaseId)
+    : getFirestore(app);
+  authInstance = getAuth(app);
+}
+
+export const db = dbInstance as Firestore;
+export const auth = authInstance as Auth;
+
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth?.currentUser?.uid,
+      email: auth?.currentUser?.email,
+      emailVerified: auth?.currentUser?.emailVerified,
+      isAnonymous: auth?.currentUser?.isAnonymous,
+      tenantId: auth?.currentUser?.tenantId,
+      providerInfo:
+        auth?.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
+    },
+    operationType,
+    path,
+  };
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
+
+export function parseFriendlyError(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  try {
+    const parsed = JSON.parse(raw) as Partial<FirestoreErrorInfo>;
+    if (parsed.error) {
+      if (parsed.error.includes('Missing or insufficient permissions')) {
+        return `Permission denied on ${parsed.path || 'Firestore'} (${parsed.operationType || 'operation'}). Ensure your account is verified and has the required role.`;
+      }
+      if (parsed.error.includes('Quota exceeded')) {
+        return `Firestore daily quota exceeded. Quota resets at midnight Pacific. Database: https://console.firebase.google.com/project/${firebaseProjectId}/firestore/databases/${firestoreDatabaseId}/data?openUpgradeDialog=true`;
+      }
+      return parsed.error;
+    }
+  } catch {
+    // Plain error message
+  }
+  return raw;
+}
+
+export async function testConnection(): Promise<{ ok: boolean; offline: boolean }> {
+  if (!isFirebaseConfigured || !dbInstance) {
+    return { ok: false, offline: true };
+  }
+  try {
+    await getDocFromServer(doc(dbInstance, 'test', 'connection'));
+    return { ok: true, offline: false };
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.');
+      return { ok: false, offline: true };
+    }
+    // Permission denied on test/connection confirms live server connectivity.
+    return { ok: true, offline: false };
+  }
+}
+
+if (isFirebaseConfigured) {
+  void testConnection();
+}

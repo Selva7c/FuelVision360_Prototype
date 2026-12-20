@@ -1,0 +1,814 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Core Primitives
+    // -------------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidStationId(sid) {
+      return sid is string && sid.size() >= 1 && sid.size() <= 64 && sid.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDate(d) {
+      return d is string && d.size() == 10 && d.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isNonNegNum(n) {
+      return (n is int || n is float) && n >= 0;
+    }
+
+    function isAnyNum(n) {
+      return n is int || n is float;
+    }
+
+    function isOptString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerified() && request.auth.token.email == 'kumar.selva.c@gmail.com';
+    }
+
+    function userDocPath() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+
+    function hasUserDoc() {
+      return isVerified() && exists(userDocPath());
+    }
+
+    function userDoc() {
+      return get(userDocPath()).data;
+    }
+
+    function isSuperAdmin() {
+      return isBootstrappedAdmin() || (
+        hasUserDoc() &&
+        userDoc().active == true &&
+        userDoc().role == 'super_admin'
+      );
+    }
+
+    function isStaff() {
+      return isBootstrappedAdmin() || (
+        hasUserDoc() &&
+        userDoc().active == true &&
+        userDoc().role in ['super_admin', 'operator']
+      );
+    }
+
+    function staffStationId() {
+      return hasUserDoc() ? userDoc().stationId : 'station-main';
+    }
+
+    function matchesStaffStation(sid) {
+      return isBootstrappedAdmin() ? sid == 'station-main' : sid == staffStationId();
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Validation Blueprints (Create & Update)
+    // -------------------------------------------------------------------------
+    function isValidStation(data) {
+      return data.keys().hasAll(['stationId', 'name', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly([
+          'stationId', 'name', 'address', 'phone', 'email',
+          'businessDetails', 'oilCompany', 'dealerCode', 'updatedAt', 'updatedBy'
+        ])
+        && isValidStationId(data.stationId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && isOptString(data, 'address', 300)
+        && isOptString(data, 'phone', 40)
+        && isOptString(data, 'email', 120)
+        && isOptString(data, 'businessDetails', 300)
+        && isOptString(data, 'oilCompany', 80)
+        && isOptString(data, 'dealerCode', 64)
+        && data.updatedAt == request.time
+        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'stationId', 'displayName', 'email', 'role', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'stationId', 'displayName', 'email', 'role', 'active', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId && data.uid.size() <= 128
+        && isValidStationId(data.stationId)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 150
+        && data.role in ['super_admin', 'operator']
+        && data.active is bool
+        && data.updatedAt == request.time;
+    }
+
+    function isValidModulesMap(m) {
+      return m is map
+        && m.keys().hasAll(['dashboard', 'retail', 'collections', 'cashDenominations', 'expenses', 'dailySummary', 'reports', 'lubricants'])
+        && m.keys().hasOnly(['dashboard', 'retail', 'collections', 'cashDenominations', 'expenses', 'dailySummary', 'reports', 'lubricants'])
+        && m.dashboard is bool
+        && m.retail is bool
+        && m.collections is bool
+        && m.cashDenominations is bool
+        && m.expenses is bool
+        && m.dailySummary is bool
+        && m.reports is bool
+        && m.lubricants is bool;
+    }
+
+    function isValidStationConfig(data) {
+      return data.keys().hasAll(['stationId', 'modules', 'currency', 'currencySymbol', 'dateFormat', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly([
+          'stationId', 'modules', 'currency', 'currencySymbol', 'dateFormat',
+          'reportFooterNote', 'allowOperatorEditDrafts', 'requireClosingRemarks',
+          'updatedAt', 'updatedBy'
+        ])
+        && isValidStationId(data.stationId)
+        && isValidModulesMap(data.modules)
+        && data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 10
+        && data.currencySymbol is string && data.currencySymbol.size() >= 1 && data.currencySymbol.size() <= 6
+        && data.dateFormat is string && data.dateFormat.size() >= 1 && data.dateFormat.size() <= 20
+        && isOptString(data, 'reportFooterNote', 250)
+        && (!('allowOperatorEditDrafts' in data) || data.allowOperatorEditDrafts is bool)
+        && (!('requireClosingRemarks' in data) || data.requireClosingRemarks is bool)
+        && data.updatedAt == request.time
+        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128;
+    }
+
+    function isValidFuelProduct(data) {
+      return data.keys().hasAll(['stationId', 'code', 'name', 'unit', 'currentRate', 'active', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly(['stationId', 'code', 'name', 'unit', 'currentRate', 'active', 'updatedAt', 'updatedBy'])
+        && isValidStationId(data.stationId)
+        && data.code in ['MS', 'HSD']
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 20
+        && isNonNegNum(data.currentRate)
+        && data.active is bool
+        && data.updatedAt == request.time
+        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128;
+    }
+
+    function isValidFuelRateHistory(data) {
+      return data.keys().hasAll(['stationId', 'productId', 'productCode', 'rate', 'effectiveDate', 'createdAt', 'createdBy'])
+        && data.keys().hasOnly(['stationId', 'productId', 'productCode', 'rate', 'effectiveDate', 'remarks', 'createdAt', 'createdBy'])
+        && isValidStationId(data.stationId)
+        && isValidId(data.productId)
+        && data.productCode in ['MS', 'HSD']
+        && isNonNegNum(data.rate)
+        && isValidDate(data.effectiveDate)
+        && isOptString(data, 'remarks', 200)
+        && data.createdAt == request.time
+        && data.createdBy is string && data.createdBy == request.auth.uid && data.createdBy.size() <= 128;
+    }
+
+    function isValidDispenser(data) {
+      return data.keys().hasAll(['stationId', 'code', 'name', 'active', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly(['stationId', 'code', 'name', 'active', 'updatedAt', 'updatedBy'])
+        && isValidStationId(data.stationId)
+        && data.code is string && data.code.size() >= 1 && data.code.size() <= 32
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.active is bool
+        && data.updatedAt == request.time
+        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128;
+    }
+
+    function isValidNozzle(data) {
+      return data.keys().hasAll(['stationId', 'dispenserId', 'dispenserName', 'nozzleNumber', 'productCode', 'active', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly(['stationId', 'dispenserId', 'dispenserName', 'nozzleNumber', 'productCode', 'active', 'updatedAt', 'updatedBy'])
+        && isValidStationId(data.stationId)
+        && isValidId(data.dispenserId)
+        && data.dispenserName is string && data.dispenserName.size() >= 1 && data.dispenserName.size() <= 80
+        && data.nozzleNumber is string && data.nozzleNumber.size() >= 1 && data.nozzleNumber.size() <= 32
+        && data.productCode in ['MS', 'HSD']
+        && data.active is bool
+        && data.updatedAt == request.time
+        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128;
+    }
+
+    function isValidShift(data) {
+      return data.keys().hasAll(['stationId', 'name', 'startTime', 'endTime', 'active', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly(['stationId', 'name', 'startTime', 'endTime', 'active', 'updatedAt', 'updatedBy'])
+        && isValidStationId(data.stationId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 60
+        && data.startTime is string && data.startTime.size() >= 1 && data.startTime.size() <= 10
+        && data.endTime is string && data.endTime.size() >= 1 && data.endTime.size() <= 10
+        && data.active is bool
+        && data.updatedAt == request.time
+        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128;
+    }
+
+    function isValidPaymentMode(data) {
+      return data.keys().hasAll(['stationId', 'name', 'category', 'requiresReference', 'trackBankSettlement', 'active', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly(['stationId', 'name', 'category', 'requiresReference', 'trackBankSettlement', 'active', 'updatedAt', 'updatedBy'])
+        && isValidStationId(data.stationId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 60
+        && data.category in ['cash', 'digital', 'credit']
+        && data.requiresReference is bool
+        && data.trackBankSettlement is bool
+        && data.active is bool
+        && data.updatedAt == request.time
+        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128;
+    }
+
+    function isValidExpenseCategory(data) {
+      return data.keys().hasAll(['stationId', 'name', 'active', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly(['stationId', 'name', 'description', 'active', 'updatedAt', 'updatedBy'])
+        && isValidStationId(data.stationId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && isOptString(data, 'description', 200)
+        && data.active is bool
+        && data.updatedAt == request.time
+        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128;
+    }
+
+    function isValidRetailTransaction(data) {
+      return data.keys().hasAll([
+          'stationId', 'businessDate', 'shiftId', 'shiftName', 'operatorName', 'status',
+          'totalMsLitres', 'totalMsAmount', 'totalHsdLitres', 'totalHsdAmount',
+          'totalLitres', 'totalAmount', 'readingCount',
+          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'stationId', 'businessDate', 'shiftId', 'shiftName', 'operatorName', 'status',
+          'totalMsLitres', 'totalMsAmount', 'totalHsdLitres', 'totalHsdAmount',
+          'totalLitres', 'totalAmount', 'readingCount', 'remarks',
+          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && isValidStationId(data.stationId)
+        && isValidDate(data.businessDate)
+        && isValidId(data.shiftId)
+        && data.shiftName is string && data.shiftName.size() >= 1 && data.shiftName.size() <= 80
+        && data.operatorName is string && data.operatorName.size() <= 100
+        && data.status in ['draft', 'submitted', 'approved']
+        && isNonNegNum(data.totalMsLitres)
+        && isNonNegNum(data.totalMsAmount)
+        && isNonNegNum(data.totalHsdLitres)
+        && isNonNegNum(data.totalHsdAmount)
+        && isNonNegNum(data.totalLitres)
+        && isNonNegNum(data.totalAmount)
+        && isNonNegNum(data.readingCount)
+        && isOptString(data, 'remarks', 300)
+        && data.createdBy is string && data.createdBy.size() <= 128
+        && data.updatedAt == request.time
+        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128;
+    }
+
+    function isValidRetailNozzleReading(data) {
+      return data.keys().hasAll([
+          'stationId', 'transactionId', 'businessDate', 'shiftId', 'dispenserId', 'dispenserName',
+          'nozzleId', 'nozzleNumber', 'productCode', 'openingReading', 'closingReading', 'testingQty',
+          'netLitres', 'sellingRate', 'salesAmount', 'status',
+          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'stationId', 'transactionId', 'businessDate', 'shiftId', 'dispenserId', 'dispenserName',
+          'nozzleId', 'nozzleNumber', 'productCode', 'openingReading', 'closingReading', 'testingQty',
+          'netLitres', 'sellingRate', 'salesAmount', 'status',
+          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && isValidStationId(data.stationId)
+        && isValidId(data.transactionId)
+        && isValidDate(data.businessDate)
+        && isValidId(data.shiftId)
+        && isValidId(data.dispenserId)
+        && data.dispenserName is string && data.dispenserName.size() >= 1 && data.dispenserName.size() <= 80
+        && isValidId(data.nozzleId)
+        && data.nozzleNumber is string && data.nozzleNumber.size() >= 1 && data.nozzleNumber.size() <= 32
+        && data.productCode in ['MS', 'HSD']
+        && isNonNegNum(data.openingReading)
+        && isNonNegNum(data.closingReading)
+        && data.closingReading >= data.openingReading
+        && isNonNegNum(data.testingQty)
+        && data.testingQty <= (data.closingReading - data.openingReading)
+        && isNonNegNum(data.netLitres)
+        && isNonNegNum(data.sellingRate)
+        && isNonNegNum(data.salesAmount)
+        && data.status in ['draft', 'submitted', 'approved']
+        && data.createdBy is string && data.createdBy.size() <= 128
+        && data.updatedAt == request.time
+        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128;
+    }
+
+    function isValidCollectionEntry(data) {
+      return data.keys().hasAll([
+          'stationId', 'businessDate', 'paymentModeId', 'paymentModeName', 'modeCategory',
+          'amount', 'settlementStatus', 'status',
+          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'stationId', 'businessDate', 'paymentModeId', 'paymentModeName', 'modeCategory',
+          'amount', 'referenceNumber', 'settlementStatus', 'bankSettlementRef', 'remarks', 'status',
+          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && isValidStationId(data.stationId)
+        && isValidDate(data.businessDate)
+        && isValidId(data.paymentModeId)
+        && data.paymentModeName is string && data.paymentModeName.size() >= 1 && data.paymentModeName.size() <= 60
+        && data.modeCategory in ['cash', 'digital', 'credit']
+        && isNonNegNum(data.amount)
+        && isOptString(data, 'referenceNumber', 100)
+        && data.settlementStatus in ['na', 'pending', 'settled']
+        && isOptString(data, 'bankSettlementRef', 100)
+        && isOptString(data, 'remarks', 300)
+        && data.status in ['active', 'locked']
+        && data.createdBy is string && data.createdBy.size() <= 128
+        && data.updatedAt == request.time
+        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128;
+    }
+
+    function isValidDenomCounts(c) {
+      return c is map
+        && c.keys().hasAll(['d500', 'd200', 'd100', 'd50', 'd20', 'd10', 'd5', 'd2', 'd1'])
+        && c.keys().hasOnly(['d500', 'd200', 'd100', 'd50', 'd20', 'd10', 'd5', 'd2', 'd1'])
+        && c.d500 is int && c.d500 >= 0
+        && c.d200 is int && c.d200 >= 0
+        && c.d100 is int && c.d100 >= 0
+        && c.d50 is int && c.d50 >= 0
+        && c.d20 is int && c.d20 >= 0
+        && c.d10 is int && c.d10 >= 0
+        && c.d5 is int && c.d5 >= 0
+        && c.d2 is int && c.d2 >= 0
+        && c.d1 is int && c.d1 >= 0;
+    }
+
+    function isValidCashDenomination(data) {
+      return data.keys().hasAll([
+          'stationId', 'businessDate', 'counts', 'physicalCashTotal', 'expectedCashSnapshot',
+          'differenceSnapshot', 'status', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'stationId', 'businessDate', 'counts', 'physicalCashTotal', 'expectedCashSnapshot',
+          'differenceSnapshot', 'remarks', 'status', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && isValidStationId(data.stationId)
+        && isValidDate(data.businessDate)
+        && isValidDenomCounts(data.counts)
+        && isNonNegNum(data.physicalCashTotal)
+        && isAnyNum(data.expectedCashSnapshot)
+        && isAnyNum(data.differenceSnapshot)
+        && isOptString(data, 'remarks', 300)
+        && data.status in ['draft', 'submitted']
+        && data.createdBy is string && data.createdBy.size() <= 128
+        && data.updatedAt == request.time
+        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128;
+    }
+
+    function isValidExpenseEntry(data) {
+      return data.keys().hasAll([
+          'stationId', 'businessDate', 'categoryId', 'categoryName', 'description', 'amount',
+          'paymentModeId', 'paymentModeName', 'modeCategory', 'status',
+          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'stationId', 'businessDate', 'categoryId', 'categoryName', 'description', 'amount',
+          'paymentModeId', 'paymentModeName', 'modeCategory', 'vendorName', 'billNumber', 'remarks', 'status',
+          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && isValidStationId(data.stationId)
+        && isValidDate(data.businessDate)
+        && isValidId(data.categoryId)
+        && data.categoryName is string && data.categoryName.size() >= 1 && data.categoryName.size() <= 80
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 200
+        && isNonNegNum(data.amount)
+        && isValidId(data.paymentModeId)
+        && data.paymentModeName is string && data.paymentModeName.size() >= 1 && data.paymentModeName.size() <= 60
+        && data.modeCategory in ['cash', 'digital', 'credit']
+        && isOptString(data, 'vendorName', 120)
+        && isOptString(data, 'billNumber', 80)
+        && isOptString(data, 'remarks', 300)
+        && data.status in ['active', 'locked']
+        && data.createdBy is string && data.createdBy.size() <= 128
+        && data.updatedAt == request.time
+        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128;
+    }
+
+    function isValidDailyClosing(data) {
+      return data.keys().hasAll([
+          'stationId', 'businessDate', 'status', 'msLitres', 'msAmount', 'hsdLitres', 'hsdAmount',
+          'totalFuelSales', 'cashCollections', 'digitalCollections', 'creditSales', 'totalCollections',
+          'totalExpenses', 'expectedCash', 'actualCash', 'cashDifference',
+          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'stationId', 'businessDate', 'status', 'msLitres', 'msAmount', 'hsdLitres', 'hsdAmount',
+          'totalFuelSales', 'cashCollections', 'digitalCollections', 'creditSales', 'totalCollections',
+          'totalExpenses', 'expectedCash', 'actualCash', 'cashDifference', 'remarks',
+          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && isValidStationId(data.stationId)
+        && isValidDate(data.businessDate)
+        && data.status in ['open', 'closed', 'verified']
+        && isNonNegNum(data.msLitres)
+        && isNonNegNum(data.msAmount)
+        && isNonNegNum(data.hsdLitres)
+        && isNonNegNum(data.hsdAmount)
+        && isNonNegNum(data.totalFuelSales)
+        && isNonNegNum(data.cashCollections)
+        && isNonNegNum(data.digitalCollections)
+        && isNonNegNum(data.creditSales)
+        && isNonNegNum(data.totalCollections)
+        && isNonNegNum(data.totalExpenses)
+        && isAnyNum(data.expectedCash)
+        && isNonNegNum(data.actualCash)
+        && isAnyNum(data.cashDifference)
+        && isOptString(data, 'remarks', 400)
+        && data.createdBy is string && data.createdBy.size() <= 128
+        && data.updatedAt == request.time
+        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['stationId', 'action', 'entityType', 'entityId', 'summary', 'actorUid', 'actorName', 'createdAt'])
+        && data.keys().hasOnly(['stationId', 'action', 'entityType', 'entityId', 'businessDate', 'summary', 'actorUid', 'actorName', 'createdAt'])
+        && isValidStationId(data.stationId)
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 60
+        && data.entityType is string && data.entityType.size() >= 1 && data.entityType.size() <= 60
+        && data.entityId is string && data.entityId.size() >= 1 && data.entityId.size() <= 128
+        && isOptString(data, 'businessDate', 10)
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 300
+        && data.actorUid is string && data.actorUid == request.auth.uid && data.actorUid.size() <= 128
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 100
+        && data.createdAt == request.time;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection Rules
+    // -------------------------------------------------------------------------
+
+    // 1. Users (PII isolated to self or Super Admin)
+    match /users/{userId} {
+      allow get: if isVerified() && isValidId(userId) && (request.auth.uid == userId || isSuperAdmin());
+      allow list: if isSuperAdmin() && existing().stationId == 'station-main';
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && (
+          isSuperAdmin() ||
+          (request.auth.uid == userId && incoming().role == 'operator' && incoming().active == true && incoming().stationId == 'station-main')
+        );
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && (
+          (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'role', 'active', 'stationId', 'updatedAt'])) ||
+          (request.auth.uid == userId && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
+        );
+      allow delete: if isSuperAdmin() && isValidId(userId) && userId != request.auth.uid;
+    }
+
+    // 2. Station Master (Super Admin writes, Staff reads)
+    match /stations/{stationId} {
+      allow get: if isStaff() && isValidId(stationId) && matchesStaffStation(stationId);
+      allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      allow create: if isSuperAdmin() && isValidId(stationId) && incoming().stationId == stationId && isValidStation(incoming());
+      allow update: if isSuperAdmin()
+        && isValidId(stationId)
+        && isValidStation(incoming())
+        && incoming().stationId == existing().stationId
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'address', 'phone', 'email', 'businessDetails', 'oilCompany', 'dealerCode', 'updatedAt', 'updatedBy'
+        ]);
+      allow delete: if false;
+    }
+
+    // 3. Station Config (Modules & General Settings — Super Admin writes, Staff reads)
+    match /stationConfig/{stationId} {
+      allow get: if isStaff() && isValidId(stationId) && matchesStaffStation(stationId);
+      allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      allow create: if isSuperAdmin() && isValidId(stationId) && incoming().stationId == stationId && isValidStationConfig(incoming());
+      allow update: if isSuperAdmin()
+        && isValidId(stationId)
+        && isValidStationConfig(incoming())
+        && incoming().stationId == existing().stationId
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'modules', 'currency', 'currencySymbol', 'dateFormat',
+          'reportFooterNote', 'allowOperatorEditDrafts', 'requireClosingRemarks',
+          'updatedAt', 'updatedBy'
+        ]);
+      allow delete: if false;
+    }
+
+    // 4. Fuel Products (Super Admin writes, Staff reads)
+    match /fuelProducts/{productId} {
+      allow get: if isStaff() && isValidId(productId) && (resource == null || matchesStaffStation(existing().stationId));
+      allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      allow create: if isSuperAdmin() && isValidId(productId) && isValidFuelProduct(incoming()) && matchesStaffStation(incoming().stationId);
+      allow update: if isSuperAdmin()
+        && isValidId(productId)
+        && isValidFuelProduct(incoming())
+        && incoming().stationId == existing().stationId
+        && incoming().code == existing().code
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'unit', 'currentRate', 'active', 'updatedAt', 'updatedBy']);
+      allow delete: if false;
+    }
+
+    // 5. Fuel Rate History (Append-only by Super Admin, Staff reads)
+    match /fuelRateHistory/{rateId} {
+      allow get: if isStaff() && isValidId(rateId) && (resource == null || matchesStaffStation(existing().stationId));
+      allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      allow create: if isSuperAdmin()
+        && isValidId(rateId)
+        && isValidFuelRateHistory(incoming())
+        && matchesStaffStation(incoming().stationId)
+        && existsAfter(/databases/$(database)/documents/fuelProducts/$(incoming().productId));
+      allow update, delete: if false;
+    }
+
+    // 6. Dispensers (Super Admin writes, Staff reads)
+    match /dispensers/{dispenserId} {
+      allow get: if isStaff() && isValidId(dispenserId) && (resource == null || matchesStaffStation(existing().stationId));
+      allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      allow create: if isSuperAdmin() && isValidId(dispenserId) && isValidDispenser(incoming()) && matchesStaffStation(incoming().stationId);
+      allow update: if isSuperAdmin()
+        && isValidId(dispenserId)
+        && isValidDispenser(incoming())
+        && incoming().stationId == existing().stationId
+        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'active', 'updatedAt', 'updatedBy']);
+      allow delete: if false;
+    }
+
+    // 7. Nozzles (Super Admin writes, Staff reads)
+    match /nozzles/{nozzleId} {
+      allow get: if isStaff() && isValidId(nozzleId) && (resource == null || matchesStaffStation(existing().stationId));
+      allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      allow create: if isSuperAdmin()
+        && isValidId(nozzleId)
+        && isValidNozzle(incoming())
+        && matchesStaffStation(incoming().stationId)
+        && existsAfter(/databases/$(database)/documents/dispensers/$(incoming().dispenserId));
+      allow update: if isSuperAdmin()
+        && isValidId(nozzleId)
+        && isValidNozzle(incoming())
+        && incoming().stationId == existing().stationId
+        && incoming().diff(existing()).affectedKeys().hasOnly(['dispenserId', 'dispenserName', 'nozzleNumber', 'productCode', 'active', 'updatedAt', 'updatedBy']);
+      allow delete: if false;
+    }
+
+    // 8. Shifts (Super Admin writes, Staff reads)
+    match /shifts/{shiftId} {
+      allow get: if isStaff() && isValidId(shiftId) && (resource == null || matchesStaffStation(existing().stationId));
+      allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      allow create: if isSuperAdmin() && isValidId(shiftId) && isValidShift(incoming()) && matchesStaffStation(incoming().stationId);
+      allow update: if isSuperAdmin()
+        && isValidId(shiftId)
+        && isValidShift(incoming())
+        && incoming().stationId == existing().stationId
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'startTime', 'endTime', 'active', 'updatedAt', 'updatedBy']);
+      allow delete: if false;
+    }
+
+    // 9. Payment Modes (Super Admin writes, Staff reads)
+    match /paymentModes/{modeId} {
+      allow get: if isStaff() && isValidId(modeId) && (resource == null || matchesStaffStation(existing().stationId));
+      allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      allow create: if isSuperAdmin() && isValidId(modeId) && isValidPaymentMode(incoming()) && matchesStaffStation(incoming().stationId);
+      allow update: if isSuperAdmin()
+        && isValidId(modeId)
+        && isValidPaymentMode(incoming())
+        && incoming().stationId == existing().stationId
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'category', 'requiresReference', 'trackBankSettlement', 'active', 'updatedAt', 'updatedBy']);
+      allow delete: if false;
+    }
+
+    // 10. Expense Categories (Super Admin writes, Staff reads)
+    match /expenseCategories/{categoryId} {
+      allow get: if isStaff() && isValidId(categoryId) && (resource == null || matchesStaffStation(existing().stationId));
+      allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      allow create: if isSuperAdmin() && isValidId(categoryId) && isValidExpenseCategory(incoming()) && matchesStaffStation(incoming().stationId);
+      allow update: if isSuperAdmin()
+        && isValidId(categoryId)
+        && isValidExpenseCategory(incoming())
+        && incoming().stationId == existing().stationId
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'active', 'updatedAt', 'updatedBy']);
+      allow delete: if false;
+    }
+
+    // 11. Retail Transactions (Staff draft/submit; submitted/approved locked to Super Admin)
+    match /retailTransactions/{txId} {
+      allow get: if isStaff() && isValidId(txId) && (resource == null || matchesStaffStation(existing().stationId));
+      allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      allow create: if isStaff()
+        && isValidId(txId)
+        && isValidRetailTransaction(incoming())
+        && matchesStaffStation(incoming().stationId)
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && (isSuperAdmin() || incoming().status in ['draft', 'submitted']);
+      allow update: if isStaff()
+        && isValidId(txId)
+        && isValidRetailTransaction(incoming())
+        && incoming().stationId == existing().stationId
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdBy == existing().createdBy
+        && (
+          (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'shiftId', 'shiftName', 'operatorName', 'status',
+            'totalMsLitres', 'totalMsAmount', 'totalHsdLitres', 'totalHsdAmount',
+            'totalLitres', 'totalAmount', 'readingCount', 'remarks', 'updatedAt', 'updatedBy'
+          ])) ||
+          (existing().status == 'draft' && incoming().status in ['draft', 'submitted'] && incoming().diff(existing()).affectedKeys().hasOnly([
+            'shiftId', 'shiftName', 'operatorName', 'status',
+            'totalMsLitres', 'totalMsAmount', 'totalHsdLitres', 'totalHsdAmount',
+            'totalLitres', 'totalAmount', 'readingCount', 'remarks', 'updatedAt', 'updatedBy'
+          ]))
+        );
+      allow delete: if isValidId(txId) && matchesStaffStation(existing().stationId) && (
+        isSuperAdmin() || (isStaff() && existing().status == 'draft')
+      );
+    }
+
+    // 12. Retail Nozzle Readings (Staff draft/submit; submitted/approved locked to Super Admin)
+    match /retailNozzleReadings/{readingId} {
+      allow get: if isStaff() && isValidId(readingId) && (resource == null || matchesStaffStation(existing().stationId));
+      allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      allow create: if isStaff()
+        && isValidId(readingId)
+        && isValidRetailNozzleReading(incoming())
+        && matchesStaffStation(incoming().stationId)
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/retailTransactions/$(incoming().transactionId))
+        && (isSuperAdmin() || incoming().status in ['draft', 'submitted']);
+      allow update: if isStaff()
+        && isValidId(readingId)
+        && isValidRetailNozzleReading(incoming())
+        && incoming().stationId == existing().stationId
+        && incoming().transactionId == existing().transactionId
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdBy == existing().createdBy
+        && (
+          (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'openingReading', 'closingReading', 'testingQty', 'netLitres', 'sellingRate', 'salesAmount', 'status', 'updatedAt', 'updatedBy'
+          ])) ||
+          (existing().status == 'draft' && incoming().status in ['draft', 'submitted'] && incoming().diff(existing()).affectedKeys().hasOnly([
+            'openingReading', 'closingReading', 'testingQty', 'netLitres', 'sellingRate', 'salesAmount', 'status', 'updatedAt', 'updatedBy'
+          ]))
+        );
+      allow delete: if isValidId(readingId) && matchesStaffStation(existing().stationId) && (
+        isSuperAdmin() || (isStaff() && existing().status == 'draft')
+      );
+    }
+
+    // 13. Collections (Staff active CRUD; locked restricted to Super Admin)
+    match /collections/{collectionId} {
+      allow get: if isStaff() && isValidId(collectionId) && (resource == null || matchesStaffStation(existing().stationId));
+      allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      allow create: if isStaff()
+        && isValidId(collectionId)
+        && isValidCollectionEntry(incoming())
+        && matchesStaffStation(incoming().stationId)
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && (isSuperAdmin() || incoming().status == 'active');
+      allow update: if isStaff()
+        && isValidId(collectionId)
+        && isValidCollectionEntry(incoming())
+        && incoming().stationId == existing().stationId
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdBy == existing().createdBy
+        && (
+          (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'paymentModeId', 'paymentModeName', 'modeCategory', 'amount',
+            'referenceNumber', 'settlementStatus', 'bankSettlementRef', 'remarks', 'status', 'updatedAt', 'updatedBy'
+          ])) ||
+          (existing().status == 'active' && incoming().status == 'active' && incoming().diff(existing()).affectedKeys().hasOnly([
+            'paymentModeId', 'paymentModeName', 'modeCategory', 'amount',
+            'referenceNumber', 'settlementStatus', 'bankSettlementRef', 'remarks', 'updatedAt', 'updatedBy'
+          ]))
+        );
+      allow delete: if isValidId(collectionId) && matchesStaffStation(existing().stationId) && (
+        isSuperAdmin() || (isStaff() && existing().status == 'active')
+      );
+    }
+
+    // 14. Cash Denominations (Staff draft/submit; submitted locked to Super Admin)
+    match /cashDenominations/{denomDocId} {
+      allow get: if isStaff() && isValidId(denomDocId) && (resource == null || matchesStaffStation(existing().stationId));
+      allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      allow create: if isStaff()
+        && isValidId(denomDocId)
+        && isValidCashDenomination(incoming())
+        && matchesStaffStation(incoming().stationId)
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if isStaff()
+        && isValidId(denomDocId)
+        && isValidCashDenomination(incoming())
+        && incoming().stationId == existing().stationId
+        && incoming().businessDate == existing().businessDate
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdBy == existing().createdBy
+        && (
+          (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'counts', 'physicalCashTotal', 'expectedCashSnapshot', 'differenceSnapshot', 'remarks', 'status', 'updatedAt', 'updatedBy'
+          ])) ||
+          (existing().status == 'draft' && incoming().status in ['draft', 'submitted'] && incoming().diff(existing()).affectedKeys().hasOnly([
+            'counts', 'physicalCashTotal', 'expectedCashSnapshot', 'differenceSnapshot', 'remarks', 'status', 'updatedAt', 'updatedBy'
+          ]))
+        );
+      allow delete: if isSuperAdmin() && isValidId(denomDocId) && matchesStaffStation(existing().stationId);
+    }
+
+    // 15. Expenses (Staff active CRUD; locked restricted to Super Admin)
+    match /expenses/{expenseId} {
+      allow get: if isStaff() && isValidId(expenseId) && (resource == null || matchesStaffStation(existing().stationId));
+      allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      allow create: if isStaff()
+        && isValidId(expenseId)
+        && isValidExpenseEntry(incoming())
+        && matchesStaffStation(incoming().stationId)
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && (isSuperAdmin() || incoming().status == 'active');
+      allow update: if isStaff()
+        && isValidId(expenseId)
+        && isValidExpenseEntry(incoming())
+        && incoming().stationId == existing().stationId
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdBy == existing().createdBy
+        && (
+          (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'categoryId', 'categoryName', 'description', 'amount',
+            'paymentModeId', 'paymentModeName', 'modeCategory',
+            'vendorName', 'billNumber', 'remarks', 'status', 'updatedAt', 'updatedBy'
+          ])) ||
+          (existing().status == 'active' && incoming().status == 'active' && incoming().diff(existing()).affectedKeys().hasOnly([
+            'categoryId', 'categoryName', 'description', 'amount',
+            'paymentModeId', 'paymentModeName', 'modeCategory',
+            'vendorName', 'billNumber', 'remarks', 'updatedAt', 'updatedBy'
+          ]))
+        );
+      allow delete: if isValidId(expenseId) && matchesStaffStation(existing().stationId) && (
+        isSuperAdmin() || (isStaff() && existing().status == 'active')
+      );
+    }
+
+    // 16. Daily Closings (Staff open/close; closed/verified locked to Super Admin)
+    match /dailyClosings/{closingId} {
+      allow get: if isStaff() && isValidId(closingId) && (resource == null || matchesStaffStation(existing().stationId));
+      allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      allow create: if isStaff()
+        && isValidId(closingId)
+        && isValidDailyClosing(incoming())
+        && matchesStaffStation(incoming().stationId)
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && (isSuperAdmin() || incoming().status in ['open', 'closed']);
+      allow update: if isStaff()
+        && isValidId(closingId)
+        && isValidDailyClosing(incoming())
+        && incoming().stationId == existing().stationId
+        && incoming().businessDate == existing().businessDate
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdBy == existing().createdBy
+        && (
+          (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'msLitres', 'msAmount', 'hsdLitres', 'hsdAmount', 'totalFuelSales',
+            'cashCollections', 'digitalCollections', 'creditSales', 'totalCollections',
+            'totalExpenses', 'expectedCash', 'actualCash', 'cashDifference', 'remarks', 'updatedAt', 'updatedBy'
+          ])) ||
+          (existing().status == 'open' && incoming().status in ['open', 'closed'] && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'msLitres', 'msAmount', 'hsdLitres', 'hsdAmount', 'totalFuelSales',
+            'cashCollections', 'digitalCollections', 'creditSales', 'totalCollections',
+            'totalExpenses', 'expectedCash', 'actualCash', 'cashDifference', 'remarks', 'updatedAt', 'updatedBy'
+          ]))
+        );
+      allow delete: if false;
+    }
+
+    // 17. Audit Logs (Append-only for Staff; no updates or deletes)
+    match /auditLogs/{logId} {
+      allow get: if isStaff() && isValidId(logId) && (resource == null || matchesStaffStation(existing().stationId));
+      allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      allow create: if isStaff()
+        && isValidId(logId)
+        && isValidAuditLog(incoming())
+        && matchesStaffStation(incoming().stationId);
+      allow update, delete: if false;
+    }
+  }
+}

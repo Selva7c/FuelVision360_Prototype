@@ -1,0 +1,6 @@
+{
+  "name": "FuelVision 360",
+  "description": "Petrol pump daily operations, nozzle sales, payment collections, cash denominations, expenses, reconciliation, and audit reporting powered by Firebase.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
