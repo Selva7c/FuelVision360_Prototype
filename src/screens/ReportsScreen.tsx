@@ -198,35 +198,39 @@ export const ReportsScreen: React.FC<ReportsScreenProps> = ({
     () =>
       readings
         .filter((r) => r.businessDate >= startDate && r.businessDate <= endDate)
-        .sort((a, b) => a.businessDate.localeCompare(b.businessDate) || a.nozzleNumber.localeCompare(b.nozzleNumber)),
+        .sort(
+          (a, b) =>
+            String(a.businessDate ?? '').localeCompare(String(b.businessDate ?? '')) ||
+            String(a.nozzleNumber ?? '').localeCompare(String(b.nozzleNumber ?? ''))
+        ),
     [readings, startDate, endDate]
   );
   const periodExpenses = useMemo(
     () =>
       expenses
         .filter((e) => e.businessDate >= startDate && e.businessDate <= endDate)
-        .sort((a, b) => a.businessDate.localeCompare(b.businessDate)),
+        .sort((a, b) => String(a.businessDate ?? '').localeCompare(String(b.businessDate ?? ''))),
     [expenses, startDate, endDate]
   );
   const periodDenominations = useMemo(
     () =>
       denominations
         .filter((d) => d.businessDate >= startDate && d.businessDate <= endDate)
-        .sort((a, b) => a.businessDate.localeCompare(b.businessDate)),
+        .sort((a, b) => String(a.businessDate ?? '').localeCompare(String(b.businessDate ?? ''))),
     [denominations, startDate, endDate]
   );
   const periodDips = useMemo(
     () =>
       tankDips
         .filter((d) => d.businessDate >= startDate && d.businessDate <= endDate)
-        .sort((a, b) => a.businessDate.localeCompare(b.businessDate)),
+        .sort((a, b) => String(a.businessDate ?? '').localeCompare(String(b.businessDate ?? ''))),
     [tankDips, startDate, endDate]
   );
   const periodReceipts = useMemo(
     () =>
       tankerReceipts
         .filter((r) => r.businessDate >= startDate && r.businessDate <= endDate)
-        .sort((a, b) => a.businessDate.localeCompare(b.businessDate)),
+        .sort((a, b) => String(a.businessDate ?? '').localeCompare(String(b.businessDate ?? ''))),
     [tankerReceipts, startDate, endDate]
   );
   const customerBalances = useMemo(

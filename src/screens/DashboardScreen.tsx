@@ -12,26 +12,44 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { ArrowRight, Fuel, Receipt, Wallet } from 'lucide-react';
+import { ArrowRight, BookOpen, Database, Fuel, Receipt, Wallet } from 'lucide-react';
 import type {
   AppScreenId,
   CashDenomination,
   CollectionEntry,
+  CreditCustomer,
+  CreditLedgerEntry,
   DailyClosing,
   ExpenseEntry,
+  FuelTank,
   ModuleConfig,
   RetailNozzleReading,
   RetailTransaction,
+  StockAdjustment,
+  TankDip,
+  TankerReceipt,
 } from '../types/models';
-import { buildDailySummary } from '../utils/calculations';
+import {
+  buildDailySummary,
+  calculateCustomerBalancesFromLedger,
+  calculateTankBookAndVariance,
+  DEFAULT_PETTY_CASH_FLOAT,
+} from '../utils/calculations';
 import { formatDateDDMMYYYY, formatINR, formatIndianNumber, roundTo } from '../utils/formatting';
 
 interface DashboardScreenProps {
   businessDate: string;
   modules: ModuleConfig;
+  pettyCashFloat?: number;
+  tanks?: FuelTank[];
+  creditCustomers?: CreditCustomer[];
   transactions: RetailTransaction[];
   readings: RetailNozzleReading[];
+  tankerReceipts?: TankerReceipt[];
+  tankDips?: TankDip[];
+  stockAdjustments?: StockAdjustment[];
   collections: CollectionEntry[];
+  creditLedger?: CreditLedgerEntry[];
   expenses: ExpenseEntry[];
   denominations: CashDenomination[];
   closings: DailyClosing[];
@@ -43,9 +61,16 @@ const MODE_COLORS = ['#0f172a', '#0284c7', '#059669', '#d97706', '#64748b'];
 export const DashboardScreen: React.FC<DashboardScreenProps> = ({
   businessDate,
   modules,
+  pettyCashFloat = DEFAULT_PETTY_CASH_FLOAT,
+  tanks = [],
+  creditCustomers = [],
   transactions,
   readings,
+  tankerReceipts = [],
+  tankDips = [],
+  stockAdjustments = [],
   collections,
+  creditLedger = [],
   expenses,
   denominations,
   closings,
@@ -57,11 +82,45 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
       transactions: transactions.filter((t) => t.businessDate === businessDate),
       readings: readings.filter((r) => r.businessDate === businessDate),
       collections: collections.filter((c) => c.businessDate === businessDate),
+      creditLedger: creditLedger.filter((c) => c.businessDate === businessDate),
       expenses: expenses.filter((e) => e.businessDate === businessDate),
       denomination: denominations.find((d) => d.businessDate === businessDate) ?? null,
       closing: closings.find((c) => c.businessDate === businessDate) ?? null,
+      pettyCashFloat,
     });
-  }, [businessDate, transactions, readings, collections, expenses, denominations, closings]);
+  }, [businessDate, transactions, readings, collections, creditLedger, expenses, denominations, closings, pettyCashFloat]);
+
+  const tankBookOverview = useMemo(() => {
+    const activeTanks = tanks.filter((t) => t.active !== false);
+    let msBook = 0;
+    let hsdBook = 0;
+    let dipLoggedToday = false;
+    for (const tank of activeTanks) {
+      const calc = calculateTankBookAndVariance({
+        tank,
+        businessDate,
+        tankerReceipts,
+        readings,
+        stockAdjustments,
+        tankDips,
+        totalTanksForProduct: activeTanks.filter((t) => t.productCode === tank.productCode).length,
+      });
+      if (tank.productCode === 'MS') msBook = roundTo(msBook + calc.closingBookStock, 2);
+      else hsdBook = roundTo(hsdBook + calc.closingBookStock, 2);
+      if (calc.physicalDipLitres !== null) dipLoggedToday = true;
+    }
+    return { activeCount: activeTanks.length, msBook, hsdBook, dipLoggedToday };
+  }, [tanks, tankerReceipts, readings, stockAdjustments, tankDips, businessDate]);
+
+  const creditOverview = useMemo(() => {
+    const balances = calculateCustomerBalancesFromLedger(creditCustomers, creditLedger, businessDate);
+    const totalOutstanding = roundTo(
+      balances.reduce((acc, b) => acc + Math.max(0, b.outstandingBalance), 0),
+      2
+    );
+    const activeWithBalance = balances.filter((b) => b.outstandingBalance > 0.01).length;
+    return { totalOutstanding, activeWithBalance, totalCustomers: balances.length };
+  }, [creditCustomers, creditLedger, businessDate]);
 
   // Chart 1: MS vs HSD for selected date
   const msVsHsdData = useMemo(
@@ -95,6 +154,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
   const recentDailySales = useMemo(() => {
     const byDate = new Map<string, { date: string; ms: number; hsd: number; total: number }>();
     for (const r of readings) {
+      if (!r.businessDate) continue;
       const existing = byDate.get(r.businessDate) ?? {
         date: r.businessDate,
         ms: 0,
@@ -107,7 +167,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
       byDate.set(r.businessDate, existing);
     }
     return Array.from(byDate.values())
-      .sort((a, b) => a.date.localeCompare(b.date))
+      .sort((a, b) => String(a.date ?? '').localeCompare(String(b.date ?? '')))
       .slice(-10)
       .map((d) => ({
         label: formatDateDDMMYYYY(d.date).slice(0, 5),
@@ -229,7 +289,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
             {formatINR(daySummary.expenses.totalExpenses)}
           </div>
           <div className="mt-1 font-num text-xs text-slate-500">
-            Cash: {formatINR(daySummary.expenses.cashExpenses)}
+            Cash Drawer: {formatINR(daySummary.expenses.cashExpenses)}
           </div>
         </div>
       </div>
@@ -242,16 +302,18 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
             {formatINR(daySummary.collections.cashTotal)}
           </div>
           <div className="mt-1 text-xs text-slate-500 font-num">
-            Expected Cash: {formatINR(daySummary.expectedCashInHand)}
+            Expected: {formatINR(daySummary.expectedCashInHand)}
           </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-lg p-4">
-          <div className="text-xs font-medium text-slate-500">Paytm / UPI Collections</div>
+          <div className="text-xs font-medium text-slate-500">Paytm / UPI / Bank</div>
           <div className="mt-1 font-num text-lg font-bold text-slate-900">
             {formatINR(daySummary.collections.paytmUpiTotal)}
           </div>
-          <div className="mt-1 text-xs text-slate-500">Digital wallet &amp; QR payments</div>
+          <div className="mt-1 text-xs text-slate-500 font-num">
+            Pending Settlement: {formatINR(daySummary.collections.pendingBankSettlementTotal)}
+          </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-lg p-4">
@@ -263,11 +325,70 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
         </div>
 
         <div className="bg-white border border-slate-200 rounded-lg p-4">
-          <div className="text-xs font-medium text-amber-700">Credit Sales (Receivables)</div>
+          <div className="text-xs font-medium text-amber-700">Today&apos;s Credit Sales</div>
           <div className="mt-1 font-num text-lg font-bold text-slate-900">
             {formatINR(daySummary.collections.creditReceivablesTotal)}
           </div>
-          <div className="mt-1 text-xs text-slate-500">Fleet / customer receivables</div>
+          <div className="mt-1 text-xs text-slate-500 font-num">
+            Credit Receipts Today: {formatINR(daySummary.creditCollectionsReceived)}
+          </div>
+        </div>
+      </div>
+
+      {/* Fuel Stock & Customer Credit Operational Strip */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className="bg-white border border-slate-200 rounded-lg p-4 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-1.5 text-xs font-medium text-slate-500">
+              <Database className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+              Fuel Stock Book Position ({tankBookOverview.activeCount} active tanks)
+            </div>
+            <div className="mt-1 font-num text-base font-bold text-slate-900">
+              MS: {formatIndianNumber(tankBookOverview.msBook, 2)} L &nbsp; HSD:{' '}
+              {formatIndianNumber(tankBookOverview.hsdBook, 2)} L
+            </div>
+            <div className="mt-1 text-xs text-slate-500">
+              {tankBookOverview.dipLoggedToday
+                ? `Physical dip logged for ${formatDateDDMMYYYY(businessDate)}.`
+                : 'No tank dip reading logged for this date yet.'}
+            </div>
+          </div>
+          {modules.tankStock !== false && (
+            <button
+              type="button"
+              onClick={() => onNavigate('tankStock')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 whitespace-nowrap"
+            >
+              Tank Stock &amp; Dip
+              <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          )}
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-lg p-4 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-1.5 text-xs font-medium text-slate-500">
+              <BookOpen className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+              Total Outstanding Customer Credit
+            </div>
+            <div className="mt-1 font-num text-base font-bold text-slate-900">
+              {formatINR(creditOverview.totalOutstanding)}
+            </div>
+            <div className="mt-1 text-xs text-slate-500 font-num">
+              {creditOverview.activeWithBalance} active party(ies) with balance out of{' '}
+              {creditOverview.totalCustomers}
+            </div>
+          </div>
+          {modules.creditLedger !== false && (
+            <button
+              type="button"
+              onClick={() => onNavigate('creditLedger')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 whitespace-nowrap"
+            >
+              Credit Ledger
+              <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          )}
         </div>
       </div>
 

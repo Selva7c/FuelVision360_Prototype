@@ -8,13 +8,14 @@ import {
   updateProfile,
   type User,
 } from 'firebase/auth';
-import { AlertCircle, CheckCircle2, Fuel, KeyRound, Mail, ShieldCheck } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Fuel, KeyRound, Mail, Moon, ShieldCheck, Sun } from 'lucide-react';
 import {
   auth,
   BOOTSTRAPPED_SUPER_ADMIN_EMAIL,
   firebaseProjectId,
   isFirebaseConfigured,
 } from '../firebase';
+import { useTheme } from './AppShell';
 
 interface LoginScreenProps {
   unverifiedUser: User | null;
@@ -27,6 +28,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   onReloadAuthUser,
   onSignOut,
 }) => {
+  const { theme, toggleTheme } = useTheme();
   const [mode, setMode] = useState<'signin' | 'register'>('signin');
   const [displayName, setDisplayName] = useState('');
   const [email, setEmail] = useState('');
@@ -256,13 +258,34 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           <span className="font-display text-base font-bold tracking-tight">FuelVision 360</span>
         </div>
         <div className="w-full max-w-md bg-white border border-slate-200 rounded-lg p-6 sm:p-8">
-          <div className="mb-6">
-            <h2 className="font-display text-xl font-bold text-slate-900">
-              {mode === 'signin' ? 'Staff Sign In' : 'Create Staff Account'}
-            </h2>
-            <p className="mt-1 text-sm text-slate-600">
-              Sign in with Firebase Authentication to access station operations.
-            </p>
+          <div className="mb-6 flex items-start justify-between gap-3">
+            <div>
+              <h2 className="font-display text-xl font-bold text-slate-900">
+                {mode === 'signin' ? 'Staff Sign In' : 'Create Staff Account'}
+              </h2>
+              <p className="mt-1 text-sm text-slate-600">
+                Sign in with Firebase Authentication to access station operations.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={toggleTheme}
+              title={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+              aria-label={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+              className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors"
+            >
+              {theme === 'dark' ? (
+                <>
+                  <Sun className="w-3.5 h-3.5 text-amber-500" aria-hidden="true" />
+                  <span>Light</span>
+                </>
+              ) : (
+                <>
+                  <Moon className="w-3.5 h-3.5 text-slate-600" aria-hidden="true" />
+                  <span>Dark</span>
+                </>
+              )}
+            </button>
           </div>
 
           <button

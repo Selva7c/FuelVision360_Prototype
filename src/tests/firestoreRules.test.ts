@@ -352,3 +352,65 @@ test('Firestore Rules: Digital collections must start PENDING, UTR registry is c
   );
   await assertFails(deleteDoc(doc(saDb, 'auditLogs', 'aud_1')));
 });
+
+test('Bootstrap: Initialize Station Master Data succeeds with legacy data present and never overwrites existing records', async () => {
+  const { initializeDefaultStationMasterData } = await import('../services/firestoreService');
+
+  // Simulate legacy records left by an earlier prototype version (no `stations` doc yet)
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await setDoc(doc(db, 'fuelRateHistory', 'rate_init_ms'), {
+      stationId: STATION_ID,
+      productId: 'prod_ms',
+      productCode: 'MS',
+      rate: 101.5,
+      effectiveDate: '2026-12-01',
+      createdAt: serverTimestamp(),
+      createdBy: 'legacy_uid',
+    });
+    await setDoc(doc(db, 'reportConfigurations', `${STATION_ID}_daily_sales`), {
+      reportId: 'daily_sales',
+      stationId: STATION_ID,
+      reportName: 'Daily Sales Report',
+      configVersion: 3,
+    });
+  });
+
+  // Bootstrapped Super Admin (verified Google account) — no users/{uid} doc required
+  const bootstrapDb = testEnv
+    .authenticatedContext('kumar_uid', { email: 'kumar.selva.c@gmail.com', email_verified: true })
+    .firestore();
+
+  await assertSucceeds(
+    initializeDefaultStationMasterData(
+      'kumar_uid',
+      'Selva Kumar',
+      STATION_ID,
+      'super_admin',
+      bootstrapDb as unknown as Parameters<typeof initializeDefaultStationMasterData>[4]
+    )
+  );
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    const station = await getDoc(doc(db, 'stations', STATION_ID));
+    if (!station.exists()) throw new Error('stations doc was not created');
+    const legacyRate = await getDoc(doc(db, 'fuelRateHistory', 'rate_init_ms'));
+    if (legacyRate.data()?.rate !== 101.5) throw new Error('legacy fuel rate history was overwritten');
+    const legacyCfg = await getDoc(doc(db, 'reportConfigurations', `${STATION_ID}_daily_sales`));
+    if (legacyCfg.data()?.configVersion !== 3) throw new Error('existing report configuration was overwritten');
+    const tank = await getDoc(doc(db, 'tanks', 'tank_ms_1'));
+    if (!tank.exists()) throw new Error('missing master tank was not created');
+  });
+
+  // Running again is idempotent (all docs exist -> only an audit record is written)
+  await assertSucceeds(
+    initializeDefaultStationMasterData(
+      'kumar_uid',
+      'Selva Kumar',
+      STATION_ID,
+      'super_admin',
+      bootstrapDb as unknown as Parameters<typeof initializeDefaultStationMasterData>[4]
+    )
+  );
+});

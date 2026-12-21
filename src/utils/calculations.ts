@@ -252,7 +252,7 @@ export function findPriorApprovedOpeningReading(params: {
       const parentApproved = approvedTxMap.has(r.transactionId);
       return parentApproved || r.status === 'approved' || r.locked === true;
     })
-    .sort((a, b) => b.businessDate.localeCompare(a.businessDate) || b.closingReading - a.closingReading);
+    .sort((a, b) => String(b.businessDate ?? '').localeCompare(String(a.businessDate ?? '')) || b.closingReading - a.closingReading);
 
   if (eligible.length === 0) {
     return { suggestedOpening: 0 };
@@ -275,8 +275,8 @@ export function resolveEffectiveRate(
   fallbackCurrentRate: number
 ): number {
   const matching = rateHistory
-    .filter((r) => r.productCode === productCode && r.effectiveDate <= businessDate)
-    .sort((a, b) => b.effectiveDate.localeCompare(a.effectiveDate));
+    .filter((r) => r.productCode === productCode && String(r.effectiveDate ?? '') <= businessDate)
+    .sort((a, b) => String(b.effectiveDate ?? '').localeCompare(String(a.effectiveDate ?? '')));
   if (matching.length > 0) {
     return roundTo(matching[0].rate, 2);
   }

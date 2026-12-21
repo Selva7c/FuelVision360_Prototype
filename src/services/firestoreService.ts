@@ -207,6 +207,10 @@ export async function updateUserRoleAndStatus(
 // ---------------------------------------------------------------------------
 // Shared Staff Management (Section 3) — Shared `staff` Collection
 // ---------------------------------------------------------------------------
+function safeCompare(a?: string | null, b?: string | null): number {
+  return String(a ?? '').localeCompare(String(b ?? ''));
+}
+
 export function subscribeToStationStaff(
   stationId: string,
   onUpdate: (staff: StaffMember[]) => void,
@@ -218,14 +222,21 @@ export function subscribeToStationStaff(
     (snap) => {
       const list = snap.docs
         .map((d) => {
-          const raw = d.data() as StaffMember & { role: string };
+          const raw = d.data() as Partial<StaffMember> & { role?: string; name?: string; displayName?: string; code?: string };
+          const staffName = String(raw.staffName || raw.name || raw.displayName || d.id);
           return {
             ...raw,
             staffId: raw.staffId || d.id,
+            stationId: raw.stationId || stationId,
+            staffName,
+            normalizedStaffName: raw.normalizedStaffName || normalizeIdentifier(staffName),
+            staffCode: String(raw.staffCode || raw.code || d.id.slice(0, 12).toUpperCase()),
+            phone: String(raw.phone || ''),
+            isActive: raw.isActive ?? true,
             role: normalizeRole(raw.role),
-          };
+          } as StaffMember;
         })
-        .sort((a, b) => a.staffName.localeCompare(b.staffName));
+        .sort((a, b) => safeCompare(a.staffName, b.staffName));
       onUpdate(list);
     },
     (err) => {
@@ -507,16 +518,26 @@ export async function initializeDefaultStationMasterData(
   actorUid: string,
   actorName: string,
   stationId = DEFAULT_STATION_ID,
-  actorRole: UserRole = 'super_admin'
+  actorRole: UserRole = 'super_admin',
+  firestoreDb: typeof db = db
 ): Promise<void> {
   if (!hasPermission(actorRole, 'referenceLoader.execute')) {
     throw new AuthorizationError('Only Super Admin can execute initial station setup or reference data loaders.');
   }
   const today = getTodayISO();
-  const batch = writeBatch(db);
+  // Non-destructive collector: writes are queued first, then ONLY documents that do not
+  // already exist are created. Existing station/master/rate/report documents (including
+  // legacy data from earlier prototype versions) are never overwritten, which also keeps
+  // immutable collections such as fuelRateHistory compliant with Firestore Security Rules.
+  const pendingWrites: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [];
+  const batch = {
+    set(ref: ReturnType<typeof doc>, data: Record<string, unknown>) {
+      pendingWrites.push({ ref, data });
+    },
+  };
   const now = serverTimestamp();
 
-  batch.set(doc(db, 'stations', stationId), {
+  batch.set(doc(firestoreDb, 'stations', stationId), {
     stationId,
     name: 'DURAI ENERGY FUELS',
     address: 'NH Main Highway, Tamil Nadu, India',
@@ -530,7 +551,7 @@ export async function initializeDefaultStationMasterData(
     updatedBy: actorUid,
   });
 
-  batch.set(doc(db, 'stationConfig', stationId), {
+  batch.set(doc(firestoreDb, 'stationConfig', stationId), {
     stationId,
     modules: { ...DEFAULT_MODULE_CONFIG },
     currency: 'INR',
@@ -546,7 +567,7 @@ export async function initializeDefaultStationMasterData(
     updatedBy: actorUid,
   });
 
-  batch.set(doc(db, 'fuelProducts', 'prod_ms'), {
+  batch.set(doc(firestoreDb, 'fuelProducts', 'prod_ms'), {
     stationId,
     code: 'MS',
     name: 'Motor Spirit (Petrol)',
@@ -556,7 +577,7 @@ export async function initializeDefaultStationMasterData(
     updatedAt: now,
     updatedBy: actorUid,
   });
-  batch.set(doc(db, 'fuelProducts', 'prod_hsd'), {
+  batch.set(doc(firestoreDb, 'fuelProducts', 'prod_hsd'), {
     stationId,
     code: 'HSD',
     name: 'High Speed Diesel',
@@ -567,7 +588,7 @@ export async function initializeDefaultStationMasterData(
     updatedBy: actorUid,
   });
 
-  batch.set(doc(db, 'fuelRateHistory', 'rate_init_ms'), {
+  batch.set(doc(firestoreDb, 'fuelRateHistory', 'rate_init_ms'), {
     stationId,
     productId: 'prod_ms',
     productCode: 'MS',
@@ -577,7 +598,7 @@ export async function initializeDefaultStationMasterData(
     createdAt: now,
     createdBy: actorUid,
   });
-  batch.set(doc(db, 'fuelRateHistory', 'rate_init_hsd'), {
+  batch.set(doc(firestoreDb, 'fuelRateHistory', 'rate_init_hsd'), {
     stationId,
     productId: 'prod_hsd',
     productCode: 'HSD',
@@ -588,7 +609,7 @@ export async function initializeDefaultStationMasterData(
     createdBy: actorUid,
   });
 
-  batch.set(doc(db, 'dispensers', 'disp_1'), {
+  batch.set(doc(firestoreDb, 'dispensers', 'disp_1'), {
     stationId,
     code: 'DU-01',
     name: 'Dispenser Island 1',
@@ -596,7 +617,7 @@ export async function initializeDefaultStationMasterData(
     updatedAt: now,
     updatedBy: actorUid,
   });
-  batch.set(doc(db, 'dispensers', 'disp_2'), {
+  batch.set(doc(firestoreDb, 'dispensers', 'disp_2'), {
     stationId,
     code: 'DU-02',
     name: 'Dispenser Island 2',
@@ -605,7 +626,7 @@ export async function initializeDefaultStationMasterData(
     updatedBy: actorUid,
   });
 
-  batch.set(doc(db, 'tanks', 'tank_ms_1'), {
+  batch.set(doc(firestoreDb, 'tanks', 'tank_ms_1'), {
     stationId,
     tankCode: 'TANK-MS-01',
     name: 'Underground MS Tank 1',
@@ -618,7 +639,7 @@ export async function initializeDefaultStationMasterData(
     updatedAt: now,
     updatedBy: actorUid,
   });
-  batch.set(doc(db, 'tanks', 'tank_hsd_1'), {
+  batch.set(doc(firestoreDb, 'tanks', 'tank_hsd_1'), {
     stationId,
     tankCode: 'TANK-HSD-01',
     name: 'Underground HSD Tank 1',
@@ -639,7 +660,7 @@ export async function initializeDefaultStationMasterData(
     { id: 'noz_4', dispenserId: 'disp_2', dispenserName: 'Dispenser Island 2', nozzleNumber: 'N4 (HSD)', productCode: 'HSD', tankId: 'tank_hsd_1' },
   ];
   for (const n of nozzlesSeed) {
-    batch.set(doc(db, 'nozzles', n.id), {
+    batch.set(doc(firestoreDb, 'nozzles', n.id), {
       stationId,
       dispenserId: n.dispenserId,
       dispenserName: n.dispenserName,
@@ -659,7 +680,7 @@ export async function initializeDefaultStationMasterData(
     { id: 'shift_3', name: 'Shift 3 (Night)', startTime: '22:00', endTime: '06:00' },
   ];
   for (const s of shiftsSeed) {
-    batch.set(doc(db, 'shifts', s.id), {
+    batch.set(doc(firestoreDb, 'shifts', s.id), {
       stationId,
       name: s.name,
       startTime: s.startTime,
@@ -685,7 +706,7 @@ export async function initializeDefaultStationMasterData(
     { id: 'pm_credit', name: 'Credit', category: 'credit', channel: 'credit', requiresReference: true, trackBankSettlement: false },
   ];
   for (const m of defaultModes) {
-    batch.set(doc(db, 'paymentModes', m.id), {
+    batch.set(doc(firestoreDb, 'paymentModes', m.id), {
       stationId,
       name: m.name,
       category: m.category,
@@ -706,7 +727,7 @@ export async function initializeDefaultStationMasterData(
     { id: 'ec_misc', name: 'Miscellaneous Petty Cash', description: 'Approved minor day-to-day operational outlays' },
   ];
   for (const c of defaultCats) {
-    batch.set(doc(db, 'expenseCategories', c.id), {
+    batch.set(doc(firestoreDb, 'expenseCategories', c.id), {
       stationId,
       name: c.name,
       description: c.description,
@@ -718,7 +739,7 @@ export async function initializeDefaultStationMasterData(
 
   // Persist all 16 default Report Configurations
   for (const rcfg of buildDefaultReportConfigMap(stationId)) {
-    batch.set(doc(db, 'reportConfigurations', `${stationId}_${rcfg.reportId}`), {
+    batch.set(doc(firestoreDb, 'reportConfigurations', `${stationId}_${rcfg.reportId}`), {
       ...rcfg,
       updatedBy: actorUid,
       updatedByRole: actorRole,
@@ -727,16 +748,36 @@ export async function initializeDefaultStationMasterData(
     });
   }
 
+  // Determine which target documents already exist. Unreadable documents (e.g. legacy
+  // records missing stationId) are treated as existing and skipped — never overwritten.
+  const existence = await Promise.all(
+    pendingWrites.map(async (w) => {
+      try {
+        const snap = await getDoc(w.ref);
+        return snap.exists();
+      } catch {
+        return true;
+      }
+    })
+  );
+  const missingWrites = pendingWrites.filter((_, idx) => !existence[idx]);
+  const skippedCount = pendingWrites.length - missingWrites.length;
+
+  const commitBatch = writeBatch(firestoreDb);
+  for (const w of missingWrites) {
+    commitBatch.set(w.ref, w.data);
+  }
+
   const auditId = makeId('aud');
-  batch.set(
-    doc(db, 'auditLogs', auditId),
+  commitBatch.set(
+    doc(firestoreDb, 'auditLogs', auditId),
     buildAuditPayload(auditId, {
       stationId,
       action: 'initialize_station',
       entityType: 'station',
       entityId: stationId,
       businessDate: today,
-      summary: 'Initialized DURAI ENERGY FUELS FuelVision 360 station master data and 16-report configuration registry.',
+      summary: `Initialized DURAI ENERGY FUELS station master data: created ${missingWrites.length} missing record(s), preserved ${skippedCount} existing record(s) unchanged.`,
       actorUid,
       actorName,
       actorRole,
@@ -745,7 +786,7 @@ export async function initializeDefaultStationMasterData(
   );
 
   try {
-    await batch.commit();
+    await commitBatch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, 'station_bootstrap_batch');
   }
@@ -998,41 +1039,166 @@ export async function fetchMasterData(stationId = DEFAULT_STATION_ID): Promise<M
       station: stationSnap.exists() ? ({ id: stationSnap.id, ...(stationSnap.data() as Omit<Station, 'id'>) }) : null,
       config: configSnap.exists() ? ({ id: configSnap.id, ...(configSnap.data() as Omit<StationConfig, 'id'>) }) : null,
       fuelProducts: productsSnap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<FuelProduct, 'id'>) }))
-        .sort((a, b) => a.code.localeCompare(b.code)),
+        .map((d) => {
+          const raw = d.data() as Partial<FuelProduct>;
+          return {
+            ...raw,
+            id: d.id,
+            stationId: raw.stationId || stationId,
+            code: (raw.code || 'MS') as FuelProductCode,
+            name: String(raw.name || raw.code || d.id),
+            currentRate: Number(raw.currentRate ?? 0),
+            active: raw.active ?? true,
+          } as FuelProduct;
+        })
+        .sort((a, b) => safeCompare(a.code, b.code)),
       rateHistory: ratesSnap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<FuelRateHistory, 'id'>) }))
-        .sort((a, b) => b.effectiveDate.localeCompare(a.effectiveDate)),
+        .map((d) => {
+          const raw = d.data() as Partial<FuelRateHistory>;
+          return {
+            ...raw,
+            id: d.id,
+            stationId: raw.stationId || stationId,
+            productCode: (raw.productCode || 'MS') as FuelProductCode,
+            effectiveDate: String(raw.effectiveDate || ''),
+            rate: Number(raw.rate ?? 0),
+          } as FuelRateHistory;
+        })
+        .sort((a, b) => safeCompare(b.effectiveDate, a.effectiveDate)),
       dispensers: dispensersSnap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<Dispenser, 'id'>) }))
-        .sort((a, b) => a.code.localeCompare(b.code)),
+        .map((d) => {
+          const raw = d.data() as Partial<Dispenser>;
+          return {
+            ...raw,
+            id: d.id,
+            stationId: raw.stationId || stationId,
+            code: String(raw.code || raw.name || d.id),
+            name: String(raw.name || raw.code || d.id),
+            active: raw.active ?? true,
+          } as Dispenser;
+        })
+        .sort((a, b) => safeCompare(a.code, b.code)),
       nozzles: nozzlesSnap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<Nozzle, 'id'>) }))
-        .sort((a, b) => a.nozzleNumber.localeCompare(b.nozzleNumber)),
+        .map((d) => {
+          const raw = d.data() as Partial<Nozzle>;
+          return {
+            ...raw,
+            id: d.id,
+            stationId: raw.stationId || stationId,
+            nozzleNumber: String(raw.nozzleNumber || d.id),
+            active: raw.active ?? true,
+          } as Nozzle;
+        })
+        .sort((a, b) => safeCompare(a.nozzleNumber, b.nozzleNumber)),
       tanks: tanksSnap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<FuelTank, 'id'>) }))
-        .sort((a, b) => a.tankCode.localeCompare(b.tankCode)),
+        .map((d) => {
+          const raw = d.data() as Partial<FuelTank> & {
+            code?: string;
+            tankName?: string;
+            fuelCode?: FuelProductCode;
+            capacity?: number;
+            openingStock?: number;
+          };
+          const tankCode = String(raw.tankCode || raw.code || raw.name || d.id);
+          return {
+            ...raw,
+            id: d.id,
+            stationId: raw.stationId || stationId,
+            tankCode,
+            name: String(raw.name || raw.tankName || tankCode),
+            productCode: (raw.productCode || raw.fuelCode || 'MS') as FuelProductCode,
+            capacityLitres: Number(raw.capacityLitres ?? raw.capacity ?? 20000),
+            openingBookStock: Number(raw.openingBookStock ?? raw.openingStock ?? 0),
+            active: raw.active ?? true,
+          } as FuelTank;
+        })
+        .sort((a, b) => safeCompare(a.tankCode, b.tankCode)),
       shifts: shiftsSnap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<Shift, 'id'>) }))
-        .sort((a, b) => a.startTime.localeCompare(b.startTime)),
+        .map((d) => {
+          const raw = d.data() as Partial<Shift>;
+          return {
+            ...raw,
+            id: d.id,
+            stationId: raw.stationId || stationId,
+            name: String(raw.name || d.id),
+            startTime: String(raw.startTime || '06:00'),
+            endTime: String(raw.endTime || '18:00'),
+            active: raw.active ?? true,
+          } as Shift;
+        })
+        .sort((a, b) => safeCompare(a.startTime, b.startTime)),
       paymentModes: modesSnap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<PaymentMode, 'id'>) }))
-        .sort((a, b) => a.name.localeCompare(b.name)),
+        .map((d) => {
+          const raw = d.data() as Partial<PaymentMode>;
+          return {
+            ...raw,
+            id: d.id,
+            stationId: raw.stationId || stationId,
+            name: String(raw.name || d.id),
+            category: raw.category || 'cash',
+            active: raw.active ?? true,
+          } as PaymentMode;
+        })
+        .sort((a, b) => safeCompare(a.name, b.name)),
       expenseCategories: catsSnap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<ExpenseCategory, 'id'>) }))
-        .sort((a, b) => a.name.localeCompare(b.name)),
+        .map((d) => {
+          const raw = d.data() as Partial<ExpenseCategory>;
+          return {
+            ...raw,
+            id: d.id,
+            stationId: raw.stationId || stationId,
+            name: String(raw.name || d.id),
+            active: raw.active ?? true,
+          } as ExpenseCategory;
+        })
+        .sort((a, b) => safeCompare(a.name, b.name)),
       lubricantProducts: lubeProductsSnap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<LubricantProduct, 'id'>) }))
-        .sort((a, b) => a.name.localeCompare(b.name)),
+        .map((d) => {
+          const raw = d.data() as Partial<LubricantProduct>;
+          return {
+            ...raw,
+            id: d.id,
+            stationId: raw.stationId || stationId,
+            name: String(raw.name || d.id),
+            active: raw.active ?? true,
+          } as LubricantProduct;
+        })
+        .sort((a, b) => safeCompare(a.name, b.name)),
       staff: staffSnap.docs
         .map((d) => {
-          const raw = d.data() as StaffMember & { role: string };
-          return { ...raw, staffId: raw.staffId || d.id, role: normalizeRole(raw.role) };
+          const raw = d.data() as Partial<StaffMember> & { role?: string; name?: string; displayName?: string; code?: string };
+          const staffName = String(raw.staffName || raw.name || raw.displayName || d.id);
+          return {
+            ...raw,
+            staffId: raw.staffId || d.id,
+            stationId: raw.stationId || stationId,
+            staffName,
+            normalizedStaffName: raw.normalizedStaffName || normalizeIdentifier(staffName),
+            staffCode: String(raw.staffCode || raw.code || d.id.slice(0, 12).toUpperCase()),
+            phone: String(raw.phone || ''),
+            isActive: raw.isActive ?? true,
+            role: normalizeRole(raw.role),
+          } as StaffMember;
         })
-        .sort((a, b) => a.staffName.localeCompare(b.staffName)),
+        .sort((a, b) => safeCompare(a.staffName, b.staffName)),
       creditCustomers: customersSnap.docs
-        .map((d) => ({ ...(d.data() as CreditCustomer), customerId: (d.data() as CreditCustomer).customerId || d.id }))
-        .sort((a, b) => a.displayName.localeCompare(b.displayName)),
+        .map((d) => {
+          const raw = d.data() as Partial<CreditCustomer> & {
+            name?: string;
+            customerName?: string;
+            partyName?: string;
+          };
+          const displayName = String(raw.displayName || raw.customerName || raw.partyName || raw.name || d.id);
+          return {
+            ...raw,
+            customerId: raw.customerId || d.id,
+            stationId: raw.stationId || stationId,
+            displayName,
+            normalizedName: raw.normalizedName || normalizeIdentifier(displayName),
+            isActive: raw.isActive ?? true,
+          } as CreditCustomer;
+        })
+        .sort((a, b) => safeCompare(a.displayName, b.displayName)),
       reportConfigurations: resolveReportConfigurations(persistedReportConfigs, stationId),
       baselineReference: baselineSnap && baselineSnap.exists()
         ? (baselineSnap.data() as BaselineReference)
@@ -1492,41 +1658,162 @@ export async function fetchStationOperationalData(
 
     return {
       transactions: txSnap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<RetailTransaction, 'id'>) }))
-        .sort((a, b) => b.businessDate.localeCompare(a.businessDate)),
+        .map((d) => {
+          const raw = d.data() as Partial<RetailTransaction> & { date?: string };
+          return {
+            ...raw,
+            id: d.id,
+            stationId: raw.stationId || stationId,
+            businessDate: String(raw.businessDate || raw.date || ''),
+            status: (raw.status || 'draft') as RetailStatus,
+          } as RetailTransaction;
+        })
+        .sort((a, b) => safeCompare(b.businessDate, a.businessDate)),
       readings: readSnap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<RetailNozzleReading, 'id'>) }))
-        .sort((a, b) => a.nozzleNumber.localeCompare(b.nozzleNumber)),
+        .map((d) => {
+          const raw = d.data() as Partial<RetailNozzleReading> & { date?: string };
+          return {
+            ...raw,
+            id: d.id,
+            stationId: raw.stationId || stationId,
+            businessDate: String(raw.businessDate || raw.date || ''),
+            nozzleNumber: String(raw.nozzleNumber || d.id),
+            status: (raw.status || 'draft') as RetailStatus,
+          } as RetailNozzleReading;
+        })
+        .sort((a, b) => safeCompare(a.nozzleNumber, b.nozzleNumber)),
       tankerReceipts: receiptSnap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<TankerReceipt, 'id'>) }))
-        .sort((a, b) => b.businessDate.localeCompare(a.businessDate)),
+        .map((d) => {
+          const raw = d.data() as Partial<TankerReceipt> & { date?: string };
+          return {
+            ...raw,
+            id: d.id,
+            stationId: raw.stationId || stationId,
+            businessDate: String(raw.businessDate || raw.date || ''),
+            status: raw.status || 'approved',
+          } as TankerReceipt;
+        })
+        .sort((a, b) => safeCompare(b.businessDate, a.businessDate)),
       tankDips: dipSnap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<TankDip, 'id'>) }))
-        .sort((a, b) => b.businessDate.localeCompare(a.businessDate)),
+        .map((d) => {
+          const raw = d.data() as Partial<TankDip> & { date?: string };
+          return {
+            ...raw,
+            id: d.id,
+            stationId: raw.stationId || stationId,
+            businessDate: String(raw.businessDate || raw.date || ''),
+            status: (raw.status || 'draft') as TankDipStatus,
+          } as TankDip;
+        })
+        .sort((a, b) => safeCompare(b.businessDate, a.businessDate)),
       stockAdjustments: adjSnap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<StockAdjustment, 'id'>) }))
-        .sort((a, b) => b.businessDate.localeCompare(a.businessDate)),
+        .map((d) => {
+          const raw = d.data() as Partial<StockAdjustment> & { date?: string };
+          return {
+            ...raw,
+            id: d.id,
+            stationId: raw.stationId || stationId,
+            businessDate: String(raw.businessDate || raw.date || ''),
+            status: raw.status || 'approved',
+          } as StockAdjustment;
+        })
+        .sort((a, b) => safeCompare(b.businessDate, a.businessDate)),
       collections: colSnap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<CollectionEntry, 'id'>) }))
-        .sort((a, b) => b.businessDate.localeCompare(a.businessDate)),
+        .map((d) => {
+          const raw = d.data() as Partial<CollectionEntry> & { date?: string };
+          const channel = resolvePaymentChannel({
+            modeCategory: raw.modeCategory || 'cash',
+            paymentModeName: raw.paymentModeName || '',
+          });
+          return {
+            ...raw,
+            id: d.id,
+            stationId: raw.stationId || stationId,
+            businessDate: String(raw.businessDate || raw.date || ''),
+            settlementStatus:
+              raw.settlementStatus || (channel === 'cash' ? 'settled' : 'pending'),
+          } as CollectionEntry;
+        })
+        .sort((a, b) => safeCompare(b.businessDate, a.businessDate)),
       creditLedger: credSnap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<CreditLedgerEntry, 'id'>) }))
-        .sort((a, b) => b.businessDate.localeCompare(a.businessDate)),
+        .map((d) => {
+          const raw = d.data() as Partial<CreditLedgerEntry> & {
+            date?: string;
+            type?: CreditLedgerEntry['entryType'];
+            partyName?: string;
+          };
+          return {
+            ...raw,
+            id: d.id,
+            stationId: raw.stationId || stationId,
+            businessDate: String(raw.businessDate || raw.date || ''),
+            entryType: raw.entryType || raw.type || 'credit_sale',
+            customerName: String(raw.customerName || raw.partyName || ''),
+          } as CreditLedgerEntry;
+        })
+        .sort((a, b) => safeCompare(b.businessDate, a.businessDate)),
       denominations: denomSnap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<CashDenomination, 'id'>) }))
-        .sort((a, b) => b.businessDate.localeCompare(a.businessDate)),
+        .map((d) => {
+          const raw = d.data() as Partial<CashDenomination> & { date?: string };
+          return {
+            ...raw,
+            id: d.id,
+            stationId: raw.stationId || stationId,
+            businessDate: String(raw.businessDate || raw.date || ''),
+            status: (raw.status || 'draft') as DenominationStatus,
+          } as CashDenomination;
+        })
+        .sort((a, b) => safeCompare(b.businessDate, a.businessDate)),
       expenses: expSnap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<ExpenseEntry, 'id'>) }))
-        .sort((a, b) => b.businessDate.localeCompare(a.businessDate)),
+        .map((d) => {
+          const raw = d.data() as Partial<ExpenseEntry> & { date?: string };
+          return {
+            ...raw,
+            id: d.id,
+            stationId: raw.stationId || stationId,
+            businessDate: String(raw.businessDate || raw.date || ''),
+            status: (raw.status || 'draft') as ExpenseStatus,
+            custodySource: (raw.custodySource || 'cash_drawer') as ExpenseCustodySource,
+          } as ExpenseEntry;
+        })
+        .sort((a, b) => safeCompare(b.businessDate, a.businessDate)),
       closings: closeSnap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<DailyClosing, 'id'>) }))
-        .sort((a, b) => b.businessDate.localeCompare(a.businessDate)),
+        .map((d) => {
+          const raw = d.data() as Partial<DailyClosing> & { date?: string };
+          return {
+            ...raw,
+            id: d.id,
+            stationId: raw.stationId || stationId,
+            businessDate: String(raw.businessDate || raw.date || ''),
+            status: (raw.status || 'open') as DailyClosingStatus,
+          } as DailyClosing;
+        })
+        .sort((a, b) => safeCompare(b.businessDate, a.businessDate)),
       lubricantTransactions: lubeTxSnap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<LubricantTransaction, 'id'>) }))
-        .sort((a, b) => b.businessDate.localeCompare(a.businessDate)),
+        .map((d) => {
+          const raw = d.data() as Partial<LubricantTransaction> & { date?: string };
+          return {
+            ...raw,
+            id: d.id,
+            stationId: raw.stationId || stationId,
+            businessDate: String(raw.businessDate || raw.date || ''),
+            entryType: raw.entryType || 'sale',
+            status: (raw.status || 'draft') as LubricantEntryStatus,
+          } as LubricantTransaction;
+        })
+        .sort((a, b) => safeCompare(b.businessDate, a.businessDate)),
       lubricant2TReadings: lube2TSnap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<Lubricant2TMeterReading, 'id'>) }))
-        .sort((a, b) => b.businessDate.localeCompare(a.businessDate)),
+        .map((d) => {
+          const raw = d.data() as Partial<Lubricant2TMeterReading> & { date?: string };
+          return {
+            ...raw,
+            id: d.id,
+            stationId: raw.stationId || stationId,
+            businessDate: String(raw.businessDate || raw.date || ''),
+            status: (raw.status || 'draft') as LubricantEntryStatus,
+          } as Lubricant2TMeterReading;
+        })
+        .sort((a, b) => safeCompare(b.businessDate, a.businessDate)),
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'operationalData');

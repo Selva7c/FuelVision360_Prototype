@@ -293,9 +293,16 @@ function FuelVisionApp() {
         <DashboardScreen
           businessDate={businessDate}
           modules={modules}
+          pettyCashFloat={pettyCashFloat}
+          tanks={masterData.tanks}
+          creditCustomers={masterData.creditCustomers}
           transactions={opsData.transactions}
           readings={opsData.readings}
+          tankerReceipts={opsData.tankerReceipts}
+          tankDips={opsData.tankDips}
+          stockAdjustments={opsData.stockAdjustments}
           collections={opsData.collections}
+          creditLedger={opsData.creditLedger}
           expenses={opsData.expenses}
           denominations={opsData.denominations}
           closings={opsData.closings}
