@@ -380,7 +380,7 @@ service cloud.firestore {
         && matchesStaffStation(incoming().stationId)
         && incoming().updatedAt == request.time
         && incoming().updatedBy == request.auth.uid;
-      allow delete: if false;
+      allow delete: if isSuperAdmin() && isValidId(dispenserId) && matchesStaffStation(existing().stationId);
     }
 
     match /nozzles/{nozzleId} {
@@ -392,7 +392,7 @@ service cloud.firestore {
         && incoming().productCode in ['MS', 'HSD']
         && incoming().updatedAt == request.time
         && incoming().updatedBy == request.auth.uid;
-      allow delete: if false;
+      allow delete: if isSuperAdmin() && isValidId(nozzleId) && matchesStaffStation(existing().stationId);
     }
 
     match /tanks/{tankId} {
@@ -406,7 +406,7 @@ service cloud.firestore {
         && isNonNegNum(incoming().openingBookStock)
         && incoming().updatedAt == request.time
         && incoming().updatedBy == request.auth.uid;
-      allow delete: if false;
+      allow delete: if isSuperAdmin() && isValidId(tankId) && matchesStaffStation(existing().stationId);
     }
 
     match /shifts/{shiftId} {
@@ -417,7 +417,7 @@ service cloud.firestore {
         && matchesStaffStation(incoming().stationId)
         && incoming().updatedAt == request.time
         && incoming().updatedBy == request.auth.uid;
-      allow delete: if false;
+      allow delete: if isSuperAdmin() && isValidId(shiftId) && matchesStaffStation(existing().stationId);
     }
 
     match /paymentModes/{modeId} {
@@ -429,7 +429,7 @@ service cloud.firestore {
         && incoming().category in ['cash', 'digital', 'credit']
         && incoming().updatedAt == request.time
         && incoming().updatedBy == request.auth.uid;
-      allow delete: if false;
+      allow delete: if isSuperAdmin() && isValidId(modeId) && matchesStaffStation(existing().stationId);
     }
 
     match /expenseCategories/{categoryId} {
@@ -440,7 +440,7 @@ service cloud.firestore {
         && matchesStaffStation(incoming().stationId)
         && incoming().updatedAt == request.time
         && incoming().updatedBy == request.auth.uid;
-      allow delete: if false;
+      allow delete: if isSuperAdmin() && isValidId(categoryId) && matchesStaffStation(existing().stationId);
     }
 
     match /lubricantProducts/{productId} {
@@ -453,7 +453,7 @@ service cloud.firestore {
         && isNonNegNum(incoming().openingStock)
         && incoming().updatedAt == request.time
         && incoming().updatedBy == request.auth.uid;
-      allow delete: if false;
+      allow delete: if isSuperAdmin() && isValidId(productId) && matchesStaffStation(existing().stationId);
     }
 
     // -------------------------------------------------------------------------

@@ -1,6 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
+  BookOpen,
+  CheckCircle2,
   Database,
   Edit2,
   FileBarChart2,
@@ -10,11 +13,13 @@ import {
   Save,
   Search,
   Shield,
+  Trash2,
   UserCheck,
   UserX,
   X,
 } from 'lucide-react';
 import { ScreenToastBar, useScreenToast } from '../components/AppShell';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 import { parseFriendlyError } from '../firebase';
 import {
   ALL_ROLES,
@@ -25,6 +30,7 @@ import {
 } from '../utils/calculations';
 import {
   DEFAULT_MODULE_CONFIG,
+  deleteMasterCatalogItem,
   fetchAuditLogs,
   fetchLoaderHistory,
   fetchStationUsers,
@@ -44,16 +50,24 @@ import {
   saveStationDetails,
   updateFuelRateWithHistory,
   updateUserRoleAndStatus,
+  type DeletableMasterCollection,
 } from '../services/firestoreService';
 import type {
   AdminTabId,
   AuditLog,
+  Dispenser,
+  ExpenseCategory,
   FuelProduct,
   FuelProductCode,
+  FuelTank,
   LoaderExecutionHistory,
+  LubricantProduct,
   MasterDataBundle,
   ModuleConfig,
+  Nozzle,
+  PaymentMode,
   PaymentModeCategory,
+  Shift,
   UserProfile,
   ReportApprovalRequirement,
   ReportBusinessDateScope,
@@ -133,6 +147,11 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
 
   const [activeTab, setActiveTab] = useState<AdminTabId>('station');
   const [saving, setSaving] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<{
+    collectionName: DeletableMasterCollection;
+    id: string;
+    label: string;
+  } | null>(null);
 
   // Ensure Admin can never land on excluded tabs (`modules` or `referenceLoader`)
   useEffect(() => {
@@ -150,26 +169,45 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
   const [dealerCode, setDealerCode] = useState('');
   const [businessDetails, setBusinessDetails] = useState('');
 
-  // Lubricants Catalog form
+  // Fuel Product inline edit
+  const [editingFuelProdId, setEditingFuelProdId] = useState<string | null>(null);
+  const [fuelProdName, setFuelProdName] = useState('');
+  const [fuelProdUnit, setFuelProdUnit] = useState('Litres');
+  const [fuelProdRate, setFuelProdRate] = useState('');
+
+  // Lubricants Catalog form (Add & Edit)
+  const [editingLubeId, setEditingLubeId] = useState<string | null>(null);
   const [lubeSku, setLubeSku] = useState('');
   const [lubeName, setLubeName] = useState('');
   const [lubePack, setLubePack] = useState('1 L');
+  const [lubeUnit, setLubeUnit] = useState('Units');
   const [lubeMrp, setLubeMrp] = useState('');
   const [lubeOpening, setLubeOpening] = useState('0');
+  const [lubeActive, setLubeActive] = useState(true);
 
-  // Dispensers & Nozzles
+  // Dispensers & Nozzles (Add & Edit)
+  const [editingDispId, setEditingDispId] = useState<string | null>(null);
   const [dispCode, setDispCode] = useState('');
   const [dispName, setDispName] = useState('');
+  const [dispActive, setDispActive] = useState(true);
+
+  const [editingNozId, setEditingNozId] = useState<string | null>(null);
   const [nozDispenserId, setNozDispenserId] = useState('');
   const [nozNumber, setNozNumber] = useState('');
   const [nozProduct, setNozProduct] = useState<FuelProductCode>('MS');
+  const [nozTankId, setNozTankId] = useState('');
+  const [nozMeterCap, setNozMeterCap] = useState('999999.99');
+  const [nozActive, setNozActive] = useState(true);
 
-  // Fuel Tanks
+  // Fuel Tanks (Add & Edit)
+  const [editingTankId, setEditingTankId] = useState<string | null>(null);
   const [tankCode, setTankCode] = useState('');
   const [tankName, setTankName] = useState('');
   const [tankProduct, setTankProduct] = useState<FuelProductCode>('MS');
   const [tankCapacity, setTankCapacity] = useState('20000');
   const [tankOpening, setTankOpening] = useState('0');
+  const [tankMinSafe, setTankMinSafe] = useState('2000');
+  const [tankActive, setTankActive] = useState(true);
 
   // Fuel Rates
   const [rateProductId, setRateProductId] = useState('');
@@ -177,16 +215,24 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
   const [rateDate, setRateDate] = useState(getTodayISO());
   const [rateRemarks, setRateRemarks] = useState('');
 
-  // Shifts / Payment Modes / Expense Categories
+  // Shifts / Payment Modes / Expense Categories (Add & Edit)
+  const [editingShiftId, setEditingShiftId] = useState<string | null>(null);
   const [shiftName, setShiftName] = useState('');
   const [shiftStart, setShiftStart] = useState('06:00');
   const [shiftEnd, setShiftEnd] = useState('14:00');
+  const [shiftActive, setShiftActive] = useState(true);
+
+  const [editingPmId, setEditingPmId] = useState<string | null>(null);
   const [pmName, setPmName] = useState('');
   const [pmCategory, setPmCategory] = useState<PaymentModeCategory>('digital');
   const [pmReqRef, setPmReqRef] = useState(true);
   const [pmTrackBank, setPmTrackBank] = useState(true);
+  const [pmActive, setPmActive] = useState(true);
+
+  const [editingCatId, setEditingCatId] = useState<string | null>(null);
   const [catName, setCatName] = useState('');
   const [catDesc, setCatDesc] = useState('');
+  const [catActive, setCatActive] = useState(true);
 
   // Modules & General Settings
   const [modules, setModules] = useState<ModuleConfig>({ ...DEFAULT_MODULE_CONFIG });
@@ -197,6 +243,7 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
   const [allowOperatorEditDrafts, setAllowOperatorEditDrafts] = useState(true);
   const [requireClosingRemarks, setRequireClosingRemarks] = useState(false);
   const [pettyCashFloatAmount, setPettyCashFloatAmount] = useState(String(DEFAULT_PETTY_CASH_FLOAT));
+  const [defaultMeterCapacity, setDefaultMeterCapacity] = useState('999999.99');
 
   // Staff Users, Audit Logs & Reference Loader History
   const [users, setUsers] = useState<UserProfile[]>([]);
@@ -224,6 +271,7 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
       setAllowOperatorEditDrafts(Boolean(masterData.config.allowOperatorEditDrafts));
       setRequireClosingRemarks(Boolean(masterData.config.requireClosingRemarks));
       setPettyCashFloatAmount(String(masterData.config.pettyCashFloatAmount ?? DEFAULT_PETTY_CASH_FLOAT));
+      setDefaultMeterCapacity(String(masterData.config.defaultMeterCapacity ?? 999999.99));
     }
     if (!nozDispenserId && masterData.dispensers.length > 0) {
       setNozDispenserId(masterData.dispensers[0].id);
@@ -475,31 +523,122 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
       {/* B. Fuel Products */}
       {activeTab === 'products' && (
         <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
-          <h2 className="font-display text-base font-bold text-slate-900">B. Fuel Products (MS &amp; HSD)</h2>
+          <div>
+            <h2 className="font-display text-base font-bold text-slate-900">B. Fuel Products (MS &amp; HSD)</h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Super Admin can edit product display names, units, active rates, and enable/disable fuel products. For dated rate revisions with audit history, use D. Fuel Rates.
+            </p>
+          </div>
           <div className="divide-y divide-slate-200 border border-slate-200 rounded-md">
-            {masterData.fuelProducts.map((p: FuelProduct) => (
-              <div key={p.id} className="p-4 flex flex-wrap items-center justify-between gap-4 text-xs">
-                <div>
-                  <div className="font-semibold text-sm text-slate-900">{p.code} — {p.name}</div>
-                  <div className="font-num text-slate-500">Rate: {formatINR(p.currentRate)} / {p.unit} · {p.active ? 'ENABLED' : 'DISABLED'}</div>
+            {masterData.fuelProducts.map((p: FuelProduct) => {
+              const isEditing = editingFuelProdId === p.id;
+              return (
+                <div key={p.id} className="p-4 text-xs space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-4">
+                    <div>
+                      <div className="font-semibold text-sm text-slate-900">
+                        {p.code} — {p.name}
+                      </div>
+                      <div className="font-num text-slate-500">
+                        Rate: {formatINR(p.currentRate)} / {p.unit} ·{' '}
+                        <span className={p.active ? 'text-emerald-700 font-semibold' : 'text-red-700 font-semibold'}>
+                          {p.active ? 'ENABLED' : 'DISABLED'}
+                        </span>
+                      </div>
+                    </div>
+                    {canEditMasterFields && (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() => {
+                            if (isEditing) {
+                              setEditingFuelProdId(null);
+                            } else {
+                              setEditingFuelProdId(p.id);
+                              setFuelProdName(p.name);
+                              setFuelProdUnit(p.unit || 'Litres');
+                              setFuelProdRate(String(p.currentRate));
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium rounded-md border border-slate-300 hover:bg-slate-50"
+                        >
+                          <Edit2 className="w-3.5 h-3.5" />
+                          {isEditing ? 'Cancel' : 'Edit'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() =>
+                            void runAction(
+                              () => saveFuelProduct({ ...p, active: !p.active }, userProfile.uid, userProfile.displayName, effectiveRole),
+                              `${p.code} ${!p.active ? 'enabled' : 'disabled'}.`
+                            )
+                          }
+                          className="px-3 py-1.5 font-medium rounded-md border border-slate-300 hover:bg-slate-50"
+                        >
+                          {p.active ? 'Disable' : 'Enable'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  {isEditing && canEditMasterFields && (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void runAction(async () => {
+                          await saveFuelProduct(
+                            {
+                              ...p,
+                              name: fuelProdName.trim() || p.name,
+                              unit: fuelProdUnit.trim() || 'Litres',
+                              currentRate: Number(fuelProdRate) || p.currentRate,
+                            },
+                            userProfile.uid,
+                            userProfile.displayName,
+                            effectiveRole
+                          );
+                          setEditingFuelProdId(null);
+                        }, `Updated ${p.code} product details.`);
+                      }}
+                      className="grid grid-cols-1 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-100"
+                    >
+                      <input
+                        type="text"
+                        required
+                        value={fuelProdName}
+                        onChange={(e) => setFuelProdName(e.target.value)}
+                        placeholder="Product Name"
+                        className="sm:col-span-2 px-2.5 py-1.5 border border-slate-300 rounded"
+                      />
+                      <input
+                        type="text"
+                        required
+                        value={fuelProdUnit}
+                        onChange={(e) => setFuelProdUnit(e.target.value)}
+                        placeholder="Unit (Litres)"
+                        className="px-2.5 py-1.5 border border-slate-300 rounded"
+                      />
+                      <div className="flex gap-1.5">
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          required
+                          value={fuelProdRate}
+                          onChange={(e) => setFuelProdRate(e.target.value)}
+                          placeholder="Rate (₹)"
+                          className="flex-1 px-2.5 py-1.5 font-num border border-slate-300 rounded"
+                        />
+                        <button type="submit" disabled={saving} className="px-3 py-1.5 font-semibold text-white bg-slate-900 rounded">
+                          Save
+                        </button>
+                      </div>
+                    </form>
+                  )}
                 </div>
-                {canEditMasterFields && (
-                  <button
-                    type="button"
-                    disabled={saving}
-                    onClick={() =>
-                      void runAction(
-                        () => saveFuelProduct({ ...p, active: !p.active }, userProfile.uid, userProfile.displayName, effectiveRole),
-                        `${p.code} ${!p.active ? 'enabled' : 'disabled'}.`
-                      )
-                    }
-                    className="px-3 py-1.5 font-medium rounded-md border border-slate-300 hover:bg-slate-50"
-                  >
-                    {p.active ? 'Disable' : 'Enable'}
-                  </button>
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
@@ -507,49 +646,138 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
       {/* Lubricants Catalog */}
       {activeTab === 'lubricantsCatalog' && (
         <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-4 text-xs">
-          <h2 className="font-display text-base font-bold text-slate-900">Lubricants Catalog (Independent Stock SKUs)</h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="font-display text-base font-bold text-slate-900">Lubricants Catalog (Independent Stock SKUs)</h2>
+              <p className="text-slate-500 mt-0.5">
+                Add, edit, enable/disable, or delete lubricant SKUs. Opening stock and MRP preserve the 17-12-2026 baseline unless explicitly edited by Super Admin.
+              </p>
+            </div>
+            {editingLubeId && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingLubeId(null);
+                  setLubeSku('');
+                  setLubeName('');
+                  setLubePack('1 L');
+                  setLubeUnit('Units');
+                  setLubeMrp('');
+                  setLubeOpening('0');
+                  setLubeActive(true);
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 border border-slate-300 rounded text-slate-700 hover:bg-slate-50"
+              >
+                <X className="w-3.5 h-3.5" /> Cancel Edit
+              </button>
+            )}
+          </div>
           {canEditMasterFields && (
             <form
               onSubmit={(e) => {
                 e.preventDefault();
                 void runAction(async () => {
+                  const existingLube = editingLubeId
+                    ? masterData.lubricantProducts.find((x) => x.id === editingLubeId)
+                    : null;
                   await saveLubricantProduct(
                     {
+                      id: editingLubeId || undefined,
                       stationId,
-                      skuCode: lubeSku,
-                      name: lubeName,
-                      packSize: lubePack,
-                      unit: 'Units',
+                      skuCode: lubeSku.trim() || existingLube?.skuCode || `SKU-${Date.now().toString().slice(-4)}`,
+                      name: lubeName.trim(),
+                      packSize: lubePack.trim() || '1 L',
+                      unit: lubeUnit.trim() || 'Units',
                       mrp: Number(lubeMrp),
-                      openingStock: Number(lubeOpening),
-                      active: true,
+                      openingStock: Number(lubeOpening) || 0,
+                      baselineDate: existingLube?.baselineDate,
+                      isBaselineRecord: existingLube?.isBaselineRecord,
+                      recordVersion: existingLube?.recordVersion,
+                      active: editingLubeId ? lubeActive : true,
                     },
                     userProfile.uid,
                     userProfile.displayName,
                     effectiveRole
                   );
+                  setEditingLubeId(null);
                   setLubeSku('');
                   setLubeName('');
+                  setLubePack('1 L');
+                  setLubeUnit('Units');
                   setLubeMrp('');
                   setLubeOpening('0');
-                }, 'Lubricant SKU saved.');
+                  setLubeActive(true);
+                }, editingLubeId ? 'Lubricant SKU updated.' : 'Lubricant SKU added.');
               }}
-              className="grid grid-cols-1 sm:grid-cols-6 gap-2"
+              className="grid grid-cols-1 sm:grid-cols-7 gap-2"
             >
               <input type="text" required value={lubeSku} onChange={(e) => setLubeSku(e.target.value)} placeholder="SKU Code *" className="px-2.5 py-2 border border-slate-300 rounded font-num" />
               <input type="text" required value={lubeName} onChange={(e) => setLubeName(e.target.value)} placeholder="Product Name (e.g., HP SKUTEX 800 ML) *" className="sm:col-span-2 px-2.5 py-2 border border-slate-300 rounded" />
               <input type="text" required value={lubePack} onChange={(e) => setLubePack(e.target.value)} placeholder="Pack Size" className="px-2.5 py-2 border border-slate-300 rounded" />
-              <input type="number" step="0.01" required value={lubeMrp} onChange={(e) => setLubeMrp(e.target.value)} placeholder="MRP (₹) *" className="px-2.5 py-2 border border-slate-300 rounded font-num" />
-              <button type="submit" disabled={saving} className="px-3 py-2 font-semibold text-white bg-slate-900 rounded">Add SKU</button>
+              <input type="number" step="0.01" min="0" required value={lubeMrp} onChange={(e) => setLubeMrp(e.target.value)} placeholder="MRP (₹) *" className="px-2.5 py-2 border border-slate-300 rounded font-num" />
+              <input type="number" step="0.001" min="0" required value={lubeOpening} onChange={(e) => setLubeOpening(e.target.value)} placeholder="Opening Qty" className="px-2.5 py-2 border border-slate-300 rounded font-num" />
+              <button type="submit" disabled={saving} className="px-3 py-2 font-semibold text-white bg-slate-900 rounded">
+                {editingLubeId ? 'Update SKU' : 'Add SKU'}
+              </button>
             </form>
           )}
           <div className="divide-y divide-slate-200 border border-slate-200 rounded-md">
-            {masterData.lubricantProducts.map((p) => (
-              <div key={p.id} className="p-3 flex items-center justify-between">
+            {masterData.lubricantProducts.map((p: LubricantProduct) => (
+              <div key={p.id} className="p-3 flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <span className="font-num font-semibold">{p.skuCode}</span> · {p.name} ({p.packSize}) · MRP {formatINR(p.mrp)} · Opening: <span className="font-num">{p.openingStock}</span>
+                  <span className="font-num font-semibold text-slate-900">{p.skuCode || p.id}</span> ·{' '}
+                  <span className="font-medium text-slate-900">{p.name}</span> ({p.packSize || '—'}) · MRP{' '}
+                  <strong className="font-num">{formatINR(p.mrp)}</strong> · Opening:{' '}
+                  <span className="font-num">{p.openingStock}</span>{' '}
+                  <span className={`ml-1.5 font-semibold ${p.active ? 'text-emerald-700' : 'text-red-700'}`}>
+                    {p.active ? 'ACTIVE' : 'DISABLED'}
+                  </span>
                 </div>
-                <span className="font-semibold text-slate-600">{p.active ? 'ACTIVE' : 'DISABLED'}</span>
+                {canEditMasterFields && (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => {
+                        setEditingLubeId(p.id);
+                        setLubeSku(p.skuCode || '');
+                        setLubeName(p.name);
+                        setLubePack(p.packSize || '1 L');
+                        setLubeUnit(p.unit || 'Units');
+                        setLubeMrp(String(p.mrp));
+                        setLubeOpening(String(p.openingStock));
+                        setLubeActive(p.active);
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-1 border border-slate-300 rounded hover:bg-slate-50"
+                    >
+                      <Edit2 className="w-3 h-3" /> Edit
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() =>
+                        void runAction(
+                          () => saveLubricantProduct({ ...p, active: !p.active }, userProfile.uid, userProfile.displayName, effectiveRole),
+                          `${p.name} ${!p.active ? 'enabled' : 'disabled'}.`
+                        )
+                      }
+                      className="px-2.5 py-1 border border-slate-300 rounded hover:bg-slate-50"
+                    >
+                      {p.active ? 'Disable' : 'Enable'}
+                    </button>
+                    {isSuperAdmin && (
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => setDeleteTarget({ collectionName: 'lubricantProducts', id: p.id, label: p.name })}
+                        className="inline-flex items-center gap-1 px-2 py-1 border border-red-200 text-red-700 rounded hover:bg-red-50"
+                        title="Delete SKU"
+                      >
+                        <Trash2 className="w-3 h-3" /> Delete
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             ))}
             {masterData.lubricantProducts.length === 0 && (
@@ -563,36 +791,129 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
       {activeTab === 'dispensers' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 text-xs">
           <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
-            <h2 className="font-display text-sm font-bold text-slate-900">Dispensers</h2>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-display text-sm font-bold text-slate-900">Dispensers</h2>
+              {editingDispId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingDispId(null);
+                    setDispCode('');
+                    setDispName('');
+                    setDispActive(true);
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 border border-slate-300 rounded text-slate-600"
+                >
+                  <X className="w-3 h-3" /> Cancel
+                </button>
+              )}
+            </div>
             {canEditMasterFields && (
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
                   void runAction(async () => {
-                    await saveDispenser({ stationId, code: dispCode, name: dispName, active: true }, userProfile.uid, userProfile.displayName, effectiveRole);
+                    await saveDispenser(
+                      {
+                        id: editingDispId || undefined,
+                        stationId,
+                        code: dispCode.trim(),
+                        name: dispName.trim(),
+                        active: editingDispId ? dispActive : true,
+                      },
+                      userProfile.uid,
+                      userProfile.displayName,
+                      effectiveRole
+                    );
+                    setEditingDispId(null);
                     setDispCode('');
                     setDispName('');
-                  }, 'Dispenser saved.');
+                    setDispActive(true);
+                  }, editingDispId ? 'Dispenser updated.' : 'Dispenser added.');
                 }}
                 className="flex gap-2"
               >
-                <input type="text" required value={dispCode} onChange={(e) => setDispCode(e.target.value)} placeholder="DU-03" className="w-28 px-2.5 py-1.5 border border-slate-300 rounded" />
+                <input type="text" required value={dispCode} onChange={(e) => setDispCode(e.target.value)} placeholder="DU-03" className="w-28 px-2.5 py-1.5 border border-slate-300 rounded font-num" />
                 <input type="text" required value={dispName} onChange={(e) => setDispName(e.target.value)} placeholder="Dispenser Name" className="flex-1 px-2.5 py-1.5 border border-slate-300 rounded" />
-                <button type="submit" disabled={saving} className="px-3 py-1.5 font-semibold text-white bg-slate-900 rounded">Add</button>
+                <button type="submit" disabled={saving} className="px-3 py-1.5 font-semibold text-white bg-slate-900 rounded">
+                  {editingDispId ? 'Update' : 'Add'}
+                </button>
               </form>
             )}
             <div className="divide-y divide-slate-200 border border-slate-200 rounded-md">
-              {masterData.dispensers.map((d) => (
-                <div key={d.id} className="p-3 flex justify-between">
-                  <span><strong className="font-num">{d.code}</strong> · {d.name}</span>
-                  <span>{d.active ? 'Active' : 'Disabled'}</span>
+              {masterData.dispensers.map((d: Dispenser) => (
+                <div key={d.id} className="p-3 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <strong className="font-num text-slate-900">{d.code}</strong> · {d.name}{' '}
+                    <span className={`ml-1.5 font-semibold ${d.active ? 'text-emerald-700' : 'text-red-700'}`}>
+                      {d.active ? 'Active' : 'Disabled'}
+                    </span>
+                  </div>
+                  {canEditMasterFields && (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => {
+                          setEditingDispId(d.id);
+                          setDispCode(d.code);
+                          setDispName(d.name);
+                          setDispActive(d.active);
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-1 border border-slate-300 rounded hover:bg-slate-50"
+                      >
+                        <Edit2 className="w-3 h-3" /> Edit
+                      </button>
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() =>
+                          void runAction(
+                            () => saveDispenser({ ...d, active: !d.active }, userProfile.uid, userProfile.displayName, effectiveRole),
+                            `Dispenser ${d.code} ${!d.active ? 'enabled' : 'disabled'}.`
+                          )
+                        }
+                        className="px-2 py-1 border border-slate-300 rounded hover:bg-slate-50"
+                      >
+                        {d.active ? 'Disable' : 'Enable'}
+                      </button>
+                      {isSuperAdmin && (
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() => setDeleteTarget({ collectionName: 'dispensers', id: d.id, label: `${d.code} (${d.name})` })}
+                          className="inline-flex items-center gap-1 px-2 py-1 border border-red-200 text-red-700 rounded hover:bg-red-50"
+                        >
+                          <Trash2 className="w-3 h-3" /> Delete
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
           </div>
 
           <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
-            <h2 className="font-display text-sm font-bold text-slate-900">Nozzles</h2>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-display text-sm font-bold text-slate-900">Nozzles</h2>
+              {editingNozId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingNozId(null);
+                    setNozNumber('');
+                    setNozProduct('MS');
+                    setNozTankId('');
+                    setNozMeterCap('999999.99');
+                    setNozActive(true);
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 border border-slate-300 rounded text-slate-600"
+                >
+                  <X className="w-3 h-3" /> Cancel
+                </button>
+              )}
+            </div>
             {canEditMasterFields && (
               <form
                 onSubmit={(e) => {
@@ -600,11 +921,30 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
                   const disp = masterData.dispensers.find((d) => d.id === nozDispenserId);
                   if (!disp) return;
                   void runAction(async () => {
-                    await saveNozzle({ stationId, dispenserId: disp.id, dispenserName: disp.name, nozzleNumber: nozNumber, productCode: nozProduct, active: true }, userProfile.uid, userProfile.displayName, effectiveRole);
+                    await saveNozzle(
+                      {
+                        id: editingNozId || undefined,
+                        stationId,
+                        dispenserId: disp.id,
+                        dispenserName: disp.name,
+                        nozzleNumber: nozNumber.trim(),
+                        productCode: nozProduct,
+                        tankId: nozTankId || undefined,
+                        meterCapacity: Number(nozMeterCap) || 999999.99,
+                        active: editingNozId ? nozActive : true,
+                      },
+                      userProfile.uid,
+                      userProfile.displayName,
+                      effectiveRole
+                    );
+                    setEditingNozId(null);
                     setNozNumber('');
-                  }, 'Nozzle saved.');
+                    setNozTankId('');
+                    setNozMeterCap('999999.99');
+                    setNozActive(true);
+                  }, editingNozId ? 'Nozzle updated.' : 'Nozzle added.');
                 }}
-                className="grid grid-cols-3 gap-2"
+                className="grid grid-cols-1 sm:grid-cols-3 gap-2"
               >
                 <select value={nozDispenserId} onChange={(e) => setNozDispenserId(e.target.value)} className="px-2 py-1.5 border border-slate-300 rounded">
                   {masterData.dispensers.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
@@ -615,15 +955,83 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
                     <option value="MS">MS</option>
                     <option value="HSD">HSD</option>
                   </select>
-                  <button type="submit" disabled={saving} className="px-3 py-1.5 font-semibold text-white bg-slate-900 rounded">Add</button>
+                  <button type="submit" disabled={saving} className="px-3 py-1.5 font-semibold text-white bg-slate-900 rounded">
+                    {editingNozId ? 'Update' : 'Add'}
+                  </button>
                 </div>
+                {masterData.tanks.length > 0 && (
+                  <select value={nozTankId} onChange={(e) => setNozTankId(e.target.value)} className="sm:col-span-2 px-2 py-1.5 border border-slate-300 rounded">
+                    <option value="">Linked Tank (optional)</option>
+                    {masterData.tanks.map((t) => (
+                      <option key={t.id} value={t.id}>{t.tankCode} · {t.name} ({t.productCode})</option>
+                    ))}
+                  </select>
+                )}
+                <input
+                  type="number"
+                  step="0.01"
+                  min="1000"
+                  value={nozMeterCap}
+                  onChange={(e) => setNozMeterCap(e.target.value)}
+                  placeholder="Meter Cap (999999.99)"
+                  title="Rollover Meter Capacity"
+                  className="px-2 py-1.5 font-num border border-slate-300 rounded"
+                />
               </form>
             )}
             <div className="divide-y divide-slate-200 border border-slate-200 rounded-md">
-              {masterData.nozzles.map((n) => (
-                <div key={n.id} className="p-3 flex justify-between">
-                  <span><strong>{n.nozzleNumber}</strong> · {n.dispenserName} ({n.productCode})</span>
-                  <span>{n.active ? 'Active' : 'Disabled'}</span>
+              {masterData.nozzles.map((n: Nozzle) => (
+                <div key={n.id} className="p-3 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <strong className="text-slate-900">{n.nozzleNumber}</strong> · {n.dispenserName} ({n.productCode})
+                    {n.meterCapacity ? <span className="text-slate-500 font-num"> · Cap {n.meterCapacity}</span> : null}{' '}
+                    <span className={`ml-1.5 font-semibold ${n.active ? 'text-emerald-700' : 'text-red-700'}`}>
+                      {n.active ? 'Active' : 'Disabled'}
+                    </span>
+                  </div>
+                  {canEditMasterFields && (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => {
+                          setEditingNozId(n.id);
+                          setNozDispenserId(n.dispenserId);
+                          setNozNumber(n.nozzleNumber);
+                          setNozProduct(n.productCode);
+                          setNozTankId(n.tankId || '');
+                          setNozMeterCap(String(n.meterCapacity ?? 999999.99));
+                          setNozActive(n.active);
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-1 border border-slate-300 rounded hover:bg-slate-50"
+                      >
+                        <Edit2 className="w-3 h-3" /> Edit
+                      </button>
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() =>
+                          void runAction(
+                            () => saveNozzle({ ...n, active: !n.active }, userProfile.uid, userProfile.displayName, effectiveRole),
+                            `Nozzle ${n.nozzleNumber} ${!n.active ? 'enabled' : 'disabled'}.`
+                          )
+                        }
+                        className="px-2 py-1 border border-slate-300 rounded hover:bg-slate-50"
+                      >
+                        {n.active ? 'Disable' : 'Enable'}
+                      </button>
+                      {isSuperAdmin && (
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() => setDeleteTarget({ collectionName: 'nozzles', id: n.id, label: n.nozzleNumber })}
+                          className="inline-flex items-center gap-1 px-2 py-1 border border-red-200 text-red-700 rounded hover:bg-red-50"
+                        >
+                          <Trash2 className="w-3 h-3" /> Delete
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
@@ -634,31 +1042,65 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
       {/* Fuel Tanks */}
       {activeTab === 'tanks' && (
         <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-4 text-xs">
-          <h2 className="font-display text-base font-bold text-slate-900">Fuel Tanks (Capacity Master — e.g., 20,000 L)</h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="font-display text-base font-bold text-slate-900">Fuel Tanks (Capacity Master — e.g., 20,000 L)</h2>
+              <p className="text-slate-500 mt-0.5">
+                Tank capacity configured here enforces physical dip bounds and blocks abnormal tanker receipt anomalies (e.g., 10,12,000.47 L on a 20,000 L tank).
+              </p>
+            </div>
+            {editingTankId && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingTankId(null);
+                  setTankCode('');
+                  setTankName('');
+                  setTankProduct('MS');
+                  setTankCapacity('20000');
+                  setTankOpening('0');
+                  setTankMinSafe('2000');
+                  setTankActive(true);
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 border border-slate-300 rounded text-slate-700"
+              >
+                <X className="w-3.5 h-3.5" /> Cancel Edit
+              </button>
+            )}
+          </div>
           {canEditMasterFields && (
             <form
               onSubmit={(e) => {
                 e.preventDefault();
+                const existingTank = editingTankId ? masterData.tanks.find((x) => x.id === editingTankId) : null;
                 void runAction(async () => {
                   await saveFuelTank(
                     {
+                      id: editingTankId || undefined,
                       stationId,
-                      tankCode,
-                      name: tankName,
+                      tankCode: tankCode.trim(),
+                      name: tankName.trim(),
                       productCode: tankProduct,
                       capacityLitres: Number(tankCapacity),
-                      openingBookStock: Number(tankOpening),
-                      active: true,
+                      openingBookStock: Number(tankOpening) || 0,
+                      minSafeLevelLitres: Number(tankMinSafe) || 2000,
+                      recordVersion: existingTank?.recordVersion,
+                      active: editingTankId ? tankActive : true,
                     },
                     userProfile.uid,
                     userProfile.displayName,
                     effectiveRole
                   );
+                  setEditingTankId(null);
                   setTankCode('');
                   setTankName('');
-                }, 'Fuel tank saved.');
+                  setTankCapacity('20000');
+                  setTankOpening('0');
+                  setTankMinSafe('2000');
+                  setTankActive(true);
+                }, editingTankId ? 'Fuel tank updated.' : 'Fuel tank added.');
               }}
-              className="grid grid-cols-1 sm:grid-cols-6 gap-2"
+              className="grid grid-cols-1 sm:grid-cols-7 gap-2"
             >
               <input type="text" required value={tankCode} onChange={(e) => setTankCode(e.target.value)} placeholder="TANK-MS-02 *" className="px-2.5 py-2 border border-slate-300 rounded font-num" />
               <input type="text" required value={tankName} onChange={(e) => setTankName(e.target.value)} placeholder="Tank Name *" className="px-2.5 py-2 border border-slate-300 rounded" />
@@ -667,15 +1109,68 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
                 <option value="HSD">HSD</option>
               </select>
               <input type="number" min="1" required value={tankCapacity} onChange={(e) => setTankCapacity(e.target.value)} placeholder="Capacity (L) *" className="px-2.5 py-2 border border-slate-300 rounded font-num" />
-              <input type="number" min="0" required value={tankOpening} onChange={(e) => setTankOpening(e.target.value)} placeholder="Opening Stock (L)" className="px-2.5 py-2 border border-slate-300 rounded font-num" />
-              <button type="submit" disabled={saving} className="px-3 py-2 font-semibold text-white bg-slate-900 rounded">Add Tank</button>
+              <input type="number" min="0" required value={tankOpening} onChange={(e) => setTankOpening(e.target.value)} placeholder="Opening (L)" className="px-2.5 py-2 border border-slate-300 rounded font-num" />
+              <input type="number" min="0" value={tankMinSafe} onChange={(e) => setTankMinSafe(e.target.value)} placeholder="Min Safe (L)" className="px-2.5 py-2 border border-slate-300 rounded font-num" />
+              <button type="submit" disabled={saving} className="px-3 py-2 font-semibold text-white bg-slate-900 rounded">
+                {editingTankId ? 'Update Tank' : 'Add Tank'}
+              </button>
             </form>
           )}
           <div className="divide-y divide-slate-200 border border-slate-200 rounded-md">
-            {masterData.tanks.map((t) => (
-              <div key={t.id} className="p-3 flex justify-between">
-                <span><strong className="font-num">{t.tankCode}</strong> · {t.name} ({t.productCode}) · Capacity: <strong className="font-num">{t.capacityLitres.toLocaleString('en-IN')} L</strong></span>
-                <span className="font-num">Opening: {t.openingBookStock.toLocaleString('en-IN')} L</span>
+            {masterData.tanks.map((t: FuelTank) => (
+              <div key={t.id} className="p-3 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <strong className="font-num text-slate-900">{t.tankCode}</strong> · {t.name} ({t.productCode}) · Capacity:{' '}
+                  <strong className="font-num">{t.capacityLitres.toLocaleString('en-IN')} L</strong> · Opening:{' '}
+                  <span className="font-num">{t.openingBookStock.toLocaleString('en-IN')} L</span>{' '}
+                  <span className={`ml-1.5 font-semibold ${t.active ? 'text-emerald-700' : 'text-red-700'}`}>
+                    {t.active ? 'Active' : 'Disabled'}
+                  </span>
+                </div>
+                {canEditMasterFields && (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => {
+                        setEditingTankId(t.id);
+                        setTankCode(t.tankCode);
+                        setTankName(t.name);
+                        setTankProduct(t.productCode);
+                        setTankCapacity(String(t.capacityLitres));
+                        setTankOpening(String(t.openingBookStock));
+                        setTankMinSafe(String(t.minSafeLevelLitres ?? 2000));
+                        setTankActive(t.active);
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-1 border border-slate-300 rounded hover:bg-slate-50"
+                    >
+                      <Edit2 className="w-3 h-3" /> Edit
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() =>
+                        void runAction(
+                          () => saveFuelTank({ ...t, active: !t.active }, userProfile.uid, userProfile.displayName, effectiveRole),
+                          `Tank ${t.tankCode} ${!t.active ? 'enabled' : 'disabled'}.`
+                        )
+                      }
+                      className="px-2 py-1 border border-slate-300 rounded hover:bg-slate-50"
+                    >
+                      {t.active ? 'Disable' : 'Enable'}
+                    </button>
+                    {isSuperAdmin && (
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => setDeleteTarget({ collectionName: 'tanks', id: t.id, label: `${t.tankCode} (${t.name})` })}
+                        className="inline-flex items-center gap-1 px-2 py-1 border border-red-200 text-red-700 rounded hover:bg-red-50"
+                      >
+                        <Trash2 className="w-3 h-3" /> Delete
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             ))}
           </div>
@@ -685,7 +1180,12 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
       {/* D. Fuel Rates */}
       {activeTab === 'rates' && (
         <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-5 text-xs">
-          <h2 className="font-display text-base font-bold text-slate-900">D. Fuel Rates &amp; Effective-Date History</h2>
+          <div>
+            <h2 className="font-display text-base font-bold text-slate-900">D. Fuel Rates &amp; Effective-Date History</h2>
+            <p className="text-slate-500 mt-0.5">
+              Post new MS/HSD selling rates effective from any business date. Historical rate entries are append-only so earlier dates never lose their original rate.
+            </p>
+          </div>
           {canEditMasterFields && (
             <form
               onSubmit={(e) => {
@@ -732,29 +1232,109 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
       {/* E. Shifts */}
       {activeTab === 'shifts' && (
         <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-4 text-xs">
-          <h2 className="font-display text-base font-bold text-slate-900">E. Operational Shifts</h2>
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="font-display text-base font-bold text-slate-900">E. Operational Shifts</h2>
+            {editingShiftId && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingShiftId(null);
+                  setShiftName('');
+                  setShiftStart('06:00');
+                  setShiftEnd('14:00');
+                  setShiftActive(true);
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 border border-slate-300 rounded text-slate-700"
+              >
+                <X className="w-3.5 h-3.5" /> Cancel Edit
+              </button>
+            )}
+          </div>
           {canEditMasterFields && (
             <form
               onSubmit={(e) => {
                 e.preventDefault();
                 void runAction(async () => {
-                  await saveShift({ stationId, name: shiftName, startTime: shiftStart, endTime: shiftEnd, active: true }, userProfile.uid, userProfile.displayName, effectiveRole);
+                  await saveShift(
+                    {
+                      id: editingShiftId || undefined,
+                      stationId,
+                      name: shiftName.trim(),
+                      startTime: shiftStart,
+                      endTime: shiftEnd,
+                      active: editingShiftId ? shiftActive : true,
+                    },
+                    userProfile.uid,
+                    userProfile.displayName,
+                    effectiveRole
+                  );
+                  setEditingShiftId(null);
                   setShiftName('');
-                }, 'Shift saved.');
+                  setShiftStart('06:00');
+                  setShiftEnd('14:00');
+                  setShiftActive(true);
+                }, editingShiftId ? 'Shift updated.' : 'Shift added.');
               }}
               className="flex flex-wrap gap-2"
             >
               <input type="text" required value={shiftName} onChange={(e) => setShiftName(e.target.value)} placeholder="Shift Name" className="flex-1 px-3 py-2 border border-slate-300 rounded" />
               <input type="time" value={shiftStart} onChange={(e) => setShiftStart(e.target.value)} className="px-3 py-2 font-num border border-slate-300 rounded" />
               <input type="time" value={shiftEnd} onChange={(e) => setShiftEnd(e.target.value)} className="px-3 py-2 font-num border border-slate-300 rounded" />
-              <button type="submit" disabled={saving} className="px-4 py-2 font-semibold text-white bg-slate-900 rounded">Add Shift</button>
+              <button type="submit" disabled={saving} className="px-4 py-2 font-semibold text-white bg-slate-900 rounded">
+                {editingShiftId ? 'Update Shift' : 'Add Shift'}
+              </button>
             </form>
           )}
           <div className="divide-y divide-slate-200 border border-slate-200 rounded-md">
-            {masterData.shifts.map((s) => (
-              <div key={s.id} className="p-3 flex justify-between">
-                <span><strong>{s.name}</strong> ({s.startTime}–{s.endTime})</span>
-                <span>{s.active ? 'Active' : 'Disabled'}</span>
+            {masterData.shifts.map((s: Shift) => (
+              <div key={s.id} className="p-3 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <strong className="text-slate-900">{s.name}</strong> ({s.startTime}–{s.endTime}){' '}
+                  <span className={`ml-1.5 font-semibold ${s.active ? 'text-emerald-700' : 'text-red-700'}`}>
+                    {s.active ? 'Active' : 'Disabled'}
+                  </span>
+                </div>
+                {canEditMasterFields && (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => {
+                        setEditingShiftId(s.id);
+                        setShiftName(s.name);
+                        setShiftStart(s.startTime);
+                        setShiftEnd(s.endTime);
+                        setShiftActive(s.active);
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-1 border border-slate-300 rounded hover:bg-slate-50"
+                    >
+                      <Edit2 className="w-3 h-3" /> Edit
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() =>
+                        void runAction(
+                          () => saveShift({ ...s, active: !s.active }, userProfile.uid, userProfile.displayName, effectiveRole),
+                          `Shift ${s.name} ${!s.active ? 'enabled' : 'disabled'}.`
+                        )
+                      }
+                      className="px-2 py-1 border border-slate-300 rounded hover:bg-slate-50"
+                    >
+                      {s.active ? 'Disable' : 'Enable'}
+                    </button>
+                    {isSuperAdmin && (
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => setDeleteTarget({ collectionName: 'shifts', id: s.id, label: s.name })}
+                        className="inline-flex items-center gap-1 px-2 py-1 border border-red-200 text-red-700 rounded hover:bg-red-50"
+                      >
+                        <Trash2 className="w-3 h-3" /> Delete
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             ))}
           </div>
@@ -764,15 +1344,51 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
       {/* F. Payment Modes */}
       {activeTab === 'paymentModes' && (
         <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-4 text-xs">
-          <h2 className="font-display text-base font-bold text-slate-900">F. Payment Modes</h2>
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="font-display text-base font-bold text-slate-900">F. Payment Modes</h2>
+            {editingPmId && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingPmId(null);
+                  setPmName('');
+                  setPmCategory('digital');
+                  setPmReqRef(true);
+                  setPmTrackBank(true);
+                  setPmActive(true);
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 border border-slate-300 rounded text-slate-700"
+              >
+                <X className="w-3.5 h-3.5" /> Cancel Edit
+              </button>
+            )}
+          </div>
           {canEditMasterFields && (
             <form
               onSubmit={(e) => {
                 e.preventDefault();
                 void runAction(async () => {
-                  await savePaymentMode({ stationId, name: pmName, category: pmCategory, requiresReference: pmReqRef, trackBankSettlement: pmCategory === 'digital' ? pmTrackBank : false, active: true }, userProfile.uid, userProfile.displayName, effectiveRole);
+                  await savePaymentMode(
+                    {
+                      id: editingPmId || undefined,
+                      stationId,
+                      name: pmName.trim(),
+                      category: pmCategory,
+                      requiresReference: pmReqRef,
+                      trackBankSettlement: pmCategory === 'digital' ? pmTrackBank : false,
+                      active: editingPmId ? pmActive : true,
+                    },
+                    userProfile.uid,
+                    userProfile.displayName,
+                    effectiveRole
+                  );
+                  setEditingPmId(null);
                   setPmName('');
-                }, 'Payment mode saved.');
+                  setPmCategory('digital');
+                  setPmReqRef(true);
+                  setPmTrackBank(true);
+                  setPmActive(true);
+                }, editingPmId ? 'Payment mode updated.' : 'Payment mode added.');
               }}
               className="grid grid-cols-1 md:grid-cols-4 gap-2"
             >
@@ -790,14 +1406,66 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
                   </span>
                 )}
               </label>
-              <button type="submit" disabled={saving} className="px-4 py-2 font-semibold text-white bg-slate-900 rounded">Add Mode</button>
+              <button type="submit" disabled={saving} className="px-4 py-2 font-semibold text-white bg-slate-900 rounded">
+                {editingPmId ? 'Update Mode' : 'Add Mode'}
+              </button>
             </form>
           )}
           <div className="divide-y divide-slate-200 border border-slate-200 rounded-md">
-            {masterData.paymentModes.map((m) => (
-              <div key={m.id} className="p-3 flex justify-between">
-                <span><strong>{m.name}</strong> · {m.category.toUpperCase()}</span>
-                <span>{m.active ? 'Active' : 'Disabled'}</span>
+            {masterData.paymentModes.map((m: PaymentMode) => (
+              <div key={m.id} className="p-3 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <strong className="text-slate-900">{m.name}</strong> · {m.category.toUpperCase()} ·{' '}
+                  <span className="text-slate-500">
+                    {m.requiresReference ? 'Ref required' : 'Ref optional'}
+                    {m.trackBankSettlement ? ' · Tracks UTR settlement' : ''}
+                  </span>{' '}
+                  <span className={`ml-1.5 font-semibold ${m.active ? 'text-emerald-700' : 'text-red-700'}`}>
+                    {m.active ? 'Active' : 'Disabled'}
+                  </span>
+                </div>
+                {canEditMasterFields && (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => {
+                        setEditingPmId(m.id);
+                        setPmName(m.name);
+                        setPmCategory(m.category);
+                        setPmReqRef(Boolean(m.requiresReference));
+                        setPmTrackBank(Boolean(m.trackBankSettlement));
+                        setPmActive(m.active);
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-1 border border-slate-300 rounded hover:bg-slate-50"
+                    >
+                      <Edit2 className="w-3 h-3" /> Edit
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() =>
+                        void runAction(
+                          () => savePaymentMode({ ...m, active: !m.active }, userProfile.uid, userProfile.displayName, effectiveRole),
+                          `Payment mode ${m.name} ${!m.active ? 'enabled' : 'disabled'}.`
+                        )
+                      }
+                      className="px-2 py-1 border border-slate-300 rounded hover:bg-slate-50"
+                    >
+                      {m.active ? 'Disable' : 'Enable'}
+                    </button>
+                    {isSuperAdmin && (
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => setDeleteTarget({ collectionName: 'paymentModes', id: m.id, label: m.name })}
+                        className="inline-flex items-center gap-1 px-2 py-1 border border-red-200 text-red-700 rounded hover:bg-red-50"
+                      >
+                        <Trash2 className="w-3 h-3" /> Delete
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             ))}
           </div>
@@ -807,31 +1475,104 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
       {/* G. Expense Categories */}
       {activeTab === 'expenseCategories' && (
         <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-4 text-xs">
-          <h2 className="font-display text-base font-bold text-slate-900">G. Expense Categories</h2>
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="font-display text-base font-bold text-slate-900">G. Expense Categories</h2>
+            {editingCatId && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingCatId(null);
+                  setCatName('');
+                  setCatDesc('');
+                  setCatActive(true);
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 border border-slate-300 rounded text-slate-700"
+              >
+                <X className="w-3.5 h-3.5" /> Cancel Edit
+              </button>
+            )}
+          </div>
           {canEditMasterFields && (
             <form
               onSubmit={(e) => {
                 e.preventDefault();
                 void runAction(async () => {
-                  await saveExpenseCategory({ stationId, name: catName, description: catDesc, active: true }, userProfile.uid, userProfile.displayName, effectiveRole);
+                  await saveExpenseCategory(
+                    {
+                      id: editingCatId || undefined,
+                      stationId,
+                      name: catName.trim(),
+                      description: catDesc.trim(),
+                      active: editingCatId ? catActive : true,
+                    },
+                    userProfile.uid,
+                    userProfile.displayName,
+                    effectiveRole
+                  );
+                  setEditingCatId(null);
                   setCatName('');
                   setCatDesc('');
-                }, 'Expense category saved.');
+                  setCatActive(true);
+                }, editingCatId ? 'Expense category updated.' : 'Expense category added.');
               }}
               className="flex flex-wrap gap-2"
             >
               <input type="text" required value={catName} onChange={(e) => setCatName(e.target.value)} placeholder="Category Name" className="flex-1 px-3 py-2 border border-slate-300 rounded" />
               <input type="text" value={catDesc} onChange={(e) => setCatDesc(e.target.value)} placeholder="Description" className="flex-1 px-3 py-2 border border-slate-300 rounded" />
               <button type="submit" disabled={saving} className="inline-flex items-center gap-1 px-4 py-2 font-semibold text-white bg-slate-900 rounded">
-                <Plus className="w-3.5 h-3.5" /> Add
+                <Plus className="w-3.5 h-3.5" /> {editingCatId ? 'Update' : 'Add'}
               </button>
             </form>
           )}
           <div className="divide-y divide-slate-200 border border-slate-200 rounded-md">
-            {masterData.expenseCategories.map((c) => (
-              <div key={c.id} className="p-3 flex justify-between">
-                <span><strong>{c.name}</strong> {c.description ? `— ${c.description}` : ''}</span>
-                <span>{c.active ? 'Active' : 'Disabled'}</span>
+            {masterData.expenseCategories.map((c: ExpenseCategory) => (
+              <div key={c.id} className="p-3 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <strong className="text-slate-900">{c.name}</strong> {c.description ? `— ${c.description}` : ''}{' '}
+                  <span className={`ml-1.5 font-semibold ${c.active ? 'text-emerald-700' : 'text-red-700'}`}>
+                    {c.active ? 'Active' : 'Disabled'}
+                  </span>
+                </div>
+                {canEditMasterFields && (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => {
+                        setEditingCatId(c.id);
+                        setCatName(c.name);
+                        setCatDesc(c.description || '');
+                        setCatActive(c.active);
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-1 border border-slate-300 rounded hover:bg-slate-50"
+                    >
+                      <Edit2 className="w-3 h-3" /> Edit
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() =>
+                        void runAction(
+                          () => saveExpenseCategory({ ...c, active: !c.active }, userProfile.uid, userProfile.displayName, effectiveRole),
+                          `Expense category ${c.name} ${!c.active ? 'enabled' : 'disabled'}.`
+                        )
+                      }
+                      className="px-2 py-1 border border-slate-300 rounded hover:bg-slate-50"
+                    >
+                      {c.active ? 'Disable' : 'Enable'}
+                    </button>
+                    {isSuperAdmin && (
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => setDeleteTarget({ collectionName: 'expenseCategories', id: c.id, label: c.name })}
+                        className="inline-flex items-center gap-1 px-2 py-1 border border-red-200 text-red-700 rounded hover:bg-red-50"
+                      >
+                        <Trash2 className="w-3 h-3" /> Delete
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             ))}
           </div>
@@ -887,6 +1628,7 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
                         allowOperatorEditDrafts,
                         requireClosingRemarks,
                         pettyCashFloatAmount: Number(pettyCashFloatAmount) || DEFAULT_PETTY_CASH_FLOAT,
+                        defaultMeterCapacity: Number(defaultMeterCapacity) || 999999.99,
                       },
                       userProfile.uid,
                       userProfile.displayName,
@@ -908,7 +1650,7 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
       {activeTab === 'general' && (
         <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-5 text-xs">
           <h2 className="font-display text-base font-bold text-slate-900">I. General Settings</h2>
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-5 gap-4">
             <div>
               <label className="block font-medium text-slate-700 mb-1">Currency</label>
               <input type="text" disabled={!canEditMasterFields} value={currency} onChange={(e) => setCurrency(e.target.value)} className="w-full px-3 py-2 font-num border border-slate-300 rounded-md disabled:bg-slate-100" />
@@ -919,13 +1661,39 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
             </div>
             <div>
               <label className="block font-medium text-slate-700 mb-1">Date Format</label>
-              <input type="text" disabled value={dateFormat} className="w-full px-3 py-2 font-num border border-slate-300 rounded-md bg-slate-100" />
+              <input type="text" disabled={!canEditMasterFields} value={dateFormat} onChange={(e) => setDateFormat(e.target.value)} className="w-full px-3 py-2 font-num border border-slate-300 rounded-md disabled:bg-slate-100" />
             </div>
             <div>
               <label className="block font-medium text-slate-700 mb-1">Petty Cash Float (₹)</label>
-              <input type="number" disabled={!canEditMasterFields} value={pettyCashFloatAmount} onChange={(e) => setPettyCashFloatAmount(e.target.value)} className="w-full px-3 py-2 font-num border border-slate-300 rounded-md disabled:bg-slate-100" />
+              <input type="number" min="0" disabled={!canEditMasterFields} value={pettyCashFloatAmount} onChange={(e) => setPettyCashFloatAmount(e.target.value)} className="w-full px-3 py-2 font-num border border-slate-300 rounded-md disabled:bg-slate-100" />
             </div>
-            <div className="md:col-span-4">
+            <div>
+              <label className="block font-medium text-slate-700 mb-1">Default Meter Capacity (L)</label>
+              <input type="number" min="1000" step="0.01" disabled={!canEditMasterFields} value={defaultMeterCapacity} onChange={(e) => setDefaultMeterCapacity(e.target.value)} className="w-full px-3 py-2 font-num border border-slate-300 rounded-md disabled:bg-slate-100" />
+            </div>
+            <div className="md:col-span-5 flex flex-wrap gap-6 pt-1">
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={!canEditMasterFields}
+                  checked={allowOperatorEditDrafts}
+                  onChange={(e) => setAllowOperatorEditDrafts(e.target.checked)}
+                  className="w-4 h-4 accent-slate-900"
+                />
+                <span className="font-medium text-slate-700">Allow Shift Operators to edit DRAFT shift entries</span>
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={!canEditMasterFields}
+                  checked={requireClosingRemarks}
+                  onChange={(e) => setRequireClosingRemarks(e.target.checked)}
+                  className="w-4 h-4 accent-slate-900"
+                />
+                <span className="font-medium text-slate-700">Require mandatory remarks when closing a business day</span>
+              </label>
+            </div>
+            <div className="md:col-span-5">
               <label className="block font-medium text-slate-700 mb-1">Report Footer Disclaimer</label>
               <input type="text" disabled={!canEditMasterFields} value={reportFooterNote} onChange={(e) => setReportFooterNote(e.target.value)} className="w-full px-3 py-2 border border-slate-300 rounded-md disabled:bg-slate-100" />
             </div>
@@ -949,6 +1717,7 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
                           allowOperatorEditDrafts,
                           requireClosingRemarks,
                           pettyCashFloatAmount: Number(pettyCashFloatAmount) || DEFAULT_PETTY_CASH_FLOAT,
+                          defaultMeterCapacity: Number(defaultMeterCapacity) || 999999.99,
                         },
                         userProfile.uid,
                         userProfile.displayName,
@@ -1104,29 +1873,386 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
 
       {/* Product Guide & Formulas */}
       {activeTab === 'productGuide' && (
-        <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-4 text-xs leading-relaxed text-slate-700">
-          <h2 className="font-display text-base font-bold text-slate-900">Product Guide &amp; Authoritative Formulas</h2>
-          <ul className="space-y-2 list-disc list-inside">
-            <li><strong>Retail Sales:</strong> Net Litres = Closing Meter − Opening Meter − Testing; Sales Amount = Net Litres × Applicable Rate.</li>
-            <li><strong>Meter Rollover:</strong> Net Litres = (Configured Meter Capacity − Opening + Closing) − Testing (requires explicit rollover flag, reference, and reason).</li>
-            <li><strong>Tank Stock:</strong> Closing Book Stock = Opening Book Stock + Approved Tanker Receipts − Meter Sales ± Approved Stock Adjustments; Stock Variance = Physical Dip Stock − Closing Book Stock.</li>
-            <li><strong>Cash Reconciliation:</strong> Expected Cash = Retail Cash Collections − Cash Drawer Expenses (Petty Cash ₹5,000 float and Lubricants Cash strictly excluded); Cash Reconciliation Difference = Actual Cash − Expected Cash.</li>
-            <li><strong>Lubricants Stock:</strong> Closing Stock = Opening Stock + Purchases − Sales − Approved Write-offs ± Approved Adjustments.</li>
-          </ul>
+        <div className="space-y-5 text-xs leading-relaxed text-slate-700">
+          <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-2">
+            <div className="flex items-center gap-2">
+              <BookOpen className="w-4 h-4 text-slate-900" aria-hidden="true" />
+              <h2 className="font-display text-base font-bold text-slate-900">
+                Product Guide &amp; Authoritative Financial Formulas — DURAI ENERGY FUELS
+              </h2>
+            </div>
+            <p className="text-slate-600">
+              FuelVision 360 enforces one single-source-of-truth calculation engine across every screen, Daily Summary, and all 16 Reports. No screen invents its own totals, and historical records (including the 17-12-2026 baseline) are never silently altered.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-2">
+              <h3 className="font-display text-sm font-bold text-slate-900">1. Retail MS &amp; HSD Nozzle Sales</h3>
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded font-num text-[11px] space-y-1">
+                <div><strong>Net Litres</strong> = Closing Meter − Opening Meter − Testing (L)</div>
+                <div><strong>Sales Amount (₹)</strong> = Net Litres × Applicable Selling Rate (₹/L)</div>
+                <div><strong>Meter Rollover Net Litres</strong> = (Configured Meter Capacity − Opening + Closing) − Testing</div>
+              </div>
+              <ul className="list-disc list-inside space-y-1 text-slate-600">
+                <li><strong>Opening Carryover:</strong> Suggested strictly from the prior <strong>APPROVED</strong> shift&apos;s closing reading (never from DRAFT or SUBMITTED shifts). Overriding requires a mandatory reason.</li>
+                <li><strong>Validation:</strong> Closing ≥ Opening (unless explicit Rollover flag + reference + reason), Testing ≥ 0, Net Litres ≥ 0, Rate &gt; 0.</li>
+                <li><strong>Historical Rate Protection:</strong> Effective-date rate history ensures past dates always use the rate valid on that business date.</li>
+              </ul>
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-2">
+              <h3 className="font-display text-sm font-bold text-slate-900">2. Tank Stock, Tanker Receipts &amp; Tank Dips</h3>
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded font-num text-[11px] space-y-1">
+                <div><strong>Closing Book Stock</strong> = Opening Book Stock + Approved Tanker Receipts − Meter Sales ± Approved Stock Adjustments</div>
+                <div><strong>Stock Variance (L)</strong> = Physical Dip Stock − Closing Book Stock</div>
+              </div>
+              <ul className="list-disc list-inside space-y-1 text-slate-600">
+                <li><strong>Dip Independence:</strong> Tank dip variance NEVER automatically changes Book Stock. Only an explicitly authorized Stock Adjustment alters Book Stock.</li>
+                <li><strong>Capacity Guardrail:</strong> Tank capacity (e.g., 20,000 L) blocks abnormal tanker receipts (such as 10,12,000.47 L) or forces mandatory exception review before acceptance.</li>
+                <li><strong>Lifecycle:</strong> Tank Dips enforce DRAFT → SUBMITTED → APPROVED (immutable once approved).</li>
+              </ul>
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-2">
+              <h3 className="font-display text-sm font-bold text-slate-900">3. Collections, Payment Custody &amp; UTR Settlement</h3>
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded font-num text-[11px] space-y-1">
+                <div><strong>Total Received Collections</strong> = Retail Cash + UPI/Paytm + Card/POS + Other</div>
+                <div><strong>Total Accounted Sales</strong> = Total Received Collections + Credit Sales (Receivables)</div>
+                <div><strong>Sales vs Accounted Diff</strong> = Combined Fuel Sales − Total Accounted Sales</div>
+              </div>
+              <ul className="list-disc list-inside space-y-1 text-slate-600">
+                <li><strong>Digital Lifecycle:</strong> Digital receipts (UPI / Paytm / Card / POS) always start as <strong>PENDING</strong> → <strong>SUBMITTED</strong> → <strong>SETTLED</strong>. Card/POS is never merged into physical drawer cash.</li>
+                <li><strong>UTR Idempotency:</strong> Normalized UTRs are registered in an atomic `utrRegistry`; concurrent or repeated settlement of the same UTR is blocked. Reversals create an independent reversal record rather than deleting history.</li>
+              </ul>
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-2">
+              <h3 className="font-display text-sm font-bold text-slate-900">4. Cash Denominations, Petty Cash &amp; Daily Reconciliation</h3>
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded font-num text-[11px] space-y-1">
+                <div><strong>Physical Cash Total</strong> = Σ (Note/Coin Value × Count) across ₹500 to ₹1</div>
+                <div><strong>Expected Drawer Cash</strong> = Retail Cash Collections − Cash Drawer Expenses</div>
+                <div><strong>Cash Reconciliation Diff</strong> = Actual Physical Cash − Expected Drawer Cash</div>
+              </div>
+              <ul className="list-disc list-inside space-y-1 text-slate-600">
+                <li><strong>Strict Custody Separation:</strong> The ₹5,000 Petty Cash Float, Lubricants Cash, Digital Collections, Card/POS Collections, and Credit Receivables are tracked in separate custody buckets and never double-counted into Drawer Cash.</li>
+                <li><strong>Short / Excess Cash:</strong> Negative difference displays as <em>Cash Reconciliation Difference (Short Cash)</em>; positive displays as <em>(Excess Cash)</em>. Differences are never auto-posted as expenses or profit.</li>
+              </ul>
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-2">
+              <h3 className="font-display text-sm font-bold text-slate-900">5. Credit Ledger &amp; Customer Identity Integrity</h3>
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded font-num text-[11px] space-y-1">
+                <div><strong>Customer Outstanding</strong> = Σ Credit Sales − Σ Credit Collections ± Approved Adjustments</div>
+              </div>
+              <ul className="list-disc list-inside space-y-1 text-slate-600">
+                <li><strong>Normalized Customers:</strong> Case/whitespace variants (e.g., &ldquo;Balu &amp; co&rdquo; vs &ldquo;Balu &amp; Co&rdquo;) resolve to one canonical customer identity without silently merging distinct parties.</li>
+                <li><strong>Immutable Ledger:</strong> Every balance is computed directly from ledger rows; duplicate receipt references and unauthorized negative balances are blocked, and corrections use explicit reversals.</li>
+              </ul>
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-2">
+              <h3 className="font-display text-sm font-bold text-slate-900">6. Lubricants Stock Ledger &amp; 17-12-2026 Baseline</h3>
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded font-num text-[11px] space-y-1">
+                <div><strong>SKU Closing Stock</strong> = Opening Stock + Purchases − Sales − Approved Write-offs ± Approved Adjustments</div>
+              </div>
+              <ul className="list-disc list-inside space-y-1 text-slate-600">
+                <li><strong>Separate Lubes Cash:</strong> Daily Lubricants cash is reported separately and never silently merged into Retail Fuel Drawer Cash.</li>
+                <li><strong>Baseline Preservation:</strong> Historical entries (17-12-2026 baseline, HP SKUTEX 800 ML, 2T Machine 1 meter history, and historical Cash Diff anomaly dates 11-12-2026, 20-12-2026, 21-12-2026) remain visible and untouched.</li>
+              </ul>
+            </div>
+          </div>
         </div>
       )}
 
       {/* Screen Flow & Usage Guide */}
       {activeTab === 'screenFlow' && (
-        <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-3 text-xs leading-relaxed text-slate-700">
-          <h2 className="font-display text-base font-bold text-slate-900">Screen Flow &amp; Daily Operational Guide</h2>
-          <ol className="list-decimal list-inside space-y-1.5">
-            <li><strong>Shift Operator:</strong> Enter Retail MS &amp; HSD nozzle readings (DRAFT → SUBMITTED), Tank Dips, Collections (Digital starts PENDING), Credit Slips, Cash Denomination tally, and Expenses.</li>
-            <li><strong>Supervisor / Manager:</strong> Review &amp; approve shifts, settle digital payments with normalized UTR, approve tank dips &amp; cash tallies, and close business day.</li>
-            <li><strong>Owner:</strong> Review financial reports &amp; audit logs, mark closed days VERIFIED, authorize exceptional unlocks/reopens/reversals &amp; stock adjustments.</li>
-            <li><strong>Admin:</strong> Manage shared staff directory and permitted administrative screens (strictly excluded from H. Modules, Reference Data Loaders, and Super Admin role administration).</li>
-            <li><strong>Super Admin:</strong> Full governance including H. Modules, 17-12-2026 Reference Register Loader, Super Admin role management, and protected field editing.</li>
-          </ol>
+        <div className="space-y-6 text-xs leading-relaxed text-slate-700">
+          {/* Overview Banner */}
+          <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-3">
+            <div className="flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 text-emerald-700" aria-hidden="true" />
+              <h2 className="font-display text-base font-bold text-slate-900">
+                Complete Screen Flow &amp; Operational Usage Guide — DURAI ENERGY FUELS
+              </h2>
+            </div>
+            <p className="text-slate-600">
+              This guide explains the exact end-to-end daily petrol pump workflow across every screen in FuelVision 360: <strong>what each screen is</strong>, <strong>why it exists</strong>, <strong>who uses it</strong>, <strong>how to operate it step by step</strong>, and <strong>how data flows from shift opening to final owner verification and statutory reporting</strong>.
+            </p>
+
+            {/* Visual End-to-End Daily Flow Pipeline */}
+            <div className="pt-2">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 mb-2">
+                End-to-End Daily Business-Date Workflow (Follow in Sequence)
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                {[
+                  '1. Dashboard (Select Date)',
+                  '2. Retail MS & HSD (Meter Readings)',
+                  '3. Tank Stock & Dip (Receipts & Dip)',
+                  '4. Collections (Cash / UPI / POS / Credit)',
+                  '5. Credit Ledger (Party Slips & Receipts)',
+                  '6. Cash Denominations (Note/Coin Count)',
+                  '7. Expenses (Vouchers & Custody)',
+                  '8. Lubricants (SKU & 2T — Optional)',
+                  '9. Daily Summary (Reconcile & Close)',
+                  '10. Reports & Audit (16 Reports)',
+                  '11. Admin / Super Admin (Governance)',
+                ].map((step, idx, arr) => (
+                  <React.Fragment key={step}>
+                    <span className="px-2.5 py-1.5 bg-slate-900 text-white rounded font-medium">
+                      {step}
+                    </span>
+                    {idx < arr.length - 1 && (
+                      <ArrowRight className="w-3.5 h-3.5 text-slate-400 shrink-0" aria-hidden="true" />
+                    )}
+                  </React.Fragment>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* 5-Role Handoff & Lifecycle Matrix */}
+          <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-3">
+            <h3 className="font-display text-sm font-bold text-slate-900">
+              Five-Role Operational Handoff &amp; Approval Chain
+            </h3>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                    <th className="py-2 px-3">Role</th>
+                    <th className="py-2 px-3">Primary Screens Used</th>
+                    <th className="py-2 px-3">Operational Responsibilities</th>
+                    <th className="py-2 px-3">Explicit Restrictions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  <tr>
+                    <td className="py-2.5 px-3 font-semibold text-slate-900 whitespace-nowrap">1. Shift Operator</td>
+                    <td className="py-2.5 px-3">Dashboard, Retail MS &amp; HSD, Tank Stock &amp; Dip, Collections, Credit Ledger, Cash Denominations, Expenses, Lubricants</td>
+                    <td className="py-2.5 px-3">Enter nozzle meter readings, tank dips, daily cash/UPI/card/credit collections, credit slips, note/coin counts, and station vouchers. Save as <strong>DRAFT</strong> and click <strong>Submit for Review</strong>.</td>
+                    <td className="py-2.5 px-3 text-slate-600">Cannot approve own shifts, unlock approved records, settle bank UTRs, close business days, or access Admin/Super Admin.</td>
+                  </tr>
+                  <tr>
+                    <td className="py-2.5 px-3 font-semibold text-slate-900 whitespace-nowrap">2. Supervisor / Manager</td>
+                    <td className="py-2.5 px-3">All Operational Screens, Daily Summary, Reports &amp; Audit</td>
+                    <td className="py-2.5 px-3">Verify submitted shifts &amp; tank dips, approve or return for correction (with mandatory reason), settle digital payments with UTR, approve cash denominations &amp; expenses, and transition Daily Summary to <strong>CLOSED</strong>.</td>
+                    <td className="py-2.5 px-3 text-slate-600">Cannot self-approve own entries, cannot reopen closed days, cannot edit Super Admin config or run Reference Loaders.</td>
+                  </tr>
+                  <tr>
+                    <td className="py-2.5 px-3 font-semibold text-slate-900 whitespace-nowrap">3. Owner</td>
+                    <td className="py-2.5 px-3">Dashboard, Daily Summary, Reports &amp; Audit, Operational Review</td>
+                    <td className="py-2.5 px-3">Audit daily financial reconciliation, mark closed days <strong>VERIFIED</strong>, inspect Cash Diff anomalies &amp; stock variances, authorize exceptional shift unlocks, day reopens, stock adjustments, and payment/expense reversals.</td>
+                    <td className="py-2.5 px-3 text-slate-600">Cannot modify H. Modules or execute 17-12-2026 Reference Data Loaders.</td>
+                  </tr>
+                  <tr>
+                    <td className="py-2.5 px-3 font-semibold text-slate-900 whitespace-nowrap">4. Admin</td>
+                    <td className="py-2.5 px-3">All Operations + Admin Panel (Staff Directory, Reports Config &amp; Master Views)</td>
+                    <td className="py-2.5 px-3">Manage the shared Staff Directory (add/edit/deactivate staff, assign roles up to Admin), review all administrative tabs and Audit Logs.</td>
+                    <td className="py-2.5 px-3 text-slate-600">Strictly excluded from <strong>H. Modules</strong>, <strong>Reference Data Loaders</strong>, <strong>Super Admin role assignment</strong>, and Super Admin-only protected field edits.</td>
+                  </tr>
+                  <tr>
+                    <td className="py-2.5 px-3 font-semibold text-slate-900 whitespace-nowrap">5. Super Admin</td>
+                    <td className="py-2.5 px-3">Full Access to Every Screen &amp; All 16 Super Admin Tabs</td>
+                    <td className="py-2.5 px-3">Full system governance: add/edit/enable/disable/delete master catalogs, update fuel rates, toggle <strong>H. Modules</strong>, configure all <strong>16 Reports</strong>, run <strong>17-12-2026 Reference Register Loader</strong>, and manage Super Admin roles.</td>
+                    <td className="py-2.5 px-3 text-slate-600">Immutable Audit Logs and baseline history cannot be physically erased even by Super Admin.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Detailed Screen-by-Screen Playbook */}
+          <div className="space-y-4">
+            <h3 className="font-display text-sm font-bold text-slate-900">
+              Detailed Screen-by-Screen Reference (What · Why · Who · How to Use · Controls · Flow)
+            </h3>
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {[
+                {
+                  title: '1. Dashboard',
+                  badge: 'Daily Command Center',
+                  what: 'Real-time executive overview of the selected Business Date showing MS & HSD sales, combined fuel revenue, expenses, cash/UPI/POS/credit breakdown, Fuel Stock Book Position, Total Outstanding Customer Credit, and 10-day sales trend charts.',
+                  why: 'Lets operators, supervisors, and owners spot missing shifts, pending digital settlements, cash variance, low tank stock, or high credit receivables in one glance before closing the day.',
+                  who: 'All 5 roles (read-only KPI summary with quick navigation shortcuts).',
+                  how: [
+                    'Pick the target Business Date in the top bar (all KPIs strictly filter by Business Date).',
+                    'Check Reconciliation status (Matched / Variance / Pending Cash Count) and Shifts Saved count.',
+                    'Click quick-action buttons (Enter Nozzle Readings, Collections, Tank Stock & Dip, Credit Ledger, Daily Summary) to jump straight into pending tasks.',
+                  ],
+                  flow: 'Aggregates live data from Retail MS & HSD, Tank Stock, Collections, Credit Ledger, Cash Denominations, Expenses, and Daily Closings.',
+                },
+                {
+                  title: '2. Retail MS & HSD',
+                  badge: 'DRAFT → SUBMITTED → APPROVED (Hard Lock)',
+                  what: 'Shift-wise combined MS (Petrol) & HSD (Diesel) dispenser nozzle meter reading register.',
+                  why: 'Establishes the authoritative daily fuel volume dispensed and expected revenue per shift, preventing meter manipulation, duplicate shift entries, or unauthorized post-approval edits.',
+                  who: 'Shift Operator enters & submits; Supervisor/Manager or Owner approves/returns; Owner or Super Admin performs exceptional audited unlocks.',
+                  how: [
+                    'Select the Shift and assigned Staff Operator (pulled live from the shared Staff Directory).',
+                    'Review auto-suggested Opening Meter readings carried forward from the prior APPROVED shift (if overriding, enter the mandatory override reason).',
+                    'Enter Closing Meter and Testing (L) for each nozzle. Net Litres and Sales Amount calculate automatically using the effective rate for the Business Date.',
+                    'For genuine mechanical/digital meter wrap-around, tick Rollover and provide Rollover Reference & Reason.',
+                    'Click Save Draft while shift is running, then Submit for Review at shift handover. Once APPROVED, all inputs hard-lock.',
+                  ],
+                  flow: 'Feeds Net Litres into Tank Stock Book deductions, and feeds MS/HSD Revenue into Daily Summary and Reports (Reports 1–6 & 10–11).',
+                },
+                {
+                  title: '3. Tank Stock & Dip',
+                  badge: 'Book Stock vs Physical Dip Control',
+                  what: 'Separate operational hub for Underground Tanker Receipts (HPCL loads), Daily Physical Tank Dip readings, and Authorized Stock Adjustments.',
+                  why: 'Keeps physical tank custody separate from retail nozzle meters, detects underground leakage/evaporation/short deliveries, and blocks impossible quantities (e.g., 10,12,000.47 L on a 20,000 L tank).',
+                  who: 'Operator logs receipts & dips; Supervisor approves; Owner/Super Admin authorizes abnormal exceptions & stock adjustments.',
+                  how: [
+                    'When a tanker arrives, enter Tank, Invoice Number (duplicate invoices blocked), Quantity (L), and Supplier/Vehicle details. Quantities exceeding tank capacity trigger an automatic block/exception workflow.',
+                    'Measure physical dip stick reading and save as DRAFT → SUBMITTED → APPROVED.',
+                    'Compare Physical Dip vs Closing Book Stock variance. Dip variance never alters Book Stock automatically.',
+                    'Only if a verified calibration/shrinkage adjustment is approved, record an explicit Stock Adjustment with reason.',
+                  ],
+                  flow: 'Reads Meter Sales from Retail MS & HSD; feeds Tank Stock & Dip Reconciliation and Tanker Receipt Register reports (Reports 12–13).',
+                },
+                {
+                  title: '4. Collections',
+                  badge: 'PENDING → SUBMITTED → SETTLED (UTR Guard)',
+                  what: 'Records all customer payments received against fuel sales separated cleanly by Cash, Paytm/UPI, Card/POS, Credit, and Other modes.',
+                  why: 'Ensures digital payments are never treated as settled cash merely upon entry, prevents double-counting the same UTR/reference twice, and separates POS terminal swipes from drawer cash.',
+                  who: 'Shift Operator records receipts; Supervisor/Manager submits & settles with bank UTR; Owner/Super Admin executes reversals.',
+                  how: [
+                    'Select Payment Mode, enter Amount, Reference/UTR (when required), Customer/Remarks, and save.',
+                    'Cash entries count toward Retail Cash custody; UPI/Paytm/Card entries start in PENDING state.',
+                    'Once bank credit is confirmed, Supervisor enters normalized UTR & Bank Settlement Reference and clicks Settle (atomic UTR registry blocks duplicate UTRs).',
+                    'If an entry was made in error, use Reverse with mandatory reason — never physically delete settled payments.',
+                  ],
+                  flow: 'Feeds Retail Cash into Cash Denominations & Daily Summary; feeds Payment Mode Collections report (Report 7).',
+                },
+                {
+                  title: '5. Credit Ledger',
+                  badge: 'Normalized Customers · Immutable Ledger',
+                  what: 'Customer master and immutable running ledger of Fleet/Party Credit Sales, Credit Collections (recoveries), and Reversals.',
+                  why: 'Eliminates duplicate customer accounts caused by spelling/casing differences (e.g., "Balu & co" vs "Balu & Co"), prevents duplicate credit slips or over-collection, and computes balances strictly from ledger rows.',
+                  who: 'Operator records credit slips; Supervisor records & settles recoveries; Owner/Super Admin manages reversals & adjustments.',
+                  how: [
+                    'Create or select a Customer (normalized name prevents accidental case/space duplicates).',
+                    'Record a Credit Sale with unique Slip/Receipt Reference, Vehicle/Notes, and Amount.',
+                    'When the customer pays later, record a Credit Collection with Receipt Ref and UTR (if bank/UPI).',
+                    'Inspect live customer outstanding balance derived directly from the ledger; use Reversal for any correction.',
+                  ],
+                  flow: 'Updates Outstanding Credit on Dashboard, Credit Collections Today on Daily Summary, and Credit Ledger Statement (Report 14).',
+                },
+                {
+                  title: '6. Cash Denominations',
+                  badge: 'DRAFT → SUBMITTED → APPROVED · ₹5,000 Float Separate',
+                  what: 'Physical cash drawer count sheet covering every Indian currency note and coin denomination (₹500, ₹200, ₹100, ₹50, ₹20, ₹10, ₹5, ₹2, ₹1).',
+                  why: 'Provides verifiable physical proof of drawer cash at shift/day end while strictly keeping the ₹5,000 Petty Cash Float separate so float cash is never double-counted as sales cash.',
+                  who: 'Shift Operator counts & saves DRAFT/SUBMITTED; Supervisor/Manager reviews & locks APPROVED.',
+                  how: [
+                    'Count physical notes and coins in the Retail Cash Drawer (excluding the ₹5,000 Petty Cash Float box and separate Lubricants cash box).',
+                    'Enter counts for each denomination — Total Physical Cash computes live.',
+                    'Compare Physical Cash against Expected Drawer Cash shown on screen.',
+                    'Submit for Review and have Supervisor approve to lock the count sheet.',
+                  ],
+                  flow: 'Feeds Actual Physical Cash into Daily Summary Cash Reconciliation and Cash Denomination Report (Report 8).',
+                },
+                {
+                  title: '7. Expenses',
+                  badge: 'Custody-Separated · Duplicate Voucher Guard',
+                  what: 'Daily station expenditure register capturing Category, Description, Amount, Voucher/Bill Number, and Custody Source (Cash Drawer / Petty Cash Float / Bank / Digital).',
+                  why: 'Prevents duplicate bill reimbursement, stops Petty Cash expenses from distorting Retail Cash Drawer reconciliation, and protects closed business days from casual tampering.',
+                  who: 'Operator creates draft vouchers; Supervisor approves; Owner/Super Admin handles reversals & closed-day adjustments.',
+                  how: [
+                    'Select Expense Category (from G. Expense Categories), Custody Source, Amount, Voucher/Bill No. (normalized duplicate check), and Description.',
+                    'Save as DRAFT or Submit for approval. Cash Drawer expenses automatically deduct from Expected Drawer Cash; Petty Cash expenses deduct only from the ₹5,000 Petty Cash ledger.',
+                    'Any edit requires a mandatory reason; approved expenses cannot be deleted — use Reverse instead.',
+                  ],
+                  flow: 'Feeds Cash Drawer vs Petty Cash deductions into Daily Summary and Expense Register (Report 9).',
+                },
+                {
+                  title: '8. Daily Summary',
+                  badge: 'OPEN → SUBMITTED → CLOSED → VERIFIED',
+                  what: 'Single-source-of-truth daily financial closing statement uniting Fuel Sales, Separate Custody Balances, Collections, Expenses, Lubricants Cash (separate), Physical Cash Tally, and Short/Excess Cash Reconciliation.',
+                  why: 'Guarantees that every daily total across Dashboard, Daily Summary, and Reports matches to the exact rupee, and freezes finalized days so historical books stay audit-clean.',
+                  who: 'Supervisor/Manager submits & closes (CLOSED); Owner audits & verifies (VERIFIED) or performs audited Reopen with reason.',
+                  how: [
+                    'Select Business Date and verify all shifts are APPROVED, digital payments are SETTLED, and Cash Denominations are APPROVED.',
+                    'Review Separate Custody Cards (Cash Drawer, ₹5,000 Petty Cash Float, Lubricants Cash, Digital/UPI, Card/POS, Credit Receivables).',
+                    'Inspect Cash Reconciliation Difference (Short Cash if negative, Excess Cash if positive).',
+                    'Add closing remarks and transition OPEN → SUBMITTED → CLOSED → VERIFIED. Once CLOSED/VERIFIED, day records lock.',
+                  ],
+                  flow: 'Controls day lock status across Retail/Expenses and drives Daily Closing Reconciliation & Monthly Summary reports (Reports 10–11).',
+                },
+                {
+                  title: '9. Lubricants (Optional Module)',
+                  badge: 'Independent SKU Stock & 2T Machine 1 Ledger',
+                  what: 'Dedicated lubricants inventory & daily sales module tracking packed SKUs (e.g., HP SKUTEX 800 ML, HP Koolgard, HP Racer 4T) and loose 2T Machine 1 meter readings.',
+                  why: 'Maintains an independent SKU stock ledger and prevents Lubes cash from leaking into Retail Fuel cash custody, while strictly preserving the 17-12-2026 baseline.',
+                  who: 'Enabled/disabled exclusively by Super Admin under H. Modules. Operators log sales/purchases; Supervisors approve & lock.',
+                  how: [
+                    'Record SKU Sales, Purchases, Write-offs, or Approved Adjustments — selecting a SKU always loads its exact stored MRP & stock (never stale form defaults).',
+                    'Record 2T Machine 1 opening/closing meter readings with DRAFT → SUBMITTED → APPROVED locking.',
+                    'Review closing stock per SKU and separate Lubricants Cash total.',
+                  ],
+                  flow: 'Feeds Lubricants Stock & Sales Report (Report 15) and separate Lubricants Cash line on Daily Summary.',
+                },
+                {
+                  title: '10. Reports & Audit (16 Reports)',
+                  badge: 'RBAC · Format · Approval & Watermark Enforced',
+                  what: 'Centralized reporting suite hosting all 16 official petrol pump operational, financial, stock, credit, lubricants, and audit exception reports with Excel, PDF, CSV, and Print-to-White-Paper output.',
+                  why: 'Eliminates manual spreadsheet compilation, highlights missing/incomplete operating days and historical Cash Diff anomalies (11-12-2026, 20-12-2026, 21-12-2026), and enforces Report Configuration rules on every export.',
+                  who: 'Visible reports and export formats depend on the signed-in user role and each report\'s configuration in Report Configuration (16 Reports).',
+                  how: [
+                    'Choose Period Mode (Daily / Monthly / Custom Range) and select one of the 16 Reports.',
+                    'Inspect the Audit Completeness Notice to see missing operating days, unapproved shifts, unsettled UTRs, or Cash Diff anomalies.',
+                    'Export via enabled Excel, PDF, CSV, or Print buttons. Exports automatically enforce approval requirements, embed audit metadata, apply DRAFT watermarks when configured, and log an audit event.',
+                  ],
+                  flow: 'Reads directly from all operational collections and honors every rule persisted in Report Configuration (16 Reports).',
+                },
+                {
+                  title: '11. Admin & Super Admin Console',
+                  badge: 'Centralized Master Data, Staff, Reports & Governance',
+                  what: 'Complete configuration console covering Station Details, Fuel Products, Lubricants Catalog, Dispensers & Nozzles, Fuel Tanks, Fuel Rates, Shifts, Payment Modes, Expense Categories, H. Modules, General Settings, Shared Staff & Audit Log, Report Configuration (16 Reports), Guides, and 17-12-2026 Reference Loader.',
+                  why: 'Centralizes station governance so dropdowns, rates, tank capacities, report rules, and staff identities stay synchronized in real time across the entire application.',
+                  who: 'Super Admin has full edit/add/enable/disable/delete authority including H. Modules, Reference Data Loader, and Super Admin role governance. Admin has permitted administrative visibility & Shared Staff management (up to Admin role) without H. Modules, Reference Loader, or Super Admin escalation.',
+                  how: [
+                    'Configure Station Details (Tab A), Fuel Products (Tab B), Dispensers/Nozzles (Tab C), Tanks, Rates (Tab D), Shifts (Tab E), Payment Modes (Tab F), and Expense Categories (Tab G) using Add / Edit / Enable / Disable / Delete controls.',
+                    'Manage Staff Names & Auth Roles in Staff & Audit Log (changes sync live across Admin, Super Admin, and all shift dropdowns).',
+                    'Configure each of the 16 Reports (roles, export formats, approval gate, watermarks) under Report Configuration (16 Reports).',
+                    'Super Admin toggles modules in H. Modules and manages the non-destructive 17-12-2026 Reference Loader.',
+                  ],
+                  flow: 'Drives every dropdown, rate lookup, tank capacity check, RBAC guard, module visibility toggle, and export gate across FuelVision 360.',
+                },
+              ].map((scr) => (
+                <div key={scr.title} className="bg-white border border-slate-200 rounded-lg p-5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
+                    <h4 className="font-display text-sm font-bold text-slate-900">{scr.title}</h4>
+                    <span className="px-2 py-0.5 text-[10px] font-semibold bg-slate-100 text-slate-700 rounded">
+                      {scr.badge}
+                    </span>
+                  </div>
+                  <div>
+                    <strong className="text-slate-900">What it is:</strong> {scr.what}
+                  </div>
+                  <div>
+                    <strong className="text-slate-900">Why it exists:</strong> {scr.why}
+                  </div>
+                  <div>
+                    <strong className="text-slate-900">Who uses it:</strong> {scr.who}
+                  </div>
+                  <div>
+                    <strong className="text-slate-900">How to use (Step by Step):</strong>
+                    <ol className="list-decimal list-inside mt-1 space-y-1 text-slate-600">
+                      {scr.how.map((step) => (
+                        <li key={step}>{step}</li>
+                      ))}
+                    </ol>
+                  </div>
+                  <div className="pt-1.5 border-t border-slate-100 text-[11px] text-slate-600">
+                    <strong className="text-slate-900">Data Flow &amp; Downstream Impact:</strong> {scr.flow}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
         </div>
       )}
 
@@ -1246,6 +2372,35 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
           </div>
         </div>
       )}
+
+      {/* Confirmation Dialog for Super Admin Master Catalog Delete */}
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        title={`Delete ${deleteTarget?.label || 'Record'}?`}
+        description={`Permanently delete "${deleteTarget?.label || ''}" from ${deleteTarget?.collectionName || 'master catalog'}? If this item is referenced by historical operational records, consider clicking Disable instead to preserve referential clarity.`}
+        confirmLabel="Delete Permanently"
+        variant="danger"
+        busy={saving}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={() => {
+          if (!deleteTarget) return;
+          const target = deleteTarget;
+          setDeleteTarget(null);
+          void runAction(
+            () =>
+              deleteMasterCatalogItem({
+                collectionName: target.collectionName,
+                id: target.id,
+                label: target.label,
+                stationId,
+                actorUid: userProfile.uid,
+                actorName: userProfile.displayName,
+                actorRole: effectiveRole,
+              }),
+            `Deleted ${target.label}.`
+          );
+        }}
+      />
     </div>
   );
 };

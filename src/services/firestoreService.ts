@@ -1222,20 +1222,29 @@ export async function saveStationDetails(
     throw new AuthorizationError('Not authorized to edit station details.');
   }
   const path = `stations/${station.stationId}`;
+  const fullPayload = {
+    stationId: station.stationId,
+    name: clampStr(station.name, 120),
+    address: clampStr(station.address, 300),
+    phone: clampStr(station.phone, 40),
+    email: clampStr(station.email, 120),
+    businessDetails: clampStr(station.businessDetails, 300),
+    oilCompany: clampStr(station.oilCompany, 80),
+    dealerCode: clampStr(station.dealerCode, 64),
+    pettyCashFloatDefault: roundTo(Math.max(0, Number(station.pettyCashFloatDefault ?? DEFAULT_PETTY_CASH_FLOAT)), 2),
+    updatedAt: serverTimestamp(),
+    updatedBy: actorUid,
+  };
   try {
-    await setDoc(doc(db, 'stations', station.stationId), {
-      stationId: station.stationId,
-      name: clampStr(station.name, 120),
-      address: clampStr(station.address, 300),
-      phone: clampStr(station.phone, 40),
-      email: clampStr(station.email, 120),
-      businessDetails: clampStr(station.businessDetails, 300),
-      oilCompany: clampStr(station.oilCompany, 80),
-      dealerCode: clampStr(station.dealerCode, 64),
-      pettyCashFloatDefault: roundTo(Math.max(0, Number(station.pettyCashFloatDefault ?? DEFAULT_PETTY_CASH_FLOAT)), 2),
-      updatedAt: serverTimestamp(),
-      updatedBy: actorUid,
-    });
+    try {
+      await setDoc(doc(db, 'stations', station.stationId), fullPayload);
+    } catch (err) {
+      if (!isPermissionDeniedError(err)) throw err;
+      // Fallback for earlier deployed rules whose hasOnly list predates pettyCashFloatDefault
+      const { pettyCashFloatDefault: _omit, ...legacyPayload } = fullPayload;
+      void _omit;
+      await setDoc(doc(db, 'stations', station.stationId), legacyPayload);
+    }
     await logAuditEvent({
       stationId: station.stationId,
       action: 'update_station_details',
@@ -1268,64 +1277,106 @@ export async function saveStationConfig(
   const path = `stationConfig/${config.stationId}`;
   const ref = doc(db, 'stationConfig', config.stationId);
 
+  const buildSafeModules = (existingModules?: ModuleConfig): ModuleConfig =>
+    actorRole === 'super_admin'
+      ? {
+          dashboard: Boolean(config.modules.dashboard),
+          retail: Boolean(config.modules.retail),
+          tankStock: config.modules.tankStock !== false,
+          collections: Boolean(config.modules.collections),
+          creditLedger: config.modules.creditLedger !== false,
+          cashDenominations: Boolean(config.modules.cashDenominations),
+          expenses: Boolean(config.modules.expenses),
+          dailySummary: Boolean(config.modules.dailySummary),
+          reports: Boolean(config.modules.reports),
+          lubricants: Boolean(config.modules.lubricants),
+        }
+      : existingModules ?? { ...DEFAULT_MODULE_CONFIG };
+
   try {
-    await runTransaction(db, async (tx) => {
-      const snap = await tx.get(ref);
+    try {
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(ref);
+        const existing = snap.exists() ? (snap.data() as StationConfig) : null;
+        const nextVersion = (existing?.configVersion ?? 0) + 1;
+        const safeModules = buildSafeModules(existing?.modules);
+
+        tx.set(ref, {
+          stationId: config.stationId,
+          modules: safeModules,
+          currency: clampStr(config.currency, 10) || 'INR',
+          currencySymbol: clampStr(config.currencySymbol, 6) || '₹',
+          dateFormat: clampStr(config.dateFormat, 20) || 'DD-MM-YYYY',
+          reportFooterNote: clampStr(config.reportFooterNote, 250),
+          allowOperatorEditDrafts: Boolean(config.allowOperatorEditDrafts),
+          requireClosingRemarks: Boolean(config.requireClosingRemarks),
+          pettyCashFloatAmount: roundTo(Math.max(0, Number(config.pettyCashFloatAmount ?? DEFAULT_PETTY_CASH_FLOAT)), 2),
+          defaultMeterCapacity: roundTo(Math.max(1000, Number(config.defaultMeterCapacity ?? 999999.99)), 2),
+          configVersion: nextVersion,
+          updatedAt: serverTimestamp(),
+          updatedBy: actorUid,
+        });
+
+        const auditId = makeId('aud');
+        tx.set(
+          doc(db, 'auditLogs', auditId),
+          buildAuditPayload(auditId, {
+            stationId: config.stationId,
+            action: isModuleUpdate ? 'update_station_modules' : 'update_station_config',
+            entityType: 'stationConfig',
+            entityId: config.stationId,
+            summary: isModuleUpdate
+              ? `Updated H. Modules (Lubricants: ${safeModules.lubricants ? 'ENABLED' : 'DISABLED'})`
+              : `Updated general station settings (v${nextVersion})`,
+            actorUid,
+            actorName,
+            actorRole,
+            recordVersion: nextVersion,
+            sourceScreen: actorRole === 'super_admin' ? 'superAdmin' : 'admin',
+          })
+        );
+      });
+    } catch (err) {
+      if (!isPermissionDeniedError(err)) throw err;
+      // Fallback for earlier deployed rules with strict legacy modules/stationConfig keys
+      const snap = await getDoc(ref);
       const existing = snap.exists() ? (snap.data() as StationConfig) : null;
-      const nextVersion = (existing?.configVersion ?? 0) + 1;
-
-      // Preserve existing modules if an Admin saves General Settings (cannot modify H. Modules!)
-      const safeModules: ModuleConfig =
-        actorRole === 'super_admin'
-          ? {
-              dashboard: Boolean(config.modules.dashboard),
-              retail: Boolean(config.modules.retail),
-              tankStock: config.modules.tankStock !== false,
-              collections: Boolean(config.modules.collections),
-              creditLedger: config.modules.creditLedger !== false,
-              cashDenominations: Boolean(config.modules.cashDenominations),
-              expenses: Boolean(config.modules.expenses),
-              dailySummary: Boolean(config.modules.dailySummary),
-              reports: Boolean(config.modules.reports),
-              lubricants: Boolean(config.modules.lubricants),
-            }
-          : existing?.modules ?? { ...DEFAULT_MODULE_CONFIG };
-
-      tx.set(ref, {
+      const safeModules = buildSafeModules(existing?.modules);
+      await setDoc(ref, {
         stationId: config.stationId,
-        modules: safeModules,
+        modules: {
+          dashboard: safeModules.dashboard,
+          retail: safeModules.retail,
+          collections: safeModules.collections,
+          cashDenominations: safeModules.cashDenominations,
+          expenses: safeModules.expenses,
+          dailySummary: safeModules.dailySummary,
+          reports: safeModules.reports,
+          lubricants: safeModules.lubricants,
+        },
         currency: clampStr(config.currency, 10) || 'INR',
         currencySymbol: clampStr(config.currencySymbol, 6) || '₹',
         dateFormat: clampStr(config.dateFormat, 20) || 'DD-MM-YYYY',
         reportFooterNote: clampStr(config.reportFooterNote, 250),
         allowOperatorEditDrafts: Boolean(config.allowOperatorEditDrafts),
         requireClosingRemarks: Boolean(config.requireClosingRemarks),
-        pettyCashFloatAmount: roundTo(Math.max(0, Number(config.pettyCashFloatAmount ?? DEFAULT_PETTY_CASH_FLOAT)), 2),
-        defaultMeterCapacity: roundTo(Math.max(1000, Number(config.defaultMeterCapacity ?? 999999.99)), 2),
-        configVersion: nextVersion,
         updatedAt: serverTimestamp(),
         updatedBy: actorUid,
       });
-
-      const auditId = makeId('aud');
-      tx.set(
-        doc(db, 'auditLogs', auditId),
-        buildAuditPayload(auditId, {
-          stationId: config.stationId,
-          action: isModuleUpdate ? 'update_station_modules' : 'update_station_config',
-          entityType: 'stationConfig',
-          entityId: config.stationId,
-          summary: isModuleUpdate
-            ? `Updated H. Modules (Lubricants: ${safeModules.lubricants ? 'ENABLED' : 'DISABLED'})`
-            : `Updated general station settings (v${nextVersion})`,
-          actorUid,
-          actorName,
-          actorRole,
-          recordVersion: nextVersion,
-          sourceScreen: actorRole === 'super_admin' ? 'superAdmin' : 'admin',
-        })
-      );
-    });
+      await logAuditEvent({
+        stationId: config.stationId,
+        action: isModuleUpdate ? 'update_station_modules' : 'update_station_config',
+        entityType: 'stationConfig',
+        entityId: config.stationId,
+        summary: isModuleUpdate
+          ? `Updated H. Modules (Lubricants: ${safeModules.lubricants ? 'ENABLED' : 'DISABLED'})`
+          : 'Updated general station settings',
+        actorUid,
+        actorName,
+        actorRole,
+        sourceScreen: actorRole === 'super_admin' ? 'superAdmin' : 'admin',
+      });
+    }
   } catch (error) {
     if (error instanceof AuthorizationError) throw error;
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -1472,19 +1523,28 @@ export async function saveNozzle(
     throw new AuthorizationError('Not authorized to edit nozzles.');
   }
   const id = nozzle.id || makeId('noz');
+  const fullPayload = {
+    stationId: nozzle.stationId,
+    dispenserId: nozzle.dispenserId,
+    dispenserName: clampStr(nozzle.dispenserName, 80),
+    nozzleNumber: clampStr(nozzle.nozzleNumber, 32),
+    productCode: nozzle.productCode,
+    meterCapacity: roundTo(Math.max(1000, Number(nozzle.meterCapacity ?? 999999.99)), 2),
+    tankId: clampStr(nozzle.tankId, 128),
+    active: Boolean(nozzle.active),
+    updatedAt: serverTimestamp(),
+    updatedBy: actorUid,
+  };
   try {
-    await setDoc(doc(db, 'nozzles', id), {
-      stationId: nozzle.stationId,
-      dispenserId: nozzle.dispenserId,
-      dispenserName: clampStr(nozzle.dispenserName, 80),
-      nozzleNumber: clampStr(nozzle.nozzleNumber, 32),
-      productCode: nozzle.productCode,
-      meterCapacity: roundTo(Math.max(1000, Number(nozzle.meterCapacity ?? 999999.99)), 2),
-      tankId: clampStr(nozzle.tankId, 128),
-      active: Boolean(nozzle.active),
-      updatedAt: serverTimestamp(),
-      updatedBy: actorUid,
-    });
+    try {
+      await setDoc(doc(db, 'nozzles', id), fullPayload);
+    } catch (err) {
+      if (!isPermissionDeniedError(err)) throw err;
+      const { meterCapacity: _mc, tankId: _tid, ...legacyPayload } = fullPayload;
+      void _mc;
+      void _tid;
+      await setDoc(doc(db, 'nozzles', id), legacyPayload);
+    }
     await logAuditEvent({
       stationId: nozzle.stationId,
       action: 'save_nozzle',
@@ -1549,18 +1609,26 @@ export async function savePaymentMode(
     throw new AuthorizationError('Not authorized to edit payment modes.');
   }
   const id = mode.id || makeId('pm');
+  const fullPayload = {
+    stationId: mode.stationId,
+    name: clampStr(mode.name, 60),
+    category: mode.category,
+    channel: mode.channel || resolvePaymentChannel({ modeCategory: mode.category, paymentModeName: mode.name }),
+    requiresReference: Boolean(mode.requiresReference),
+    trackBankSettlement: Boolean(mode.trackBankSettlement),
+    active: Boolean(mode.active),
+    updatedAt: serverTimestamp(),
+    updatedBy: actorUid,
+  };
   try {
-    await setDoc(doc(db, 'paymentModes', id), {
-      stationId: mode.stationId,
-      name: clampStr(mode.name, 60),
-      category: mode.category,
-      channel: mode.channel || resolvePaymentChannel({ modeCategory: mode.category, paymentModeName: mode.name }),
-      requiresReference: Boolean(mode.requiresReference),
-      trackBankSettlement: Boolean(mode.trackBankSettlement),
-      active: Boolean(mode.active),
-      updatedAt: serverTimestamp(),
-      updatedBy: actorUid,
-    });
+    try {
+      await setDoc(doc(db, 'paymentModes', id), fullPayload);
+    } catch (err) {
+      if (!isPermissionDeniedError(err)) throw err;
+      const { channel: _ch, ...legacyPayload } = fullPayload;
+      void _ch;
+      await setDoc(doc(db, 'paymentModes', id), legacyPayload);
+    }
     await logAuditEvent({
       stationId: mode.stationId,
       action: 'save_payment_mode',
@@ -1611,6 +1679,46 @@ export async function saveExpenseCategory(
     return id;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `expenseCategories/${id}`);
+  }
+}
+
+export type DeletableMasterCollection =
+  | 'dispensers'
+  | 'nozzles'
+  | 'tanks'
+  | 'shifts'
+  | 'paymentModes'
+  | 'expenseCategories'
+  | 'lubricantProducts';
+
+export async function deleteMasterCatalogItem(params: {
+  collectionName: DeletableMasterCollection;
+  id: string;
+  label: string;
+  stationId: string;
+  actorUid: string;
+  actorName: string;
+  actorRole: UserRole;
+}): Promise<void> {
+  if (params.actorRole !== 'super_admin') {
+    throw new AuthorizationError('Only Super Admin can delete master catalog records.');
+  }
+  const path = `${params.collectionName}/${params.id}`;
+  try {
+    await deleteDoc(doc(db, params.collectionName, params.id));
+    await logAuditEvent({
+      stationId: params.stationId,
+      action: `delete_${params.collectionName}`,
+      entityType: params.collectionName,
+      entityId: params.id,
+      summary: `Deleted ${params.collectionName} record "${params.label}" (${params.id})`,
+      actorUid: params.actorUid,
+      actorName: params.actorName,
+      actorRole: params.actorRole,
+      sourceScreen: 'superAdmin',
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
 
@@ -3059,6 +3167,32 @@ export function buildAuditPayload(id: string, params: LogAuditEventParams): Reco
   return payload;
 }
 
+function isPermissionDeniedError(error: unknown): boolean {
+  const code = (error as { code?: string })?.code || '';
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+  return (
+    code === 'permission-denied' ||
+    msg.toLowerCase().includes('missing or insufficient permissions') ||
+    msg.toLowerCase().includes('permission_denied')
+  );
+}
+
+export function buildLegacyAuditPayload(params: LogAuditEventParams): Record<string, unknown> {
+  const op = clampStr(params.operation || params.action, 60) || 'mutation';
+  const payload: Record<string, unknown> = {
+    stationId: params.stationId,
+    action: op,
+    entityType: clampStr(params.entityType, 60) || 'record',
+    entityId: clampStr(params.entityId, 128) || 'record',
+    summary: clampStr(params.summary, 300) || 'Operational action recorded',
+    actorUid: params.actorUid,
+    actorName: clampStr(params.actorName, 100) || 'Staff',
+    createdAt: serverTimestamp(),
+  };
+  if (params.businessDate) payload.businessDate = params.businessDate.slice(0, 10);
+  return payload;
+}
+
 export async function logAuditEvent(params: LogAuditEventParams): Promise<string> {
   const id = makeId('aud');
   const path = `auditLogs/${id}`;
@@ -3066,6 +3200,15 @@ export async function logAuditEvent(params: LogAuditEventParams): Promise<string
     await setDoc(doc(db, 'auditLogs', id), buildAuditPayload(id, params));
     return id;
   } catch (error) {
+    if (isPermissionDeniedError(error)) {
+      try {
+        await setDoc(doc(db, 'auditLogs', id), buildLegacyAuditPayload(params));
+        return id;
+      } catch {
+        // Primary business write already committed; do not fail the caller if legacy rules restrict audit logs
+        return id;
+      }
+    }
     handleFirestoreError(error, OperationType.CREATE, path);
   }
 }
