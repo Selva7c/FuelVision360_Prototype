@@ -37,6 +37,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [showEmailConsoleGuide, setShowEmailConsoleGuide] = useState(false);
+  const [showDomainConsoleGuide, setShowDomainConsoleGuide] = useState(false);
 
   const handleEmailAuth = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -94,6 +95,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const handleGoogleSignIn = async () => {
     setErrorMsg(null);
     setInfoMsg(null);
+    setShowEmailConsoleGuide(false);
+    setShowDomainConsoleGuide(false);
     setBusy(true);
     try {
       const provider = new GoogleAuthProvider();
@@ -105,6 +108,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         setErrorMsg('Google sign-in popup was closed before completing.');
       } else if (code === 'auth/popup-blocked') {
         setErrorMsg('Popup was blocked by the browser. Please allow popups for this site and try again.');
+      } else if (code === 'auth/unauthorized-domain') {
+        const currentHost = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+        setShowDomainConsoleGuide(true);
+        setErrorMsg(
+          `Google Sign-In is blocked because "${currentHost}" is not yet in Firebase Authorized Domains for project "${firebaseProjectId}". Add this domain in Firebase Console (steps below) or sign in with Email & Password.`
+        );
       } else {
         setErrorMsg(err instanceof Error ? err.message : 'Google sign-in failed.');
       }
@@ -368,6 +377,33 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                 </li>
                 <li>Go to Authentication → Sign-in method → Add new provider → Email/Password.</li>
                 <li>Toggle Enable and save, then retry signing in here.</li>
+              </ol>
+            </div>
+          )}
+
+          {showDomainConsoleGuide && (
+            <div className="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-md text-xs text-amber-900 space-y-1.5">
+              <p className="font-semibold">How to authorize this domain for Google Sign-In:</p>
+              <ol className="list-decimal list-inside space-y-1">
+                <li>
+                  Open{' '}
+                  <a
+                    href={`https://console.firebase.google.com/project/${firebaseProjectId}/authentication/settings`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="underline font-medium"
+                  >
+                    Firebase Console → Authentication → Settings → Authorized domains
+                  </a>
+                  .
+                </li>
+                <li>
+                  Click <strong>Add domain</strong> and add:{' '}
+                  <code className="font-num px-1 py-0.5 bg-white border border-amber-200 rounded">
+                    {typeof window !== 'undefined' ? window.location.hostname : ''}
+                  </code>
+                </li>
+                <li>Retry <strong>Continue with Google</strong>, or sign in directly below with Email &amp; Password.</li>
               </ol>
             </div>
           )}
