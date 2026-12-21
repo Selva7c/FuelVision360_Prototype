@@ -47,7 +47,7 @@ import {
   findPriorApprovedOpeningReading,
   isRecordHardLocked,
   calculateTankBookAndVariance,
-  resolveEffectiveRate,
+  resolveEffectiveRateDetailed,
   validateTankerReceiptQuantity,
 } from '../utils/calculations';
 import { formatDateDDMMYYYY, formatINR, formatIndianNumber, formatTimestampIST } from '../utils/formatting';
@@ -67,7 +67,10 @@ interface DraftRow {
   openingOverrideReason: string;
   closingReading: string;
   testingQty: string;
+  testingReturnedToTank?: boolean;
   sellingRate: string;
+  rateSource?: 'transaction_snapshot' | 'rate_history' | 'active_product_rate' | 'missing_historical_rate';
+  rateMissingFlag?: boolean;
   isRollover: boolean;
   meterCapacity: string;
   rolloverReference: string;
@@ -160,7 +163,7 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
         transactions,
       });
       const fallbackRate = productMap.get(noz.productCode)?.currentRate ?? 0;
-      const effectiveRate = resolveEffectiveRate(
+      const rateInfo = resolveEffectiveRateDetailed(
         noz.productCode,
         businessDate,
         masterData.rateHistory,
@@ -182,7 +185,10 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
         openingOverrideReason: '',
         closingReading: String(carryover.suggestedOpening),
         testingQty: '0',
-        sellingRate: String(effectiveRate),
+        testingReturnedToTank: false,
+        sellingRate: String(rateInfo.rate),
+        rateSource: rateInfo.source,
+        rateMissingFlag: rateInfo.rateMissingFlag,
         isRollover: false,
         meterCapacity: String(noz.meterCapacity ?? defaultCap),
         rolloverReference: '',
@@ -216,7 +222,10 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
           openingOverrideReason: r.openingOverrideReason || '',
           closingReading: String(r.closingReading),
           testingQty: String(r.testingQty),
+          testingReturnedToTank: Boolean(r.testingReturnedToTank),
           sellingRate: String(r.sellingRate),
+          rateSource: r.rateSource || 'transaction_snapshot',
+          rateMissingFlag: Boolean(r.rateMissingFlag),
           isRollover: Boolean(r.isRollover),
           meterCapacity: String(r.meterCapacity || masterData.config?.defaultMeterCapacity || 999999.99),
           rolloverReference: r.rolloverReference || '',
@@ -303,7 +312,7 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
           const found = activeNozzles.find((n) => n.id === value);
           if (!found) return r;
           const productMap = new Map(masterData.fuelProducts.map((p) => [p.code, p]));
-          const rate = resolveEffectiveRate(
+          const rateInfo = resolveEffectiveRateDetailed(
             found.productCode,
             businessDate,
             masterData.rateHistory,
@@ -328,7 +337,9 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
             carryoverSourceLabel: carryover.sourceShiftId
               ? `${carryover.sourceShiftName || 'Prior Shift'} (${formatDateDDMMYYYY(carryover.sourceDate || '')})`
               : undefined,
-            sellingRate: String(rate),
+            sellingRate: String(rateInfo.rate),
+            rateSource: rateInfo.source,
+            rateMissingFlag: rateInfo.rateMissingFlag,
           };
         }
         return { ...r, [field]: value };
@@ -342,7 +353,7 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
     const nextNozzle = activeNozzles.find((n) => !usedIds.has(n.id)) ?? activeNozzles[0];
     if (!nextNozzle) return;
     const productMap = new Map(masterData.fuelProducts.map((p) => [p.code, p]));
-    const rate = resolveEffectiveRate(
+    const rateInfo = resolveEffectiveRateDetailed(
       nextNozzle.productCode,
       businessDate,
       masterData.rateHistory,
@@ -372,7 +383,10 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
         openingOverrideReason: '',
         closingReading: String(carryover.suggestedOpening),
         testingQty: '0',
-        sellingRate: String(rate),
+        testingReturnedToTank: false,
+        sellingRate: String(rateInfo.rate),
+        rateSource: rateInfo.source,
+        rateMissingFlag: rateInfo.rateMissingFlag,
         isRollover: false,
         meterCapacity: String(nextNozzle.meterCapacity ?? masterData.config?.defaultMeterCapacity ?? 999999.99),
         rolloverReference: '',
@@ -421,9 +435,13 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
       productCode: row.productCode,
       openingReading: Number(row.openingReading),
       closingReading: Number(row.closingReading),
+      grossDispensedLitres: calc.grossDispensedLitres,
       testingQty: Number(row.testingQty),
+      testingReturnedToTank: Boolean(row.testingReturnedToTank),
       netLitres: calc.netLitres,
       sellingRate: Number(row.sellingRate),
+      rateSource: row.rateSource || 'transaction_snapshot',
+      rateMissingFlag: Boolean(row.rateMissingFlag),
       salesAmount: calc.salesAmount,
       carryoverSourceShiftId: row.carryoverSourceShiftId,
       suggestedOpeningReading: row.suggestedOpeningReading,
@@ -1357,7 +1375,7 @@ export const TankStockScreen: React.FC<TankStockScreenProps> = ({
         <Database className="w-8 h-8 text-slate-400 mx-auto mb-3" aria-hidden="true" />
         <h2 className="font-display text-base font-bold text-slate-900">No Fuel Tanks Configured</h2>
         <p className="mt-2 text-xs text-slate-600">
-          Add underground MS &amp; HSD tanks (with configured capacities, e.g., 20,000 L) in Admin / Super Admin → Fuel Tanks.
+          Add underground MS &amp; HSD tanks with your station-configured capacities in Admin / Super Admin → Fuel Tanks.
         </p>
       </div>
     );

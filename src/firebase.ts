@@ -1,9 +1,9 @@
 import { initializeApp, type FirebaseApp } from 'firebase/app';
 import { getAuth, type Auth } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore, type Firestore } from 'firebase/firestore';
+import { getFunctions, type Functions } from 'firebase/functions';
 import appletConfig from '../firebase-applet-config.json';
 
-export const BOOTSTRAPPED_SUPER_ADMIN_EMAIL = 'kumar.selva.c@gmail.com';
 export const DEFAULT_STATION_ID = 'station-main';
 
 interface ResolvedFirebaseConfig {
@@ -21,6 +21,9 @@ const viteEnv: Record<string, string | undefined> =
   (import.meta as unknown as { env?: Record<string, string | undefined> }).env
     ? (import.meta as unknown as { env: Record<string, string | undefined> }).env
     : {};
+
+export const BOOTSTRAPPED_SUPER_ADMIN_EMAIL =
+  (viteEnv.VITE_BOOTSTRAP_SUPER_ADMIN_EMAIL || 'kumar.selva.c@gmail.com').trim();
 
 const resolvedConfig: ResolvedFirebaseConfig = {
   apiKey: viteEnv.VITE_FIREBASE_API_KEY || appletConfig.apiKey || '',
@@ -45,6 +48,7 @@ export const firestoreDatabaseId = resolvedConfig.firestoreDatabaseId || '(defau
 let app: FirebaseApp | null = null;
 let dbInstance: Firestore | null = null;
 let authInstance: Auth | null = null;
+let functionsInstance: Functions | null = null;
 
 if (isFirebaseConfigured) {
   app = initializeApp({
@@ -59,10 +63,12 @@ if (isFirebaseConfigured) {
     ? getFirestore(app, resolvedConfig.firestoreDatabaseId)
     : getFirestore(app);
   authInstance = getAuth(app);
+  functionsInstance = getFunctions(app);
 }
 
 export const db = dbInstance as Firestore;
 export const auth = authInstance as Auth;
+export const functions = functionsInstance as Functions;
 
 export enum OperationType {
   CREATE = 'create',

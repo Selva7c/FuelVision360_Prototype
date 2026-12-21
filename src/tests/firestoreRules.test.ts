@@ -143,9 +143,10 @@ test('Firestore Rules: denies unauthenticated access and unknown collections', a
   await assertFails(setDoc(doc(sa, 'unknownCollection', 'x1'), { foo: 'bar' }));
 });
 
-test('Firestore Rules: Admin can update General Settings but CANNOT modify H. Modules or Reference Loaders', async () => {
+test('Firestore Rules: Admin matches Super Admin on Report Config, Error Logs & Reference Loaders, but CANNOT modify H. Modules or Admin own access', async () => {
   const adminDb = authedDb('adm_uid', 'admin@durai.in');
   const saDb = authedDb('sa_uid', 'sa@durai.in');
+  const ownDb = authedDb('own_uid', 'owner@durai.in');
 
   // Admin updating general setting (reportFooterNote) keeping modules identical -> ALLOWED
   await assertSucceeds(
@@ -221,7 +222,7 @@ test('Firestore Rules: Admin can update General Settings but CANNOT modify H. Mo
     })
   );
 
-  // Admin attempting to edit Report Configuration -> DENIED! (Super Admin only)
+  // Admin editing Report Configuration -> ALLOWED (Correction 1: Admin = Super Admin except H. Modules)
   const validReportConfig = {
     reportId: 'daily_sales',
     stationId: STATION_ID,
@@ -236,22 +237,29 @@ test('Firestore Rules: Admin can update General Settings but CANNOT modify H. Mo
     configVersion: 1,
     updatedAt: serverTimestamp(),
   };
-  await assertFails(
+  await assertSucceeds(
     setDoc(doc(adminDb, 'reportConfigurations', `${STATION_ID}_daily_sales`), {
       ...validReportConfig,
       updatedBy: 'adm_uid',
     })
   );
-
-  // Super Admin editing Report Configuration -> ALLOWED!
+  // Owner attempting to edit Report Configuration -> DENIED!
+  await assertFails(
+    setDoc(doc(ownDb, 'reportConfigurations', `${STATION_ID}_daily_sales`), {
+      ...validReportConfig,
+      updatedBy: 'own_uid',
+    })
+  );
+  // Super Admin updating Report Configuration (must increment configVersion 1 -> 2) -> ALLOWED!
   await assertSucceeds(
     setDoc(doc(saDb, 'reportConfigurations', `${STATION_ID}_daily_sales`), {
       ...validReportConfig,
+      configVersion: 2,
       updatedBy: 'sa_uid',
     })
   );
 
-  // Staff can append to errorLogs, but ONLY Super Admin can read or delete errorLogs!
+  // Staff can append to errorLogs; Admin & Super Admin can read/delete; Owner CANNOT read/delete!
   const opDb = authedDb('op_uid', 'op@durai.in');
   await assertSucceeds(
     setDoc(doc(opDb, 'errorLogs', 'err_1'), {
@@ -264,31 +272,37 @@ test('Firestore Rules: Admin can update General Settings but CANNOT modify H. Mo
       createdAt: serverTimestamp(),
     })
   );
-  await assertFails(getDoc(doc(adminDb, 'errorLogs', 'err_1')));
-  await assertFails(deleteDoc(doc(adminDb, 'errorLogs', 'err_1')));
+  await assertFails(getDoc(doc(ownDb, 'errorLogs', 'err_1')));
+  await assertFails(deleteDoc(doc(ownDb, 'errorLogs', 'err_1')));
+  await assertSucceeds(getDoc(doc(adminDb, 'errorLogs', 'err_1')));
   await assertSucceeds(getDoc(doc(saDb, 'errorLogs', 'err_1')));
-  await assertSucceeds(deleteDoc(doc(saDb, 'errorLogs', 'err_1')));
+  await assertSucceeds(deleteDoc(doc(adminDb, 'errorLogs', 'err_1')));
 
-  // Admin attempting to write Reference Loader history or Baseline Reference -> DENIED!
+  // Admin writing Reference Loader history & Baseline Reference -> ALLOWED (Owner DENIED)!
   await assertFails(
-    setDoc(doc(adminDb, 'loaderExecutionHistory', 'ldr_1'), {
+    setDoc(doc(ownDb, 'loaderExecutionHistory', 'ldr_own'), {
       stationId: STATION_ID,
-      operation: 'load_17_dec_2026_reference_register',
+      operation: 'import_17_dec_2026_workbook_baseline',
+      actorUid: 'own_uid',
+    })
+  );
+  await assertSucceeds(
+    setDoc(doc(adminDb, 'loaderExecutionHistory', 'ldr_adm'), {
+      stationId: STATION_ID,
+      operation: 'import_17_dec_2026_workbook_baseline',
       actorUid: 'adm_uid',
     })
   );
-  await assertFails(
-    setDoc(doc(adminDb, 'baselineReferences', 'base_1'), {
+  await assertSucceeds(
+    setDoc(doc(adminDb, 'baselineReferences', 'base_adm'), {
       stationId: STATION_ID,
       importedBy: 'adm_uid',
     })
   );
-
-  // Super Admin writing Reference Loader history -> ALLOWED!
   await assertSucceeds(
     setDoc(doc(saDb, 'loaderExecutionHistory', 'ldr_1'), {
       stationId: STATION_ID,
-      operation: 'load_17_dec_2026_reference_register',
+      operation: 'import_17_dec_2026_workbook_baseline',
       actorUid: 'sa_uid',
     })
   );
@@ -507,5 +521,492 @@ test('Bootstrap: Initialize Station Master Data succeeds with legacy data presen
       'super_admin',
       bootstrapDb as unknown as Parameters<typeof initializeDefaultStationMasterData>[4]
     )
+  );
+});
+
+test('Firestore Rules: Closed-day immutability & businessDate immutability protect previous closed business dates', async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    const now = serverTimestamp();
+    await setDoc(doc(db, 'dailyClosings', `${STATION_ID}_2026-12-16`), {
+      stationId: STATION_ID,
+      businessDate: '2026-12-16',
+      status: 'closed',
+      locked: true,
+      createdBy: 'sup_uid',
+      createdAt: now,
+      updatedAt: now,
+      updatedBy: 'own_uid',
+    });
+  });
+
+  const opDb = authedDb('op_uid', 'op@durai.in');
+  const admDb = authedDb('adm_uid', 'admin@durai.in');
+  const supDb = authedDb('sup_uid', 'sup@durai.in');
+
+  // Creating a collection on a CLOSED business date (2026-12-16) -> DENIED even for Admin!
+  await assertFails(
+    setDoc(doc(admDb, 'collections', 'col_closed_day'), {
+      stationId: STATION_ID,
+      businessDate: '2026-12-16',
+      paymentModeId: 'pm_cash',
+      paymentModeName: 'Cash',
+      modeCategory: 'cash',
+      amount: 1000,
+      settlementStatus: 'settled',
+      status: 'active',
+      createdAt: serverTimestamp(),
+      createdBy: 'adm_uid',
+      updatedAt: serverTimestamp(),
+      updatedBy: 'adm_uid',
+    })
+  );
+
+  // Creating an expense on a CLOSED business date -> DENIED!
+  await assertFails(
+    setDoc(doc(opDb, 'expenses', 'exp_closed_day'), {
+      stationId: STATION_ID,
+      businessDate: '2026-12-16',
+      amount: 500,
+      status: 'draft',
+      createdAt: serverTimestamp(),
+      createdBy: 'op_uid',
+      updatedAt: serverTimestamp(),
+      updatedBy: 'op_uid',
+    })
+  );
+
+  // Creating a petty cash movement on a CLOSED business date -> DENIED!
+  await assertFails(
+    setDoc(doc(supDb, 'pettyCashMovements', 'pcm_closed_day'), {
+      stationId: STATION_ID,
+      businessDate: '2026-12-16',
+      movementType: 'replenishment',
+      amount: 1000,
+      reason: 'Closed day test',
+      status: 'submitted',
+      createdAt: serverTimestamp(),
+      createdBy: 'sup_uid',
+      updatedAt: serverTimestamp(),
+      updatedBy: 'sup_uid',
+    })
+  );
+
+  // Attempting to mutate businessDate on an existing open-day record -> DENIED!
+  await assertFails(
+    updateDoc(doc(supDb, 'retailTransactions', 'rtx_submitted'), {
+      businessDate: '2026-12-18',
+      updatedAt: serverTimestamp(),
+      updatedBy: 'sup_uid',
+    })
+  );
+});
+
+test('Firestore Rules: Strict Daily Closing Lifecycle (OPEN -> SUBMITTED -> CLOSED -> VERIFIED) & Verified Snapshot Preservation', async () => {
+  const supDb = authedDb('sup_uid', 'sup@durai.in');
+  const ownDb = authedDb('own_uid', 'owner@durai.in');
+  const admDb = authedDb('adm_uid', 'admin@durai.in');
+  const closingDocId = `${STATION_ID}_2026-12-18`;
+
+  // 1. Direct create as CLOSED or VERIFIED -> DENIED!
+  await assertFails(
+    setDoc(doc(ownDb, 'dailyClosings', closingDocId), {
+      stationId: STATION_ID,
+      businessDate: '2026-12-18',
+      status: 'closed',
+      createdBy: 'own_uid',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      updatedBy: 'own_uid',
+    })
+  );
+
+  // 2. Create as OPEN -> ALLOWED
+  await assertSucceeds(
+    setDoc(doc(supDb, 'dailyClosings', closingDocId), {
+      stationId: STATION_ID,
+      businessDate: '2026-12-18',
+      status: 'open',
+      createdBy: 'sup_uid',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      updatedBy: 'sup_uid',
+    })
+  );
+
+  // 3. Skipping OPEN -> CLOSED -> DENIED!
+  await assertFails(
+    updateDoc(doc(ownDb, 'dailyClosings', closingDocId), {
+      status: 'closed',
+      closedBy: 'own_uid',
+      updatedAt: serverTimestamp(),
+      updatedBy: 'own_uid',
+    })
+  );
+
+  // 4. OPEN -> SUBMITTED (by Supervisor) -> ALLOWED
+  await assertSucceeds(
+    updateDoc(doc(supDb, 'dailyClosings', closingDocId), {
+      status: 'submitted',
+      submittedBy: 'sup_uid',
+      updatedAt: serverTimestamp(),
+      updatedBy: 'sup_uid',
+    })
+  );
+
+  // 5. Separation of Duties: Supervisor who submitted CANNOT self-close! -> DENIED
+  await assertFails(
+    updateDoc(doc(supDb, 'dailyClosings', closingDocId), {
+      status: 'closed',
+      closedBy: 'sup_uid',
+      updatedAt: serverTimestamp(),
+      updatedBy: 'sup_uid',
+    })
+  );
+
+  // 6. Skipping SUBMITTED -> VERIFIED -> DENIED!
+  await assertFails(
+    updateDoc(doc(ownDb, 'dailyClosings', closingDocId), {
+      status: 'verified',
+      verifiedSnapshot: { expectedCash: 1000, actualCash: 1000, cashDifference: 0 },
+      updatedAt: serverTimestamp(),
+      updatedBy: 'own_uid',
+    })
+  );
+
+  // 7. SUBMITTED -> CLOSED (by Owner, different from submitter) -> ALLOWED
+  await assertSucceeds(
+    updateDoc(doc(ownDb, 'dailyClosings', closingDocId), {
+      status: 'closed',
+      closedBy: 'own_uid',
+      updatedAt: serverTimestamp(),
+      updatedBy: 'own_uid',
+    })
+  );
+
+  // 8. CLOSED -> VERIFIED without verifiedSnapshot -> DENIED!
+  await assertFails(
+    updateDoc(doc(admDb, 'dailyClosings', closingDocId), {
+      status: 'verified',
+      updatedAt: serverTimestamp(),
+      updatedBy: 'adm_uid',
+    })
+  );
+
+  // 9. CLOSED -> VERIFIED (by Admin, different from closedBy Owner, with verifiedSnapshot) -> ALLOWED
+  const snapshot = {
+    verifiedAt: '2026-12-18T18:00:00Z',
+    verifiedBy: 'adm_uid',
+    recordVersion: 4,
+    expectedCash: 65393.55,
+    actualCash: 65253.12,
+    cashDifference: -140.43,
+  };
+  await assertSucceeds(
+    updateDoc(doc(admDb, 'dailyClosings', closingDocId), {
+      status: 'verified',
+      verifiedSnapshot: snapshot,
+      updatedAt: serverTimestamp(),
+      updatedBy: 'adm_uid',
+    })
+  );
+
+  // 10. Reopening VERIFIED without mandatory reason -> DENIED!
+  await assertFails(
+    updateDoc(doc(ownDb, 'dailyClosings', closingDocId), {
+      status: 'open',
+      reopenReason: 'fix',
+      verifiedSnapshot: snapshot,
+      updatedAt: serverTimestamp(),
+      updatedBy: 'own_uid',
+    })
+  );
+
+  // 11. Reopening VERIFIED while tampering/erasing verifiedSnapshot -> DENIED!
+  await assertFails(
+    updateDoc(doc(ownDb, 'dailyClosings', closingDocId), {
+      status: 'open',
+      reopenReason: 'Authorized post-audit correction for credit entry',
+      verifiedSnapshot: { ...snapshot, actualCash: 999999 },
+      updatedAt: serverTimestamp(),
+      updatedBy: 'own_uid',
+    })
+  );
+
+  // 12. Reopening VERIFIED with valid reason AND preserved verifiedSnapshot -> ALLOWED!
+  await assertSucceeds(
+    updateDoc(doc(ownDb, 'dailyClosings', closingDocId), {
+      status: 'open',
+      reopenReason: 'Authorized post-audit correction for credit entry',
+      verifiedSnapshot: snapshot,
+      updatedAt: serverTimestamp(),
+      updatedBy: 'own_uid',
+    })
+  );
+});
+
+test('Firestore Rules: Cash Denomination math check rejects tampered totals & accepts paise looseCoinsAmount (₹65,253.12)', async () => {
+  const opDb = authedDb('op_uid', 'op@durai.in');
+  const baseCounts = {
+    d500: 98, // 49,000
+    d200: 0,
+    d100: 0,
+    d50: 0,
+    d20: 0,
+    d10: 0,
+    d5: 0,
+    d2: 0,
+    d1: 0,
+    looseCoinsAmount: 16253.12, // exact workbook loose coins -> total 65,253.12
+  };
+
+  // Tampered physicalCashTotal (trying to force match expected cash 65,393.55 instead of 65,253.12) -> DENIED!
+  await assertFails(
+    setDoc(doc(opDb, 'cashDenominations', `${STATION_ID}_2026-12-17`), {
+      stationId: STATION_ID,
+      businessDate: '2026-12-17',
+      counts: baseCounts,
+      physicalCashTotal: 65393.55,
+      status: 'submitted',
+      locked: false,
+      createdBy: 'op_uid',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      updatedBy: 'op_uid',
+    })
+  );
+
+  // Exact denomination + paise loose coins total (49,000 + 16,253.12 = 65,253.12) -> ALLOWED!
+  await assertSucceeds(
+    setDoc(doc(opDb, 'cashDenominations', `${STATION_ID}_2026-12-17`), {
+      stationId: STATION_ID,
+      businessDate: '2026-12-17',
+      counts: baseCounts,
+      physicalCashTotal: 65253.12,
+      status: 'submitted',
+      locked: false,
+      createdBy: 'op_uid',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      updatedBy: 'op_uid',
+    })
+  );
+});
+
+test('Firestore Rules: Cross-station isolation & Deactivated user with stale custom claims are blocked', async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    const now = serverTimestamp();
+    await setDoc(doc(db, 'users', 'other_station_uid'), {
+      uid: 'other_station_uid',
+      role: 'admin',
+      email: 'other@otherstation.in',
+      displayName: 'Other Station Admin',
+      stationId: 'station-other',
+      active: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await setDoc(doc(db, 'users', 'deactivated_uid'), {
+      uid: 'deactivated_uid',
+      role: 'super_admin',
+      email: 'deact@durai.in',
+      displayName: 'Deactivated User',
+      stationId: STATION_ID,
+      active: false, // LIVE Firestore active=false!
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+
+  // Cross-station Admin cannot read or write station-main data!
+  const otherDb = authedDb('other_station_uid', 'other@otherstation.in');
+  await assertFails(getDoc(doc(otherDb, 'stationConfig', STATION_ID)));
+  await assertFails(getDoc(doc(otherDb, 'retailTransactions', 'rtx_submitted')));
+
+  // Deactivated user holding STALE super_admin custom claim in token -> DENIED everywhere!
+  const staleDeactDb = testEnv
+    .authenticatedContext('deactivated_uid', {
+      email: 'deact@durai.in',
+      email_verified: true,
+      role: 'super_admin',
+      stationId: STATION_ID,
+    })
+    .firestore();
+  await assertFails(getDoc(doc(staleDeactDb, 'stationConfig', STATION_ID)));
+  await assertFails(
+    setDoc(doc(staleDeactDb, 'expenses', 'exp_deact'), {
+      stationId: STATION_ID,
+      businessDate: '2026-12-17',
+      amount: 100,
+      status: 'draft',
+      createdBy: 'deactivated_uid',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      updatedBy: 'deactivated_uid',
+    })
+  );
+});
+
+test('Firestore Rules: Audit log forgery prevention (server_function spoofing & actor impersonation blocked)', async () => {
+  const opDb = authedDb('op_uid', 'op@durai.in');
+
+  // Spoofing server_function auditSource from client -> DENIED!
+  await assertFails(
+    setDoc(doc(opDb, 'auditLogs', 'aud_forged_server'), {
+      stationId: STATION_ID,
+      action: 'approve_shift',
+      entityType: 'retailTransaction',
+      entityId: 'rtx_submitted',
+      summary: 'Forged server audit',
+      actorUid: 'op_uid',
+      actorName: 'Shift Op',
+      actorRole: 'shift_operator',
+      auditSource: 'server_function',
+      createdAt: serverTimestamp(),
+    })
+  );
+
+  // Spoofing another actorUid -> DENIED!
+  await assertFails(
+    setDoc(doc(opDb, 'auditLogs', 'aud_forged_uid'), {
+      stationId: STATION_ID,
+      action: 'approve_shift',
+      entityType: 'retailTransaction',
+      entityId: 'rtx_submitted',
+      summary: 'Impersonated Owner',
+      actorUid: 'own_uid',
+      actorName: 'Owner',
+      actorRole: 'owner',
+      auditSource: 'client_fallback',
+      createdAt: serverTimestamp(),
+    })
+  );
+
+  // Spoofing higher actorRole -> DENIED!
+  await assertFails(
+    setDoc(doc(opDb, 'auditLogs', 'aud_forged_role'), {
+      stationId: STATION_ID,
+      action: 'approve_shift',
+      entityType: 'retailTransaction',
+      entityId: 'rtx_submitted',
+      summary: 'Role spoof',
+      actorUid: 'op_uid',
+      actorName: 'Shift Op',
+      actorRole: 'super_admin',
+      auditSource: 'client_fallback',
+      createdAt: serverTimestamp(),
+    })
+  );
+
+  // Legitimate client fallback audit log with matching actorUid & actorRole -> ALLOWED!
+  await assertSucceeds(
+    setDoc(doc(opDb, 'auditLogs', 'aud_valid_client'), {
+      stationId: STATION_ID,
+      action: 'save_draft',
+      entityType: 'retailTransaction',
+      entityId: 'rtx_submitted',
+      summary: 'Operator saved draft shift',
+      actorUid: 'op_uid',
+      actorName: 'Shift Op',
+      actorRole: 'shift_operator',
+      auditSource: 'client_fallback',
+      createdAt: serverTimestamp(),
+    })
+  );
+});
+
+test('Firestore Rules: Disabled Lubricants module blocks writes at Firestore layer; Separation of Duties blocks self-approval', async () => {
+  const supDb = authedDb('sup_uid', 'sup@durai.in');
+  const ownDb = authedDb('own_uid', 'owner@durai.in');
+  const saDb = authedDb('sa_uid', 'sa@durai.in');
+
+  // Lubricants is disabled by default (`modules.lubricants: false`) -> write MUST FAIL!
+  await assertFails(
+    setDoc(doc(supDb, 'lubricantTransactions', 'lube_tx_blocked'), {
+      stationId: STATION_ID,
+      businessDate: '2026-12-17',
+      productId: 'lube_1',
+      quantity: 1,
+      status: 'draft',
+      createdBy: 'sup_uid',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      updatedBy: 'sup_uid',
+    })
+  );
+
+  // Super Admin enables Lubricants -> now valid lubricant write succeeds!
+  await assertSucceeds(
+    updateDoc(doc(saDb, 'stationConfig', STATION_ID), {
+      modules: { dashboard: true, retail: true, lubricants: true },
+      updatedAt: serverTimestamp(),
+      updatedBy: 'sa_uid',
+    })
+  );
+  await assertSucceeds(
+    setDoc(doc(supDb, 'lubricantTransactions', 'lube_tx_allowed'), {
+      stationId: STATION_ID,
+      businessDate: '2026-12-17',
+      productId: 'lube_1',
+      quantity: 1,
+      status: 'submitted',
+      createdBy: 'sup_uid',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      updatedBy: 'sup_uid',
+    })
+  );
+
+  // Separation of Duties: Supervisor who created lube_tx_allowed CANNOT self-approve! -> DENIED
+  await assertFails(
+    updateDoc(doc(supDb, 'lubricantTransactions', 'lube_tx_allowed'), {
+      status: 'approved',
+      locked: true,
+      updatedAt: serverTimestamp(),
+      updatedBy: 'sup_uid',
+    })
+  );
+  // Owner approving Supervisor's submitted lubricant tx -> ALLOWED!
+  await assertSucceeds(
+    updateDoc(doc(ownDb, 'lubricantTransactions', 'lube_tx_allowed'), {
+      status: 'approved',
+      locked: true,
+      updatedAt: serverTimestamp(),
+      updatedBy: 'own_uid',
+    })
+  );
+
+  // Petty cash movement lifecycle (open day): create submitted -> self-approve DENIED -> peer approve ALLOWED!
+  await assertSucceeds(
+    setDoc(doc(supDb, 'pettyCashMovements', 'pcm_1'), {
+      stationId: STATION_ID,
+      businessDate: '2026-12-17',
+      movementType: 'replenishment',
+      amount: 2000,
+      reason: 'Owner cash float replenishment',
+      status: 'submitted',
+      locked: false,
+      createdBy: 'sup_uid',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      updatedBy: 'sup_uid',
+    })
+  );
+  await assertFails(
+    updateDoc(doc(supDb, 'pettyCashMovements', 'pcm_1'), {
+      status: 'approved',
+      locked: true,
+      updatedAt: serverTimestamp(),
+      updatedBy: 'sup_uid',
+    })
+  );
+  await assertSucceeds(
+    updateDoc(doc(ownDb, 'pettyCashMovements', 'pcm_1'), {
+      status: 'approved',
+      locked: true,
+      updatedAt: serverTimestamp(),
+      updatedBy: 'own_uid',
+    })
   );
 });

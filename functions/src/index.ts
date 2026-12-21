@@ -144,8 +144,27 @@ function writeAuditInTx(
     ...(typeof params.recordVersion === 'number' ? { recordVersion: params.recordVersion } : {}),
     ...(params.idempotencyKey ? { idempotencyKey: params.idempotencyKey } : {}),
     sourceScreen: 'cloud_function',
+    auditSource: 'server_function',
   });
   return auditRef.id;
+}
+
+async function assertBusinessDayOpenInTx(
+  tx: admin.firestore.Transaction,
+  stationId: string,
+  businessDate: string
+): Promise<void> {
+  const closingRef = db.collection('dailyClosings').doc(`${stationId}_${businessDate}`);
+  const closingSnap = await tx.get(closingRef);
+  if (closingSnap.exists) {
+    const status = closingSnap.data()?.status;
+    if (status === 'closed' || status === 'verified') {
+      throw new HttpsError(
+        'failed-precondition',
+        `Business day ${businessDate} is ${String(status).toUpperCase()} and read-only. Authorized reopening is required first.`
+      );
+    }
+  }
 }
 
 /**
@@ -178,16 +197,17 @@ export const syncUserRoleClaims = onDocumentWritten('users/{userId}', async (eve
 });
 
 /**
- * 2. Trusted Role Assignment (Prevents Admin -> Super Admin Privilege Escalation)
+ * 2. Trusted Role Assignment (Prevents Admin -> Super Admin Privilege Escalation + Immediate Token Revocation)
  */
 export const assignStaffUserRole = onCall(async (request) => {
   const caller = await resolveVerifiedCaller(request);
   requireRoles(caller, ['admin', 'super_admin'], 'assignStaffUserRole');
 
-  const { targetUid, targetRole, active, reason } = request.data as {
+  const { targetUid, targetRole, active, displayName, reason } = request.data as {
     targetUid: string;
     targetRole: UserRole;
     active: boolean;
+    displayName?: string;
     reason?: string;
   };
   if (!targetUid || !targetRole) {
@@ -196,6 +216,8 @@ export const assignStaffUserRole = onCall(async (request) => {
 
   const normalizedTarget = normalizeRole(targetRole);
   const targetRef = db.collection('users').doc(targetUid);
+  let shouldRevoke = false;
+  let targetStationId = caller.stationId;
 
   await db.runTransaction(async (tx) => {
     const snap = await tx.get(targetRef);
@@ -203,10 +225,11 @@ export const assignStaffUserRole = onCall(async (request) => {
       throw new HttpsError('not-found', 'Target user profile does not exist.');
     }
     const existing = snap.data()!;
-    assertStationScope(caller, existing.stationId as string);
+    targetStationId = existing.stationId as string;
+    assertStationScope(caller, targetStationId);
     const existingRole = normalizeRole(existing.role as string);
 
-    // STRICT PRIVILEGE ESCALATION GUARD
+    // STRICT PRIVILEGE ESCALATION GUARD (Separate security safeguard for Super Admin identity)
     if ((normalizedTarget === 'super_admin' || existingRole === 'super_admin') && caller.role !== 'super_admin') {
       throw new HttpsError(
         'permission-denied',
@@ -214,7 +237,10 @@ export const assignStaffUserRole = onCall(async (request) => {
       );
     }
 
+    shouldRevoke = !active || existingRole !== normalizedTarget;
+
     tx.update(targetRef, {
+      ...(displayName ? { displayName: String(displayName).trim().slice(0, 100) } : {}),
       role: normalizedTarget,
       active: Boolean(active),
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
@@ -233,11 +259,24 @@ export const assignStaffUserRole = onCall(async (request) => {
     });
   });
 
-  return { ok: true };
+  // Immediately update custom claims and revoke refresh tokens on deactivation or role change
+  if (!active) {
+    await admin.auth().setCustomUserClaims(targetUid, { role: 'revoked', active: false, stationId: '' });
+    await admin.auth().revokeRefreshTokens(targetUid);
+  } else if (shouldRevoke) {
+    await admin.auth().setCustomUserClaims(targetUid, {
+      role: normalizedTarget,
+      active: true,
+      stationId: targetStationId,
+    });
+    await admin.auth().revokeRefreshTokens(targetUid);
+  }
+
+  return { ok: true, revokedTokens: shouldRevoke };
 });
 
 /**
- * 3. Trusted Retail Shift Approval / Exceptional Unlock (Atomic + Concurrency-Safe)
+ * 3. Trusted Retail Shift Approval / Exceptional Unlock (Atomic + Concurrency-Safe + Separation of Duties)
  */
 export const transitionRetailShiftState = onCall(async (request) => {
   const caller = await resolveVerifiedCaller(request);
@@ -260,6 +299,7 @@ export const transitionRetailShiftState = onCall(async (request) => {
     if (!snap.exists) throw new HttpsError('not-found', 'Retail shift not found.');
     const cur = snap.data()!;
     assertStationScope(caller, cur.stationId as string);
+    await assertBusinessDayOpenInTx(tx, cur.stationId as string, cur.businessDate as string);
 
     const serverVersion = typeof cur.recordVersion === 'number' ? cur.recordVersion : 1;
     if (typeof expectedVersion === 'number' && expectedVersion !== serverVersion) {
@@ -274,7 +314,7 @@ export const transitionRetailShiftState = onCall(async (request) => {
       if (!isExceptionalUnlock || targetStatus !== 'draft') {
         throw new HttpsError('failed-precondition', 'Approved shifts are hard-locked.');
       }
-      requireRoles(caller, ['owner', 'super_admin'], 'unlockApprovedRetailShift');
+      requireRoles(caller, ['owner', 'admin', 'super_admin'], 'unlockApprovedRetailShift');
       if (!reason || reason.trim().length < 5) {
         throw new HttpsError('invalid-argument', 'Mandatory reason required for exceptional unlock.');
       }
@@ -283,8 +323,12 @@ export const transitionRetailShiftState = onCall(async (request) => {
       if (cur.status !== 'submitted') {
         throw new HttpsError('failed-precondition', 'Only SUBMITTED shifts can be approved.');
       }
-      if (caller.role === 'supervisor_manager' && cur.createdBy === caller.uid) {
-        throw new HttpsError('permission-denied', 'Cannot self-approve your own shift submission.');
+      // Consistent Separation of Duties across Supervisor, Owner, and Admin
+      if (caller.role !== 'super_admin' && cur.createdBy === caller.uid) {
+        throw new HttpsError(
+          'permission-denied',
+          'Separation of duties: cannot self-approve a shift you created or submitted.'
+        );
       }
     }
 
@@ -292,12 +336,33 @@ export const transitionRetailShiftState = onCall(async (request) => {
     const nextLocked = targetStatus === 'approved';
     const now = admin.firestore.FieldValue.serverTimestamp();
     const approvalRef = nextLocked ? `apr_${Date.now()}` : (cur.approvalReference as string) || '';
+    const existingUnlockHistory = Array.isArray(cur.unlockHistory) ? cur.unlockHistory : [];
+    const nextUnlockHistory = isExceptionalUnlock
+      ? [
+          ...existingUnlockHistory,
+          {
+            unlockReference: `unl_${Date.now()}`,
+            reason: String(reason || '').trim().slice(0, 300),
+            actorUid: caller.uid,
+            actorName: caller.displayName,
+            actorRole: caller.role,
+            timestamp: new Date().toISOString(),
+            originalApprovalReference: cur.approvalReference || '',
+            beforeValues: {
+              status: cur.status,
+              totalLitres: cur.totalLitres,
+              totalAmount: cur.totalAmount,
+            },
+          },
+        ]
+      : existingUnlockHistory;
 
     tx.update(txRef, {
       status: targetStatus,
       locked: nextLocked,
       recordVersion: nextVersion,
       approvalReference: approvalRef,
+      unlockHistory: nextUnlockHistory,
       ...(nextLocked ? { approvedBy: caller.uid, approvedByName: caller.displayName, approvedAt: now } : {}),
       updatedAt: now,
       updatedBy: caller.uid,
@@ -356,6 +421,7 @@ export const settleDigitalCollectionUtr = onCall(async (request) => {
     if (!colSnap.exists) throw new HttpsError('not-found', 'Collection entry not found.');
     const cur = colSnap.data()!;
     assertStationScope(caller, cur.stationId as string);
+    await assertBusinessDayOpenInTx(tx, cur.stationId as string, cur.businessDate as string);
 
     if (cur.settlementStatus === 'settled') {
       throw new HttpsError('already-exists', 'Payment has already been settled.');
@@ -416,7 +482,7 @@ export const settleDigitalCollectionUtr = onCall(async (request) => {
 });
 
 /**
- * 5. Super Admin-ONLY Module Toggles & Reference Loader Guard
+ * 5. Super Admin-ONLY Module Toggles (H. Modules Guard)
  */
 export const updateStationModulesSuperAdminOnly = onCall(async (request) => {
   const caller = await resolveVerifiedCaller(request);
@@ -461,4 +527,320 @@ export const updateStationModulesSuperAdminOnly = onCall(async (request) => {
   });
 
   return { ok: true };
+});
+
+/**
+ * 6. Trusted Daily Closing State Machine (OPEN -> SUBMITTED -> CLOSED -> VERIFIED)
+ * Enforces strict transitions (no skipping), separation of duties, and verifiedSnapshot preservation on reopen.
+ */
+export const transitionDailyClosingState = onCall(async (request) => {
+  const caller = await resolveVerifiedCaller(request);
+  const {
+    stationId,
+    businessDate,
+    targetStatus,
+    summaryPayload,
+    remarks,
+    reason,
+    expectedVersion,
+  } = request.data as {
+    stationId: string;
+    businessDate: string;
+    targetStatus: 'open' | 'submitted' | 'closed' | 'verified';
+    summaryPayload: {
+      msLitres: number;
+      msAmount: number;
+      hsdLitres: number;
+      hsdAmount: number;
+      totalFuelSales: number;
+      lubesSalesTotal: number;
+      cashTotal: number;
+      digitalTotal: number;
+      creditTotal: number;
+      receiptsTotal?: number;
+      advancesTotal?: number;
+      expenseTotal: number;
+      pettyCashClosing?: number;
+      expectedCash: number;
+      actualCash: number;
+      cashDifference: number;
+    };
+    remarks?: string;
+    reason?: string;
+    expectedVersion?: number;
+  };
+
+  assertStationScope(caller, stationId);
+  if (!businessDate || !/^\d{4}-\d{2}-\d{2}$/.test(businessDate)) {
+    throw new HttpsError('invalid-argument', 'Valid YYYY-MM-DD businessDate is required.');
+  }
+
+  const closingId = `${stationId}_${businessDate}`;
+  const closingRef = db.collection('dailyClosings').doc(closingId);
+
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(closingRef);
+    const cur = snap.exists ? snap.data()! : null;
+    const currentStatus = (cur?.status as string) || 'open';
+
+    const serverVersion = typeof cur?.recordVersion === 'number' ? cur.recordVersion : 0;
+    if (cur && typeof expectedVersion === 'number' && expectedVersion !== serverVersion) {
+      throw new HttpsError(
+        'aborted',
+        `Concurrency conflict: expected version ${expectedVersion}, server is ${serverVersion}.`
+      );
+    }
+
+    // Strict state machine — NO skipping
+    if (targetStatus === 'submitted') {
+      if (currentStatus !== 'open') {
+        throw new HttpsError('failed-precondition', `Cannot submit day from status "${currentStatus}".`);
+      }
+    } else if (targetStatus === 'closed') {
+      requireRoles(caller, ['supervisor_manager', 'owner', 'admin', 'super_admin'], 'closeBusinessDay');
+      if (currentStatus !== 'submitted') {
+        throw new HttpsError(
+          'failed-precondition',
+          `Strict closing lifecycle: business day must be SUBMITTED before CLOSED (current: "${currentStatus}").`
+        );
+      }
+      const submitter = (cur?.submittedBy as string) || (cur?.createdBy as string) || '';
+      if (caller.role !== 'super_admin' && submitter === caller.uid) {
+        throw new HttpsError('permission-denied', 'Separation of duties: submitter cannot self-close the business day.');
+      }
+    } else if (targetStatus === 'verified') {
+      requireRoles(caller, ['owner', 'admin', 'super_admin'], 'verifyBusinessDay');
+      if (currentStatus !== 'closed') {
+        throw new HttpsError(
+          'failed-precondition',
+          `Strict closing lifecycle: business day must be CLOSED before VERIFIED (current: "${currentStatus}").`
+        );
+      }
+      const closer = (cur?.closedBy as string) || '';
+      if (caller.role !== 'super_admin' && closer === caller.uid) {
+        throw new HttpsError('permission-denied', 'Separation of duties: closer cannot self-verify the business day.');
+      }
+    } else if (targetStatus === 'open') {
+      if (currentStatus === 'submitted') {
+        requireRoles(caller, ['supervisor_manager', 'owner', 'admin', 'super_admin'], 'returnSubmittedDay');
+      } else if (currentStatus === 'closed' || currentStatus === 'verified') {
+        requireRoles(caller, ['owner', 'admin', 'super_admin'], 'reopenBusinessDay');
+        if (!reason || reason.trim().length < 5) {
+          throw new HttpsError('invalid-argument', 'Mandatory reason (>= 5 characters) required to reopen a closed/verified day.');
+        }
+      }
+    }
+
+    const now = admin.firestore.FieldValue.serverTimestamp();
+    const nextVersion = serverVersion + 1;
+    const isReopen = (currentStatus === 'closed' || currentStatus === 'verified') && targetStatus === 'open';
+    const existingReopenHistory = Array.isArray(cur?.reopenHistory) ? [...cur!.reopenHistory] : [];
+    const existingVerifiedHistory = Array.isArray(cur?.verifiedSnapshotHistory)
+      ? [...cur!.verifiedSnapshotHistory]
+      : [];
+
+    if (isReopen) {
+      existingReopenHistory.push({
+        unlockReference: `reopen_${Date.now()}`,
+        reason: String(reason || '').trim().slice(0, 300),
+        actorUid: caller.uid,
+        actorName: caller.displayName,
+        actorRole: caller.role,
+        timestamp: new Date().toISOString(),
+        beforeValues: {
+          status: currentStatus,
+          expectedCash: cur?.expectedCash ?? 0,
+          actualCash: cur?.actualCash ?? 0,
+          cashDifference: cur?.cashDifference ?? 0,
+        },
+      });
+    }
+
+    const verifiedSnapshot =
+      targetStatus === 'verified'
+        ? {
+            snapshotId: `vsnap_${Date.now()}`,
+            verifiedAt: new Date().toISOString(),
+            verifiedByUid: caller.uid,
+            verifiedByName: caller.displayName,
+            verifiedByRole: caller.role,
+            recordVersion: nextVersion,
+            ...summaryPayload,
+          }
+        : cur?.verifiedSnapshot;
+
+    if (targetStatus === 'verified' && verifiedSnapshot) {
+      existingVerifiedHistory.push(verifiedSnapshot);
+    }
+
+    const body: Record<string, unknown> = {
+      stationId,
+      businessDate,
+      status: targetStatus,
+      locked: targetStatus === 'closed' || targetStatus === 'verified',
+      ...summaryPayload,
+      remarks: String(remarks || '').trim().slice(0, 400),
+      recordVersion: nextVersion,
+      reopenHistory: existingReopenHistory,
+      verifiedSnapshotHistory: existingVerifiedHistory,
+      ...(verifiedSnapshot ? { verifiedSnapshot } : {}),
+      ...(targetStatus === 'submitted' ? { submittedBy: caller.uid, submittedAt: now } : {}),
+      ...(targetStatus === 'closed' ? { closedBy: caller.uid, closedAt: now } : {}),
+      ...(targetStatus === 'verified' ? { verifiedBy: caller.uid, verifiedAt: now } : {}),
+      ...(isReopen ? { reopenReason: String(reason || '').trim().slice(0, 300) } : {}),
+      updatedAt: now,
+      updatedBy: caller.uid,
+    };
+
+    if (cur) {
+      tx.update(closingRef, body);
+    } else {
+      tx.set(closingRef, {
+        ...body,
+        createdAt: now,
+        createdBy: caller.uid,
+      });
+    }
+
+    writeAuditInTx(tx, {
+      stationId,
+      entityType: 'dailyClosing',
+      entityId: closingId,
+      operation: isReopen ? 'reopen_business_day' : `daily_closing_${targetStatus}`,
+      businessDate,
+      summary: `Business day ${businessDate} transitioned ${currentStatus} -> ${targetStatus} (Exp ₹${summaryPayload.expectedCash}, Act ₹${summaryPayload.actualCash}, Diff ₹${summaryPayload.cashDifference})`,
+      caller,
+      statusBefore: currentStatus,
+      statusAfter: targetStatus,
+      reason: reason || remarks,
+      recordVersion: nextVersion,
+    });
+  });
+
+  return { ok: true, closingId, status: targetStatus };
+});
+
+/**
+ * 7. Atomic Credit Settlement (Server-Side Balance Check + Deterministic UTR Lock)
+ */
+export const postCreditSettlement = onCall(async (request) => {
+  const caller = await resolveVerifiedCaller(request);
+  const {
+    stationId,
+    businessDate,
+    customerId,
+    customerName,
+    amount,
+    paymentModeName,
+    receiptNo,
+    utrReference,
+    notes,
+  } = request.data as {
+    stationId: string;
+    businessDate: string;
+    customerId: string;
+    customerName: string;
+    amount: number;
+    paymentModeName: string;
+    receiptNo?: string;
+    utrReference?: string;
+    notes?: string;
+  };
+
+  assertStationScope(caller, stationId);
+  if (!customerId || !businessDate || !(amount > 0)) {
+    throw new HttpsError('invalid-argument', 'Valid customerId, businessDate, and positive amount are required.');
+  }
+
+  const normUtr = normalizeUtr(utrReference);
+  const ledgerSnap = await db
+    .collection('creditLedger')
+    .where('stationId', '==', stationId)
+    .where('customerId', '==', customerId)
+    .get();
+
+  const entryRef = db.collection('creditLedger').doc();
+  const utrRef = normUtr ? db.collection('utrRegistry').doc(`${stationId}_${normUtr}`) : null;
+
+  await db.runTransaction(async (tx) => {
+    await assertBusinessDayOpenInTx(tx, stationId, businessDate);
+    if (utrRef) {
+      const utrSnap = await tx.get(utrRef);
+      if (utrSnap.exists) {
+        throw new HttpsError('already-exists', `Duplicate UTR blocked: ${normUtr} is already used.`);
+      }
+    }
+
+    // Authoritative ledger balance computation
+    let salesPaise = 0;
+    let collectionsPaise = 0;
+    let adjustmentsPaise = 0;
+    for (const d of ledgerSnap.docs) {
+      const row = d.data();
+      if (row.status === 'reversed') continue;
+      const p = Math.round((Number(row.amount) || 0) * 100);
+      if (row.entryType === 'credit_sale') salesPaise += p;
+      else if (row.entryType === 'credit_collection') collectionsPaise += p;
+      else if (row.entryType === 'adjustment') adjustmentsPaise += p;
+    }
+    const outstandingPaise = Math.max(0, salesPaise - collectionsPaise + adjustmentsPaise);
+    const settlePaise = Math.round(amount * 100);
+    if (settlePaise > outstandingPaise) {
+      throw new HttpsError(
+        'failed-precondition',
+        `Over-collection blocked: settlement ₹${(settlePaise / 100).toFixed(2)} exceeds outstanding balance ₹${(outstandingPaise / 100).toFixed(2)}.`
+      );
+    }
+
+    const now = admin.firestore.FieldValue.serverTimestamp();
+    const idempotencyKey = `credit_settle_${stationId}_${customerId}_${businessDate}_${normUtr || receiptNo || entryRef.id}`;
+
+    tx.set(entryRef, {
+      stationId,
+      businessDate,
+      customerId,
+      customerName: String(customerName || '').trim().slice(0, 120),
+      entryType: 'credit_collection',
+      amount: settlePaise / 100,
+      paymentModeName: String(paymentModeName || 'Cash').trim().slice(0, 60),
+      receiptNo: String(receiptNo || '').trim().slice(0, 60),
+      utrReference: normUtr,
+      normalizedUtr: normUtr,
+      idempotencyKey,
+      status: 'posted',
+      notes: String(notes || '').trim().slice(0, 300),
+      recordVersion: 1,
+      createdAt: now,
+      createdBy: caller.uid,
+      updatedAt: now,
+      updatedBy: caller.uid,
+    });
+
+    if (utrRef) {
+      tx.set(utrRef, {
+        stationId,
+        normalizedUtr: normUtr,
+        entityType: 'creditLedger',
+        entityId: entryRef.id,
+        amount: settlePaise / 100,
+        businessDate,
+        settledBy: caller.uid,
+        settledByRole: caller.role,
+        createdAt: now,
+      });
+    }
+
+    writeAuditInTx(tx, {
+      stationId,
+      entityType: 'creditLedger',
+      entityId: entryRef.id,
+      operation: 'post_credit_settlement',
+      businessDate,
+      summary: `Credit settlement ₹${(settlePaise / 100).toFixed(2)} for ${customerName}${normUtr ? ` (UTR ${normUtr})` : ''}`,
+      caller,
+      idempotencyKey,
+    });
+  });
+
+  return { ok: true, entryId: entryRef.id };
 });

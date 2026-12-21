@@ -66,6 +66,7 @@ const EMPTY_OPS: StationOperationalBundle = {
   closings: [],
   lubricantTransactions: [],
   lubricant2TReadings: [],
+  pettyCashMovements: [],
 };
 
 function FuelVisionApp() {
@@ -442,6 +443,7 @@ function FuelVisionApp() {
           closings={opsData.closings}
           lubricantTransactions={opsData.lubricantTransactions}
           lubricant2TReadings={opsData.lubricant2TReadings}
+          pettyCashMovements={opsData.pettyCashMovements}
           userProfile={effectiveProfile}
           effectiveRole={effectiveRole}
           onDataChanged={() => loadAllStationData(fbUser)}
@@ -477,6 +479,9 @@ function FuelVisionApp() {
           closings={opsData.closings}
           lubricantTransactions={opsData.lubricantTransactions}
           lubricant2TReadings={opsData.lubricant2TReadings}
+          pettyCashMovements={opsData.pettyCashMovements}
+          isIncomplete={opsData.isIncomplete}
+          incompleteCollections={opsData.incompleteCollections}
           userProfile={effectiveProfile}
           effectiveRole={effectiveRole}
         />

@@ -113,6 +113,11 @@ export const CashDenominationsScreen: React.FC<CashDenominationsScreenProps> = (
 
   const handleQtyChange = (key: keyof DenominationCounts, raw: string) => {
     if (isReadOnly) return;
+    if (key === 'looseCoinsAmount') {
+      const parsed = raw === '' ? 0 : Math.max(0, Math.round((Number(raw) || 0) * 100) / 100);
+      setCounts((prev) => ({ ...prev, looseCoinsAmount: parsed }));
+      return;
+    }
     const parsed = raw === '' ? 0 : Math.max(0, Math.floor(Number(raw) || 0));
     setCounts((prev) => ({ ...prev, [key]: parsed }));
   };
@@ -226,7 +231,7 @@ export const CashDenominationsScreen: React.FC<CashDenominationsScreenProps> = (
                 Physical Drawer Cash Count — {formatDateDDMMYYYY(businessDate)}
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Denomination × Quantity · Lifecycle: DRAFT → SUBMITTED → APPROVED · Do NOT include ₹5,000 Petty Cash float.
+                Denomination × Quantity + Loose Coins (₹.pp paise-exact) · Lifecycle: DRAFT → SUBMITTED → APPROVED · Excludes Petty Cash float.
               </p>
             </div>
             {existingRecord && (
@@ -240,7 +245,7 @@ export const CashDenominationsScreen: React.FC<CashDenominationsScreenProps> = (
             <thead>
               <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
                 <th className="py-3 px-5">Denomination</th>
-                <th className="py-3 px-4 text-center">Quantity (Notes / Coins)</th>
+                <th className="py-3 px-4 text-center">Quantity / Direct Amount</th>
                 <th className="py-3 px-5 text-right">Amount (₹)</th>
               </tr>
             </thead>
@@ -270,12 +275,34 @@ export const CashDenominationsScreen: React.FC<CashDenominationsScreenProps> = (
                   </tr>
                 );
               })}
+              <tr className="bg-amber-50/40 hover:bg-amber-50/70">
+                <td className="py-2.5 px-5">
+                  <div className="font-semibold text-slate-900 text-sm">Loose Coins / Direct Cash (₹.pp)</div>
+                  <div className="text-[11px] text-slate-500">Workbook COIN row (supports exact rupees &amp; paise, e.g., 16253.12)</div>
+                </td>
+                <td className="py-2.5 px-4">
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    disabled={isReadOnly}
+                    aria-label="Loose Coins or Direct Cash Amount in Rupees and Paise"
+                    value={!counts.looseCoinsAmount ? '' : String(counts.looseCoinsAmount)}
+                    placeholder="0.00"
+                    onChange={(e) => handleQtyChange('looseCoinsAmount', e.target.value)}
+                    className="w-32 mx-auto block text-right font-num text-sm px-3 py-1.5 bg-white border border-amber-300 rounded-md disabled:bg-slate-100"
+                  />
+                </td>
+                <td className="py-2.5 px-5 text-right font-num font-semibold text-slate-900">
+                  {formatINR(counts.looseCoinsAmount || 0)}
+                </td>
+              </tr>
             </tbody>
             <tfoot>
               <tr className="bg-slate-900 text-white font-semibold">
                 <td className="py-3.5 px-5">Total Physical Drawer Cash</td>
                 <td className="py-3.5 px-4 text-center font-num text-xs text-slate-300">
-                  {summary.totalNotesAndCoins} pcs
+                  {summary.totalNotesAndCoins} pcs{summary.looseCoinsAmount > 0 ? ' + coins' : ''}
                 </td>
                 <td className="py-3.5 px-5 text-right font-num text-base">
                   {formatINR(summary.physicalCashTotal)}

@@ -3,23 +3,33 @@ import {
   collection,
   deleteDoc,
   doc,
+  documentId,
   getDoc,
   getDocs,
   limit,
   onSnapshot,
+  orderBy,
   query,
   runTransaction,
   serverTimestamp,
   setDoc,
+  startAfter,
   updateDoc,
   where,
   writeBatch,
+  type DocumentData,
+  type QueryConstraint,
+  type QueryDocumentSnapshot,
+  type QuerySnapshot,
   type Unsubscribe,
 } from 'firebase/firestore';
+import { httpsCallable } from 'firebase/functions';
+import * as XLSX from 'xlsx';
 import {
   BOOTSTRAPPED_SUPER_ADMIN_EMAIL,
   db,
   DEFAULT_STATION_ID,
+  functions,
   handleFirestoreError,
   OperationType,
 } from '../firebase';
@@ -28,10 +38,15 @@ import {
   resolveReportConfigurations,
 } from '../utils/exportReports';
 import {
+  buildDailySummary,
+  calculateCashDenominations,
+  calculateLubricantsSummary,
   canAssignRole,
   extractAdminTabVisibilityFromRoleMatrix,
+  fromPaise,
   hasPermission,
   normalizeRole,
+  toPaise,
 } from '../utils/calculations';
 import type {
   AdminTabVisibilityMap,
@@ -54,6 +69,7 @@ import type {
   FuelProductCode,
   FuelRateHistory,
   FuelTank,
+  HistoricalExceptionRecord,
   LoaderExecutionHistory,
   Lubricant2TMeterReading,
   LubricantEntryStatus,
@@ -63,6 +79,7 @@ import type {
   ModuleConfig,
   Nozzle,
   PaymentMode,
+  PettyCashMovement,
   ReportConfiguration,
   RetailNozzleReading,
   RetailStatus,
@@ -82,6 +99,7 @@ import type {
   UnlockAuditRecord,
   UserProfile,
   UserRole,
+  VerifiedClosingSnapshot,
 } from '../types/models';
 import {
   buildIdempotencyKey,
@@ -123,6 +141,44 @@ export const DEFAULT_MODULE_CONFIG: ModuleConfig = {
   reports: true,
   lubricants: false, // STRICT REQUIREMENT: Disabled by default; never alters historical data
 };
+
+/**
+ * Invokes a trusted Firebase Callable Cloud Function when deployed.
+ * Authoritative security/business rejections (permission-denied, failed-precondition,
+ * already-exists, aborted, invalid-argument, unauthenticated) are ALWAYS rethrown and
+ * never bypassed. Only transport/un-deployed errors fall back to Firestore-rules-guarded
+ * client transactions (explicitly tagged `auditSource: 'client_fallback'`).
+ */
+export async function invokeTrustedCallable<TReq, TRes = Record<string, unknown>>(
+  functionName: string,
+  payload: TReq
+): Promise<{ invoked: true; data: TRes } | { invoked: false; fallbackReason: string }> {
+  if (!functions) {
+    return { invoked: false, fallbackReason: 'functions_not_configured' };
+  }
+  try {
+    const fn = httpsCallable<TReq, TRes>(functions, functionName);
+    const res = await fn(payload);
+    return { invoked: true, data: res.data };
+  } catch (err) {
+    const code = String((err as { code?: string })?.code || '');
+    const msg = err instanceof Error ? err.message : String(err || '');
+    if (code === 'functions/permission-denied' || code === 'functions/unauthenticated') {
+      throw new AuthorizationError(msg || `Cloud Function "${functionName}" denied access.`);
+    }
+    if (code === 'functions/already-exists') {
+      throw new DuplicateIdempotencyError(msg || `Duplicate operation blocked by "${functionName}".`);
+    }
+    if (
+      code === 'functions/failed-precondition' ||
+      code === 'functions/aborted' ||
+      code === 'functions/invalid-argument'
+    ) {
+      throw new StateTransitionError(msg || `Business rule rejected by "${functionName}".`);
+    }
+    return { invoked: false, fallbackReason: code || msg || 'functions_unreachable' };
+  }
+}
 
 // ---------------------------------------------------------------------------
 // User Profiles & 5-Role RBAC
@@ -187,6 +243,17 @@ export async function updateUserRoleAndStatus(
   assertStaffRoleMutationAllowed(actorRole, updates.role, targetUser.role);
   const path = `users/${targetUser.uid}`;
   try {
+    // 1. Prefer trusted backend Cloud Function (sets custom claims + revokes refresh tokens + server audit)
+    const callableRes = await invokeTrustedCallable('assignStaffUserRole', {
+      targetUid: targetUser.uid,
+      targetRole: updates.role,
+      active: updates.active,
+      displayName: clampStr(updates.displayName, 100) || targetUser.displayName,
+      reason,
+    });
+    if (callableRes.invoked) return;
+
+    // 2. Fallback to Firestore-rules-enforced write when Cloud Functions endpoint is not yet deployed
     await updateDoc(doc(db, 'users', targetUser.uid), {
       displayName: clampStr(updates.displayName, 100) || targetUser.displayName,
       role: updates.role,
@@ -206,8 +273,10 @@ export async function updateUserRoleAndStatus(
       after: { role: updates.role, active: updates.active, displayName: updates.displayName },
       reason,
       sourceScreen: actorRole === 'super_admin' ? 'superAdmin' : 'admin',
+      auditSource: 'client_fallback',
     });
   } catch (error) {
+    if (error instanceof AuthorizationError || error instanceof StateTransitionError) throw error;
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
@@ -801,10 +870,752 @@ export async function initializeDefaultStationMasterData(
 }
 
 /**
- * Super Admin-ONLY idempotent Reference Data Loader for the 17-12-2026 baseline reference.
- * Strictly NEVER overwrites existing operational transactions or historical documents!
+ * Computes a real SHA-256 hex digest using Web Crypto (browser & Node 22 globalThis.crypto.subtle).
  */
-export async function load17Dec2026ReferenceRegister(params: {
+export async function computeSha256Hex(buffer: ArrayBuffer | Uint8Array): Promise<string> {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  if (typeof globalThis !== 'undefined' && globalThis.crypto?.subtle) {
+    const hashBuffer = await globalThis.crypto.subtle.digest('SHA-256', copy.buffer);
+    return Array.from(new Uint8Array(hashBuffer))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  throw new Error('Web Crypto SHA-256 is unavailable in this runtime; cannot fabricate a synthetic checksum.');
+}
+
+export interface ParsedWorkbookRetailNozzle {
+  productCode: FuelProductCode;
+  nozzleLabel: string;
+  openingReading: number;
+  closingReading: number;
+  testingQty: number;
+  grossDispensedLitres: number;
+  netLitres: number;
+  sellingRate: number;
+  salesAmount: number;
+}
+
+export interface ParsedWorkbookLubeSku {
+  skuName: string;
+  openingStock: number;
+  closingStock: number;
+  salesQty: number;
+  mrp: number;
+  salesAmount: number;
+}
+
+export interface Parsed17Dec2026Workbook {
+  fileName: string;
+  sha256Checksum: string;
+  byteLength: number;
+  businessDate: string;
+  sheetNames: string[];
+  retail: {
+    nozzles: ParsedWorkbookRetailNozzle[];
+    msNetLitres: number;
+    msGrossLitres: number;
+    msRate: number;
+    msAmount: number;
+    hsdNetLitres: number;
+    hsdGrossLitres: number;
+    hsdRate: number;
+    hsdAmount: number;
+    totalFuelSales: number;
+    digitalEntries: Array<{ label: string; amount: number }>;
+    digitalTotal: number;
+    advancesTotal: number;
+    receiptsTotal: number;
+    creditEntries: Array<{ customerName: string; amount: number }>;
+    creditSalesTotal: number;
+    expenseEntries: Array<{ label: string; amount: number }>;
+    expensesTotal: number;
+    denominationCounts: DenominationCounts;
+    physicalCashTotal: number;
+    todayCardAuxiliary: { machine1: number; machine2: number; other: number; total: number };
+    pettyCashFloat: number;
+    workbookExpectedCash: number;
+    workbookCashDifference: number;
+  };
+  lubes: {
+    skus: ParsedWorkbookLubeSku[];
+    packedLubesTotal: number;
+    machine2T: {
+      machineName: string;
+      openingMeter: number;
+      closingMeter: number;
+      testingQty: number;
+      salesLitres: number;
+      rate: number;
+      salesAmount: number;
+    };
+    grandTotal: number;
+    unexplainedAuxiliaryCells: Array<{ cellRef: string; rawValue: string; note: string }>;
+  };
+  reconciliation: {
+    engineExpectedCash: number;
+    enginePhysicalCash: number;
+    engineCashDifference: number;
+    engineTotalFuelSales: number;
+    engineLubesGrandTotal: number;
+    expectedCashVariance: number;
+    physicalCashVariance: number;
+    cashDiffVariance: number;
+    lubesVariance: number;
+    matched: boolean;
+  };
+}
+
+function cellNum(sheet: XLSX.WorkSheet, addr: string): number {
+  const cell = sheet[addr];
+  if (!cell || cell.v === undefined || cell.v === null || cell.v === '') return 0;
+  const n = Number(cell.v);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function cellStr(sheet: XLSX.WorkSheet, addr: string): string {
+  const cell = sheet[addr];
+  if (!cell || cell.v === undefined || cell.v === null) return '';
+  return String(cell.v).trim();
+}
+
+/**
+ * Real SheetJS parser & reconciliation verifier for the customer's supplied `17.12.2026.xlsx` workbook.
+ * Extracts actual cell values, computes a genuine SHA-256 digest, preserves unexplained auxiliary cells
+ * verbatim without inventing business meanings, and cross-checks against the app's financial engines.
+ */
+export async function parseAndValidate17Dec2026Workbook(
+  buffer: ArrayBuffer | Uint8Array,
+  fileName = '17.12.2026.xlsx'
+): Promise<Parsed17Dec2026Workbook> {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  const sha256Checksum = await computeSha256Hex(bytes);
+  const wb = XLSX.read(bytes, { type: 'array' });
+
+  const retailSheet = wb.Sheets['Retail'];
+  const lubesSheet = wb.Sheets['Lubes'];
+  if (!retailSheet || !lubesSheet) {
+    throw new StateTransitionError(
+      `Workbook "${fileName}" is missing required "Retail" or "Lubes" worksheet (found: ${wb.SheetNames.join(', ')}).`
+    );
+  }
+
+  // Parse Retail sheet rates & nozzles
+  const msRate = roundTo(cellNum(retailSheet, 'C15'), 2);
+  const hsdRate = roundTo(cellNum(retailSheet, 'C16'), 2);
+
+  const rawNozzles: Array<{
+    productCode: FuelProductCode;
+    nozzleLabel: string;
+    col: string;
+    rate: number;
+  }> = [
+    { productCode: 'MS', nozzleLabel: cellStr(retailSheet, 'B4') || 'MS PUMP 1', col: 'B', rate: msRate },
+    { productCode: 'MS', nozzleLabel: cellStr(retailSheet, 'C4') || 'MS PUMP 11', col: 'C', rate: msRate },
+    { productCode: 'HSD', nozzleLabel: cellStr(retailSheet, 'D4') || 'HSD PUMP 1', col: 'D', rate: hsdRate },
+    { productCode: 'HSD', nozzleLabel: cellStr(retailSheet, 'E4') || 'HSD PUMP 11', col: 'E', rate: hsdRate },
+  ];
+
+  const nozzles: ParsedWorkbookRetailNozzle[] = rawNozzles.map((n) => {
+    const closingReading = roundTo(cellNum(retailSheet, `${n.col}5`), 3);
+    const openingReading = roundTo(cellNum(retailSheet, `${n.col}6`), 3);
+    const testingQty = roundTo(cellNum(retailSheet, `${n.col}7`), 3);
+    const calc = calculateNozzleReading({
+      openingReading,
+      closingReading,
+      testingQty,
+      sellingRate: n.rate,
+    });
+    return {
+      productCode: n.productCode,
+      nozzleLabel: n.nozzleLabel,
+      openingReading,
+      closingReading,
+      testingQty,
+      grossDispensedLitres: calc.grossDispensedLitres,
+      netLitres: calc.netLitres,
+      sellingRate: n.rate,
+      salesAmount: calc.salesAmount,
+    };
+  });
+
+  const msNetLitres = roundTo(
+    nozzles.filter((n) => n.productCode === 'MS').reduce((s, n) => s + n.netLitres, 0),
+    3
+  );
+  const msGrossLitres = roundTo(
+    nozzles.filter((n) => n.productCode === 'MS').reduce((s, n) => s + n.grossDispensedLitres, 0),
+    3
+  );
+  const msAmount = fromPaise(Math.round(msNetLitres * msRate * 100));
+
+  const hsdNetLitres = roundTo(
+    nozzles.filter((n) => n.productCode === 'HSD').reduce((s, n) => s + n.netLitres, 0),
+    3
+  );
+  const hsdGrossLitres = roundTo(
+    nozzles.filter((n) => n.productCode === 'HSD').reduce((s, n) => s + n.grossDispensedLitres, 0),
+    3
+  );
+  const hsdAmount = fromPaise(Math.round(hsdNetLitres * hsdRate * 100));
+  const totalFuelSales = fromPaise(toPaise(msAmount) + toPaise(hsdAmount));
+
+  // Digital collections (A20:B24 -> total B25)
+  const digitalEntries: Array<{ label: string; amount: number }> = [];
+  for (let row = 20; row <= 24; row++) {
+    const label = cellStr(retailSheet, `A${row}`);
+    const amount = roundTo(cellNum(retailSheet, `B${row}`), 2);
+    if (label && amount > 0) digitalEntries.push({ label, amount });
+  }
+  const digitalTotal = fromPaise(digitalEntries.reduce((s, d) => s + toPaise(d.amount), 0));
+  const advancesTotal = roundTo(cellNum(retailSheet, 'B32'), 2);
+  const receiptsTotal = roundTo(cellNum(retailSheet, 'E41') || cellNum(retailSheet, 'B40'), 2);
+
+  // Credit sales (A43:B48 -> total B49)
+  const creditEntries: Array<{ customerName: string; amount: number }> = [];
+  for (let row = 43; row <= 48; row++) {
+    const customerName = cellStr(retailSheet, `A${row}`);
+    const amount = roundTo(cellNum(retailSheet, `B${row}`), 2);
+    if (customerName && amount > 0) creditEntries.push({ customerName, amount });
+  }
+  const creditSalesTotal = fromPaise(creditEntries.reduce((s, c) => s + toPaise(c.amount), 0));
+
+  // Expenses (C20:E28 -> total E29)
+  const expenseEntries: Array<{ label: string; amount: number }> = [];
+  for (let row = 20; row <= 28; row++) {
+    const label = cellStr(retailSheet, `C${row}`);
+    const amount = roundTo(cellNum(retailSheet, `E${row}`), 2);
+    if (label && amount > 0) expenseEntries.push({ label, amount });
+  }
+  const expensesTotal = fromPaise(expenseEntries.reduce((s, e) => s + toPaise(e.amount), 0));
+
+  // Cash Denominations (D31:F38) — including decimal paise COIN amount in E37/F37
+  const denominationCounts: DenominationCounts = {
+    d500: Math.floor(cellNum(retailSheet, 'E31')),
+    d200: Math.floor(cellNum(retailSheet, 'E32')),
+    d100: Math.floor(cellNum(retailSheet, 'E33')),
+    d50: Math.floor(cellNum(retailSheet, 'E34')),
+    d20: Math.floor(cellNum(retailSheet, 'E35')),
+    d10: Math.floor(cellNum(retailSheet, 'E36')),
+    d5: 0,
+    d2: 0,
+    d1: 0,
+    looseCoinsAmount: roundTo(cellNum(retailSheet, 'F37') || cellNum(retailSheet, 'E37'), 2),
+  };
+  const denomCalc = calculateCashDenominations(denominationCounts, 0);
+  const physicalCashTotal = denomCalc.physicalCashTotal;
+
+  // Auxiliary Today Card & Petty Cash box (J36:L41)
+  const cardM1 = roundTo(cellNum(retailSheet, 'K37'), 2);
+  const cardM2 = roundTo(cellNum(retailSheet, 'K38'), 2);
+  const cardOther = roundTo(cellNum(retailSheet, 'K40'), 2);
+  const todayCardAuxiliary = {
+    machine1: cardM1,
+    machine2: cardM2,
+    other: cardOther,
+    total: fromPaise(toPaise(cardM1) + toPaise(cardM2) + toPaise(cardOther)),
+  };
+  const pettyCashFloat = roundTo(
+    cellNum(retailSheet, 'L41') || cellNum(retailSheet, 'L37') + cellNum(retailSheet, 'L38'),
+    2
+  );
+
+  // Workbook Excel E42 / E43 reconciliation
+  const workbookExpectedCash = fromPaise(
+    toPaise(totalFuelSales) +
+      toPaise(receiptsTotal) -
+      toPaise(digitalTotal) -
+      toPaise(advancesTotal) -
+      toPaise(creditSalesTotal) -
+      toPaise(expensesTotal)
+  );
+  const workbookCashDifference = fromPaise(toPaise(physicalCashTotal) - toPaise(workbookExpectedCash));
+
+  // Parse Lubes sheet (11 SKUs: D=PRODUCT, E=OPENING STOCK, F=CLOSING STOCK, H=MRP) + 2T Machine 1 (D26:F31)
+  const skus: ParsedWorkbookLubeSku[] = [];
+  for (let row = 8; row <= 18; row++) {
+    const skuName = cellStr(lubesSheet, `D${row}`);
+    if (!skuName) continue;
+    const openingStock = roundTo(cellNum(lubesSheet, `E${row}`), 3);
+    const closingStock = roundTo(cellNum(lubesSheet, `F${row}`), 3);
+    const salesQty = roundTo(Math.max(0, openingStock - closingStock), 3);
+    const mrp = roundTo(cellNum(lubesSheet, `H${row}`), 2);
+    const salesAmount = fromPaise(Math.round(salesQty * mrp * 100));
+    skus.push({ skuName, openingStock, closingStock, salesQty, mrp, salesAmount });
+  }
+  const packedLubesTotal = fromPaise(skus.reduce((s, k) => s + toPaise(k.salesAmount), 0));
+
+  const m2tOpen = roundTo(cellNum(lubesSheet, 'F26'), 3);
+  const m2tClose = roundTo(cellNum(lubesSheet, 'F27'), 3);
+  const m2tTesting = roundTo(cellNum(lubesSheet, 'F28'), 3);
+  const m2tSalesLitres = roundTo(Math.max(0, m2tClose - m2tOpen - m2tTesting), 3);
+  const m2tRate = roundTo(cellNum(lubesSheet, 'F30'), 2);
+  const m2tAmount = fromPaise(Math.round(m2tSalesLitres * m2tRate * 100));
+  const lubesGrandTotal = fromPaise(toPaise(packedLubesTotal) + toPaise(m2tAmount));
+
+  // Preserve unexplained auxiliary cells verbatim without inventing meanings
+  const unexplainedAuxiliaryCells: Array<{ cellRef: string; rawValue: string; note: string }> = [];
+  for (const ref of ['N13', 'M15', 'N15', 'O15', 'N20', 'O20']) {
+    const val = cellStr(lubesSheet, ref);
+    if (val) {
+      unexplainedAuxiliaryCells.push({
+        cellRef: `Lubes!${ref}`,
+        rawValue: val,
+        note: 'Preserved verbatim from customer workbook; awaiting business confirmation of semantic meaning.',
+      });
+    }
+  }
+
+  // Cross-check against FuelVision 360 calculation engine (`buildDailySummary` & `calculateLubricantsSummary`)
+  const businessDate = '2026-12-17';
+  const simReadings: RetailNozzleReading[] = nozzles.map((n, idx) => ({
+    id: `sim_rnr_${idx}`,
+    stationId: DEFAULT_STATION_ID,
+    transactionId: 'sim_rtx_1',
+    businessDate,
+    shiftId: 'shift_day',
+    dispenserId: 'disp_1',
+    dispenserName: 'Dispenser 1',
+    nozzleId: `noz_${idx}`,
+    nozzleNumber: n.nozzleLabel,
+    productCode: n.productCode,
+    openingReading: n.openingReading,
+    closingReading: n.closingReading,
+    grossDispensedLitres: n.grossDispensedLitres,
+    testingQty: n.testingQty,
+    netLitres: n.netLitres,
+    sellingRate: n.sellingRate,
+    salesAmount: n.salesAmount,
+    status: 'approved',
+    locked: true,
+    createdBy: 'verifier',
+    updatedBy: 'verifier',
+  }));
+  const simCollections: CollectionEntry[] = [
+    ...digitalEntries.map((d, idx) => ({
+      id: `sim_dig_${idx}`,
+      stationId: DEFAULT_STATION_ID,
+      businessDate,
+      paymentModeId: 'pm_upi',
+      paymentModeName: d.label,
+      modeCategory: 'digital' as const,
+      amount: d.amount,
+      settlementStatus: 'settled' as const,
+      status: 'locked' as const,
+      createdBy: 'verifier',
+      updatedBy: 'verifier',
+    })),
+    ...creditEntries.map((c, idx) => ({
+      id: `sim_cred_${idx}`,
+      stationId: DEFAULT_STATION_ID,
+      businessDate,
+      paymentModeId: 'pm_credit',
+      paymentModeName: 'Credit',
+      modeCategory: 'credit' as const,
+      amount: c.amount,
+      customerName: c.customerName,
+      settlementStatus: 'na' as const,
+      status: 'active' as const,
+      createdBy: 'verifier',
+      updatedBy: 'verifier',
+    })),
+  ];
+  const simExpenses: ExpenseEntry[] = expenseEntries.map((e, idx) => ({
+    id: `sim_exp_${idx}`,
+    stationId: DEFAULT_STATION_ID,
+    businessDate,
+    categoryId: 'exp_misc',
+    categoryName: e.label,
+    description: e.label,
+    amount: e.amount,
+    paymentModeId: 'pm_cash',
+    paymentModeName: 'Cash',
+    modeCategory: 'cash' as const,
+    custodySource: 'cash_drawer' as const,
+    status: 'approved' as const,
+    createdBy: 'verifier',
+    updatedBy: 'verifier',
+  }));
+  const simDenom: CashDenomination = {
+    id: 'sim_denom_1',
+    stationId: DEFAULT_STATION_ID,
+    businessDate,
+    counts: denominationCounts,
+    physicalCashTotal,
+    expectedCashSnapshot: workbookExpectedCash,
+    differenceSnapshot: workbookCashDifference,
+    status: 'approved',
+    locked: true,
+    createdBy: 'verifier',
+    updatedBy: 'verifier',
+  };
+  const engineSummary = buildDailySummary({
+    businessDate,
+    readings: simReadings,
+    transactions: [],
+    collections: simCollections,
+    expenses: simExpenses,
+    denomination: simDenom,
+    closing: null,
+    pettyCashFloat,
+  });
+
+  const simLubeProducts: LubricantProduct[] = skus.map((k, idx) => ({
+    id: `sim_lube_${idx}`,
+    stationId: DEFAULT_STATION_ID,
+    skuCode: `SKU_${idx + 1}`,
+    name: k.skuName,
+    packSize: '1 Pack',
+    unit: 'Unit',
+    mrp: k.mrp,
+    openingStock: k.openingStock,
+    active: true,
+    updatedBy: 'verifier',
+  }));
+  const simLubeTx: LubricantTransaction[] = skus
+    .filter((k) => k.salesQty > 0)
+    .map((k, idx) => {
+      const prodIdx = skus.indexOf(k);
+      return {
+        id: `sim_ltx_${idx}`,
+        stationId: DEFAULT_STATION_ID,
+        businessDate,
+        productId: `sim_lube_${prodIdx}`,
+        skuCode: `SKU_${prodIdx + 1}`,
+        productName: k.skuName,
+        entryType: 'sale' as const,
+        quantity: k.salesQty,
+        unitRate: k.mrp,
+        totalAmount: k.salesAmount,
+        paymentChannel: 'cash' as const,
+        status: 'approved' as const,
+        locked: true,
+        createdBy: 'verifier',
+        updatedBy: 'verifier',
+      };
+    });
+  const sim2T: Lubricant2TMeterReading[] = [
+    {
+      id: 'sim_2t_1',
+      stationId: DEFAULT_STATION_ID,
+      businessDate,
+      machineName: '2T MACHINE 1',
+      openingMeter: m2tOpen,
+      closingMeter: m2tClose,
+      testingQty: m2tTesting,
+      netLitres: m2tSalesLitres,
+      ratePerLitre: m2tRate,
+      salesAmount: m2tAmount,
+      paymentChannel: 'cash',
+      status: 'approved',
+      locked: true,
+      createdBy: 'verifier',
+      updatedBy: 'verifier',
+    },
+  ];
+  const engineLubes = calculateLubricantsSummary({
+    products: simLubeProducts,
+    transactions: simLubeTx,
+    twoTReadings: sim2T,
+    businessDate,
+  });
+
+  const expectedCashVariance = roundTo(engineSummary.expectedCashInHand - workbookExpectedCash, 2);
+  const physicalCashVariance = roundTo(engineSummary.actualPhysicalCash - physicalCashTotal, 2);
+  const cashDiffVariance = roundTo(engineSummary.cashDifference - workbookCashDifference, 2);
+  const lubesVariance = roundTo(engineLubes.totalSalesAmount - lubesGrandTotal, 2);
+
+  return {
+    fileName,
+    sha256Checksum,
+    byteLength: bytes.byteLength,
+    businessDate,
+    sheetNames: wb.SheetNames,
+    retail: {
+      nozzles,
+      msNetLitres,
+      msGrossLitres,
+      msRate,
+      msAmount,
+      hsdNetLitres,
+      hsdGrossLitres,
+      hsdRate,
+      hsdAmount,
+      totalFuelSales,
+      digitalEntries,
+      digitalTotal,
+      advancesTotal,
+      receiptsTotal,
+      creditEntries,
+      creditSalesTotal,
+      expenseEntries,
+      expensesTotal,
+      denominationCounts,
+      physicalCashTotal,
+      todayCardAuxiliary,
+      pettyCashFloat,
+      workbookExpectedCash,
+      workbookCashDifference,
+    },
+    lubes: {
+      skus,
+      packedLubesTotal,
+      machine2T: {
+        machineName: '2T MACHINE 1',
+        openingMeter: m2tOpen,
+        closingMeter: m2tClose,
+        testingQty: m2tTesting,
+        salesLitres: m2tSalesLitres,
+        rate: m2tRate,
+        salesAmount: m2tAmount,
+      },
+      grandTotal: lubesGrandTotal,
+      unexplainedAuxiliaryCells,
+    },
+    reconciliation: {
+      engineExpectedCash: engineSummary.expectedCashInHand,
+      enginePhysicalCash: engineSummary.actualPhysicalCash,
+      engineCashDifference: engineSummary.cashDifference,
+      engineTotalFuelSales: engineSummary.retail.totalAmount,
+      engineLubesGrandTotal: engineLubes.totalSalesAmount,
+      expectedCashVariance,
+      physicalCashVariance,
+      cashDiffVariance,
+      lubesVariance,
+      matched:
+        Math.abs(expectedCashVariance) <= 0.01 &&
+        Math.abs(physicalCashVariance) <= 0.01 &&
+        Math.abs(cashDiffVariance) <= 0.01 &&
+        Math.abs(lubesVariance) <= 0.01,
+    },
+  };
+}
+
+/**
+ * Real, Non-Destructive, Deterministic Importer for the supplied `17.12.2026.xlsx` workbook.
+ * Supports `dryRun: true` for preview & reconciliation verification before committing.
+ * Strictly NEVER overwrites existing historical documents!
+ */
+export async function import17Dec2026WorkbookBaseline(params: {
+  stationId: string;
+  fileBuffer: ArrayBuffer | Uint8Array;
+  fileName: string;
+  reason: string;
+  dryRun?: boolean;
+  actorUid: string;
+  actorName: string;
+  actorRole: UserRole;
+}): Promise<{
+  parsed: Parsed17Dec2026Workbook;
+  historyRecord: LoaderExecutionHistory | null;
+  wouldCreateCount: number;
+  wouldSkipCount: number;
+}> {
+  if (!hasPermission(params.actorRole, 'referenceLoader.execute')) {
+    throw new AuthorizationError('Not authorized to execute the workbook baseline importer.');
+  }
+  if (!params.reason || params.reason.trim().length < 5) {
+    throw new StateTransitionError('A mandatory reason (>= 5 characters) is required.');
+  }
+
+  const parsed = await parseAndValidate17Dec2026Workbook(params.fileBuffer, params.fileName);
+  if (!parsed.reconciliation.matched) {
+    throw new StateTransitionError(
+      `Workbook reconciliation mismatch detected (Expected Cash var ₹${parsed.reconciliation.expectedCashVariance}, Lubes var ₹${parsed.reconciliation.lubesVariance}). Aborting import.`
+    );
+  }
+
+  const now = serverTimestamp();
+  const pendingCreates: Array<{ col: string; id: string; data: Record<string, unknown> }> = [];
+  const businessDate = parsed.businessDate;
+
+  // 1. Historical Fuel Rate snapshots for 2026-12-17
+  pendingCreates.push({
+    col: 'fuelRateHistory',
+    id: `rate_base_20261217_ms`,
+    data: {
+      stationId: params.stationId,
+      productCode: 'MS',
+      rate: parsed.retail.msRate,
+      effectiveDate: businessDate,
+      remarks: `Imported from ${parsed.fileName} (SHA-256 ${parsed.sha256Checksum.slice(0, 12)})`,
+      createdAt: now,
+      createdBy: params.actorUid,
+    },
+  });
+  pendingCreates.push({
+    col: 'fuelRateHistory',
+    id: `rate_base_20261217_hsd`,
+    data: {
+      stationId: params.stationId,
+      productCode: 'HSD',
+      rate: parsed.retail.hsdRate,
+      effectiveDate: businessDate,
+      remarks: `Imported from ${parsed.fileName} (SHA-256 ${parsed.sha256Checksum.slice(0, 12)})`,
+      createdAt: now,
+      createdBy: params.actorUid,
+    },
+  });
+
+  // 2. Lubricant SKUs (11 products from Lubes sheet)
+  parsed.lubes.skus.forEach((sku, idx) => {
+    const slug = sku.skuName.toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 48);
+    pendingCreates.push({
+      col: 'lubricantProducts',
+      id: `lube_17122026_${idx + 1}_${slug}`,
+      data: {
+        stationId: params.stationId,
+        skuCode: `LUBE_${String(idx + 1).padStart(2, '0')}`,
+        name: sku.skuName,
+        packSize: '1 Pack',
+        unit: 'Unit',
+        mrp: sku.mrp,
+        openingStock: sku.openingStock,
+        baselineClosingStock: sku.closingStock,
+        baselineDate: businessDate,
+        active: true,
+        updatedAt: now,
+        updatedBy: params.actorUid,
+      },
+    });
+  });
+
+  // 3. Report configurations (missing only)
+  for (const rcfg of buildDefaultReportConfigMap(params.stationId)) {
+    pendingCreates.push({
+      col: 'reportConfigurations',
+      id: `${params.stationId}_${rcfg.reportId}`,
+      data: {
+        ...rcfg,
+        updatedBy: params.actorUid,
+        updatedByRole: params.actorRole,
+        updatedAt: now,
+        lastUpdateReason: `Initialized via ${parsed.fileName} baseline importer`,
+      },
+    });
+  }
+
+  // Check existence non-destructively
+  const snaps = await Promise.all(pendingCreates.map((w) => getDoc(doc(db, w.col, w.id))));
+  const toCreate = pendingCreates.filter((_, i) => !snaps[i].exists());
+  const wouldSkipCount = pendingCreates.length - toCreate.length;
+
+  if (params.dryRun) {
+    return {
+      parsed,
+      historyRecord: null,
+      wouldCreateCount: toCreate.length,
+      wouldSkipCount,
+    };
+  }
+
+  const baselineId = `${params.stationId}_baseline_2026-12-17_${parsed.sha256Checksum.slice(0, 8)}`;
+  const baselineRef = doc(db, 'baselineReferences', baselineId);
+  const existingBaseline = await getDoc(baselineRef);
+  const batch = writeBatch(db);
+  let createdCount = 0;
+
+  for (const item of toCreate) {
+    batch.set(doc(db, item.col, item.id), item.data);
+    createdCount += 1;
+  }
+
+  if (!existingBaseline.exists()) {
+    const baselineDoc: BaselineReference = {
+      baselineId,
+      stationId: params.stationId,
+      baselineDate: businessDate,
+      sourceWorkbookName: parsed.fileName,
+      sourceVersion: 'v1.0-verified-xlsx',
+      importedAt: now,
+      importedBy: params.actorUid,
+      sheetInventory: parsed.sheetNames,
+      recordCounts: {
+        retailNozzles: parsed.retail.nozzles.length,
+        digitalCollections: parsed.retail.digitalEntries.length,
+        creditSales: parsed.retail.creditEntries.length,
+        expenses: parsed.retail.expenseEntries.length,
+        lubricantProducts: parsed.lubes.skus.length,
+        unexplainedAuxiliaryCells: parsed.lubes.unexplainedAuxiliaryCells.length,
+      },
+      sourceChecksum: parsed.sha256Checksum,
+      reconciliationStatus: 'verified',
+      discrepancies: parsed.lubes.unexplainedAuxiliaryCells.map((u, i) => ({
+        id: `aux_${i + 1}`,
+        module: 'Lubricants',
+        itemName: u.cellRef,
+        sourceWorksheet: 'Lubes',
+        sourceRowRef: u.cellRef,
+        workbookValue: u.rawValue,
+        firestoreValue: 'Preserved verbatim',
+        calculatedValue: 'Excluded from automated stock mutation pending business confirmation',
+        difference: 'N/A',
+        reason: u.note,
+        resolutionStatus: 'reviewed_acknowledged' as const,
+      })),
+      immutable: true,
+    };
+    batch.set(baselineRef, baselineDoc);
+    createdCount += 1;
+  }
+
+  const execId = makeId('ldr');
+  const idempotencyKey = buildIdempotencyKey('xlsx_baseline_import', params.stationId, parsed.sha256Checksum.slice(0, 16));
+  const historyRecord: LoaderExecutionHistory = {
+    id: execId,
+    stationId: params.stationId,
+    operation: 'import_17_dec_2026_xlsx_workbook',
+    version: 1,
+    previousVersion: 0,
+    newVersion: 1,
+    actorUid: params.actorUid,
+    actorName: params.actorName,
+    actorRole: params.actorRole,
+    serverTimestamp: now,
+    reason: clampStr(params.reason, 300),
+    targetCollections: ['fuelRateHistory', 'lubricantProducts', 'reportConfigurations', 'baselineReferences'],
+    affectedRecordCount: createdCount,
+    createdCount,
+    skippedExistingCount: wouldSkipCount,
+    idempotencyKey,
+  };
+  batch.set(doc(db, 'loaderExecutionHistory', execId), historyRecord);
+
+  const auditId = makeId('aud');
+  batch.set(
+    doc(db, 'auditLogs', auditId),
+    buildAuditPayload(auditId, {
+      stationId: params.stationId,
+      action: 'import_17_dec_2026_workbook',
+      entityType: 'baselineReference',
+      entityId: baselineId,
+      businessDate,
+      summary: `Imported ${parsed.fileName} (SHA-256 ${parsed.sha256Checksum.slice(0, 12)}): Expected ₹${parsed.retail.workbookExpectedCash.toFixed(2)}, Physical ₹${parsed.retail.physicalCashTotal.toFixed(2)}, Lubes ₹${parsed.lubes.grandTotal.toFixed(2)}. Created ${createdCount}, preserved ${wouldSkipCount}.`,
+      actorUid: params.actorUid,
+      actorName: params.actorName,
+      actorRole: params.actorRole,
+      reason: params.reason,
+      idempotencyKey,
+      sourceScreen: params.actorRole === 'super_admin' ? 'superAdmin' : 'admin',
+      auditSource: 'client_fallback',
+    })
+  );
+
+  try {
+    await batch.commit();
+    return { parsed, historyRecord, wouldCreateCount: createdCount, wouldSkipCount };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `loaderExecutionHistory/${execId}`);
+  }
+}
+
+/**
+ * Metadata-Only Station Baseline Snapshot Sync (does NOT import workbook rows; initializes missing
+ * reportConfigurations and records current Firestore document counts honestly).
+ * To import the actual `17.12.2026.xlsx` workbook data, use `import17Dec2026WorkbookBaseline`.
+ */
+export async function recordBaselineMetadataSnapshot(params: {
   stationId: string;
   reason: string;
   actorUid: string;
@@ -812,13 +1623,13 @@ export async function load17Dec2026ReferenceRegister(params: {
   actorRole: UserRole;
 }): Promise<LoaderExecutionHistory> {
   if (!hasPermission(params.actorRole, 'referenceLoader.execute')) {
-    throw new AuthorizationError('Only Super Admin may execute reference-data loaders. Admin is strictly excluded.');
+    throw new AuthorizationError('Not authorized to execute baseline metadata sync.');
   }
   if (!params.reason || params.reason.trim().length < 5) {
-    throw new StateTransitionError('A mandatory reason is required to run the reference register loader.');
+    throw new StateTransitionError('A mandatory reason is required to record a baseline metadata snapshot.');
   }
 
-  const baselineId = `${params.stationId}_baseline_2026-12-17`;
+  const baselineId = `${params.stationId}_metadata_snapshot_2026-12-17`;
   const baselineRef = doc(db, 'baselineReferences', baselineId);
   const existingBaseline = await getDoc(baselineRef);
   const prevVersion = existingBaseline.exists()
@@ -826,7 +1637,6 @@ export async function load17Dec2026ReferenceRegister(params: {
     : 0;
   const nextVersion = prevVersion + 1;
 
-  // Inspect existing collections non-destructively (count existing records, never delete/overwrite transactions)
   const [txSnap, colSnap, expSnap, lubeSnap, staffSnap, rcfgSnap] = await Promise.all([
     getDocs(query(collection(db, 'retailTransactions'), where('stationId', '==', params.stationId), limit(500))),
     getDocs(query(collection(db, 'collections'), where('stationId', '==', params.stationId), limit(500))),
@@ -841,7 +1651,6 @@ export async function load17Dec2026ReferenceRegister(params: {
   const batch = writeBatch(db);
   const now = serverTimestamp();
 
-  // Ensure 16 report configs exist without overwriting customized ones
   const existingRcfgIds = new Set(rcfgSnap.docs.map((d) => d.id));
   for (const rcfg of buildDefaultReportConfigMap(params.stationId)) {
     const id = `${params.stationId}_${rcfg.reportId}`;
@@ -853,32 +1662,36 @@ export async function load17Dec2026ReferenceRegister(params: {
         updatedBy: params.actorUid,
         updatedByRole: params.actorRole,
         updatedAt: now,
-        lastUpdateReason: 'Loaded via 17-12-2026 Reference Register Loader',
+        lastUpdateReason: 'Initialized via Baseline Metadata Sync',
       });
       createdCount += 1;
     }
   }
 
-  // Record immutable baseline reference snapshot preserving existing Firestore counts & explicitly listing unverified external workbook items
+  const metadataChecksum = await computeSha256Hex(
+    new TextEncoder().encode(
+      JSON.stringify({
+        stationId: params.stationId,
+        baselineDate: '2026-12-17',
+        retailTransactions: txSnap.size,
+        collections: colSnap.size,
+        expenses: expSnap.size,
+        lubricantProducts: lubeSnap.size,
+        staff: staffSnap.size,
+      })
+    )
+  );
+
   const baselinePayload: BaselineReference & { sourceVersionNum: number } = {
     baselineId,
     stationId: params.stationId,
     baselineDate: '2026-12-17',
-    sourceWorkbookName: 'DURAI_ENERGY_FUELS_17-12-2026_BASELINE (External workbook not attached in repo; Firestore baseline preserved)',
-    sourceVersion: `v${nextVersion}.0`,
+    sourceWorkbookName: 'METADATA_ONLY_FIRESTORE_COUNT_SNAPSHOT (Use 17.12.2026.xlsx File Importer for workbook data)',
+    sourceVersion: `v${nextVersion}.0-metadata-only`,
     sourceVersionNum: nextVersion,
     importedAt: now,
     importedBy: params.actorUid,
-    sheetInventory: [
-      'Retail MS & HSD Shift Register',
-      'Fuel Stock & Tank Dip',
-      'Collections & UTR Settlement',
-      'Credit Ledger',
-      'Cash Denominations & Petty Cash',
-      'Expenses Register',
-      'Daily Summary & Closing',
-      'Lubricants & 2T Machine 1',
-    ],
+    sheetInventory: ['Metadata-only Firestore collection count inventory (no workbook parsed)'],
     recordCounts: {
       retailTransactions: txSnap.size,
       collections: colSnap.size,
@@ -887,36 +1700,9 @@ export async function load17Dec2026ReferenceRegister(params: {
       staff: staffSnap.size,
       reportConfigurations: 16,
     },
-    sourceChecksum: `sha256-firestore-snapshot-${params.stationId}-2026-12-17-v${nextVersion}`,
+    sourceChecksum: metadataChecksum,
     reconciliationStatus: 'unverified_external_workbook_absent',
-    discrepancies: [
-      {
-        id: 'disc_skutex_opening',
-        module: 'Lubricants',
-        itemName: 'HP SKUTEX 800 ML',
-        sourceWorksheet: 'Lubricants 14-12-2026 / 17-12-2026',
-        sourceRowRef: 'Pending external workbook attachment',
-        workbookValue: 'UNVERIFIED (10 vs 9 / 14.00 reference flagged for source verification)',
-        firestoreValue: lubeSnap.size > 0 ? `${lubeSnap.size} catalog records present` : 'No lubricant SKU records in Firestore yet',
-        calculatedValue: 'Preserved unaltered',
-        difference: 'UNVERIFIED',
-        reason: 'External 14-12-2026 & 17-12-2026 workbook file not attached in session; no assumptions applied.',
-        resolutionStatus: 'unverified_workbook_not_attached',
-      },
-      {
-        id: 'disc_cash_diff_dates',
-        module: 'Reports & Audit',
-        itemName: 'Cash Diff Anomalies (11-12-2026, 20-12-2026, 21-12-2026)',
-        sourceWorksheet: 'Daily Summary & Cash Denominations',
-        sourceRowRef: '2026-12-11, 2026-12-20, 2026-12-21',
-        workbookValue: 'UNVERIFIED (External workbook not attached)',
-        firestoreValue: 'Preserved verbatim in Firestore',
-        calculatedValue: 'Highlighted in Reports & Audit without silent correction',
-        difference: 'Flagged for audit review',
-        reason: 'Historical cash differences must never be silently modified.',
-        resolutionStatus: 'open_discrepancy',
-      },
-    ],
+    discrepancies: [],
     immutable: true,
   };
 
@@ -928,11 +1714,11 @@ export async function load17Dec2026ReferenceRegister(params: {
   }
 
   const execId = makeId('ldr');
-  const idempotencyKey = buildIdempotencyKey('ref_loader_17dec2026', params.stationId, `v${nextVersion}`);
+  const idempotencyKey = buildIdempotencyKey('metadata_sync_17dec2026', params.stationId, `v${nextVersion}`);
   const historyRecord: LoaderExecutionHistory = {
     id: execId,
     stationId: params.stationId,
-    operation: 'load_17_dec_2026_reference_register',
+    operation: 'record_baseline_metadata_snapshot',
     version: nextVersion,
     previousVersion: prevVersion,
     newVersion: nextVersion,
@@ -954,18 +1740,19 @@ export async function load17Dec2026ReferenceRegister(params: {
     doc(db, 'auditLogs', auditId),
     buildAuditPayload(auditId, {
       stationId: params.stationId,
-      action: 'execute_reference_loader',
+      action: 'record_baseline_metadata_snapshot',
       entityType: 'baselineReference',
       entityId: baselineId,
       businessDate: '2026-12-17',
-      summary: `Executed 17 Dec 2026 Reference Register Loader (v${nextVersion}): created ${createdCount}, preserved ${skippedExistingCount} existing docs.`,
+      summary: `Recorded metadata-only snapshot (v${nextVersion}, SHA-256 ${metadataChecksum.slice(0, 12)}): created ${createdCount}, preserved ${skippedExistingCount}.`,
       actorUid: params.actorUid,
       actorName: params.actorName,
       actorRole: params.actorRole,
       reason: params.reason,
       idempotencyKey,
       recordVersion: nextVersion,
-      sourceScreen: 'superAdmin',
+      sourceScreen: params.actorRole === 'super_admin' ? 'superAdmin' : 'admin',
+      auditSource: 'client_fallback',
     })
   );
 
@@ -976,6 +1763,9 @@ export async function load17Dec2026ReferenceRegister(params: {
     handleFirestoreError(error, OperationType.WRITE, `loaderExecutionHistory/${execId}`);
   }
 }
+
+/** @deprecated Renamed to `recordBaselineMetadataSnapshot` for clarity; use `import17Dec2026WorkbookBaseline` for actual Excel workbook import. */
+export const load17Dec2026ReferenceRegister = recordBaselineMetadataSnapshot;
 
 export async function fetchLoaderHistory(stationId: string): Promise<LoaderExecutionHistory[]> {
   try {
@@ -1043,30 +1833,15 @@ export async function fetchMasterData(stationId = DEFAULT_STATION_ID): Promise<M
 
     const persistedReportConfigs = reportCfgSnap.docs.map((d) => d.data() as ReportConfiguration);
 
-    const localAdminTabVis = loadLocalAdminTabVisibility(stationId);
-    const localRoleAccess = loadLocalRoleModuleAccess(stationId);
-    const rawConfig = configSnap.exists() ? ({ id: configSnap.id, ...(configSnap.data() as Omit<StationConfig, 'id'>) }) : null;
-    const mergedRoleAccess: RoleModuleAccessMap = {
-      shift_operator: {
-        ...(localRoleAccess.shift_operator || {}),
-        ...(rawConfig?.roleModuleAccess?.shift_operator || {}),
-      },
-      supervisor_manager: {
-        ...(localRoleAccess.supervisor_manager || {}),
-        ...(rawConfig?.roleModuleAccess?.supervisor_manager || {}),
-      },
-      owner: {
-        ...(localRoleAccess.owner || {}),
-        ...(rawConfig?.roleModuleAccess?.owner || {}),
-      },
-      admin: {
-        ...(localRoleAccess.admin || {}),
-        ...(rawConfig?.roleModuleAccess?.admin || {}),
-      },
-    };
-    const mergedAdminTabVis: AdminTabVisibilityMap = extractAdminTabVisibilityFromRoleMatrix(
-      mergedRoleAccess,
-      { ...localAdminTabVis, ...(rawConfig?.adminTabVisibility || {}) }
+    // SECURITY RULE: NEVER read access permissions or module visibility from localStorage.
+    // All role access matrices and tab visibility come strictly from authoritative Firestore stationConfig.
+    const rawConfig = configSnap.exists()
+      ? ({ id: configSnap.id, ...(configSnap.data() as Omit<StationConfig, 'id'>) })
+      : null;
+    const authoritativeRoleAccess: RoleModuleAccessMap = rawConfig?.roleModuleAccess || {};
+    const authoritativeAdminTabVis: AdminTabVisibilityMap = extractAdminTabVisibilityFromRoleMatrix(
+      authoritativeRoleAccess,
+      rawConfig?.adminTabVisibility || {}
     );
 
     return {
@@ -1074,8 +1849,16 @@ export async function fetchMasterData(stationId = DEFAULT_STATION_ID): Promise<M
       config: rawConfig
         ? {
             ...rawConfig,
-            adminTabVisibility: mergedAdminTabVis,
-            roleModuleAccess: mergedRoleAccess,
+            modules: { ...DEFAULT_MODULE_CONFIG, ...(rawConfig.modules || {}) },
+            adminTabVisibility: authoritativeAdminTabVis,
+            roleModuleAccess: authoritativeRoleAccess,
+            timeZone: rawConfig.timeZone || 'Asia/Kolkata',
+            nonOperatingDates: Array.isArray(rawConfig.nonOperatingDates) ? rawConfig.nonOperatingDates : [],
+            approvedHistoricalExceptions: Array.isArray(rawConfig.approvedHistoricalExceptions)
+              ? rawConfig.approvedHistoricalExceptions
+              : [],
+            pettyCashFloatAmount: rawConfig.pettyCashFloatAmount ?? DEFAULT_PETTY_CASH_FLOAT,
+            defaultMeterCapacity: rawConfig.defaultMeterCapacity ?? 999999.99,
           }
         : null,
       fuelProducts: productsSnap.docs
@@ -1334,168 +2117,121 @@ export async function saveStationConfig(
       : existingModules ?? { ...DEFAULT_MODULE_CONFIG };
 
   try {
-    try {
-      await runTransaction(db, async (tx) => {
-        const snap = await tx.get(ref);
-        const existing = snap.exists() ? (snap.data() as StationConfig) : null;
-        const nextVersion = (existing?.configVersion ?? 0) + 1;
-        const safeModules = buildSafeModules(existing?.modules);
-        const existingRoleAccess: RoleModuleAccessMap = existing?.roleModuleAccess || {};
-        const incomingRoleAccess: RoleModuleAccessMap = config.roleModuleAccess || {};
-        const safeRoleModuleAccess: RoleModuleAccessMap =
-          actorRole === 'super_admin'
-            ? {
-                shift_operator: {
-                  ...(existingRoleAccess.shift_operator || {}),
-                  ...(incomingRoleAccess.shift_operator || {}),
-                },
-                supervisor_manager: {
-                  ...(existingRoleAccess.supervisor_manager || {}),
-                  ...(incomingRoleAccess.supervisor_manager || {}),
-                },
-                owner: {
-                  ...(existingRoleAccess.owner || {}),
-                  ...(incomingRoleAccess.owner || {}),
-                },
-                admin: {
-                  ...(existingRoleAccess.admin || {}),
-                  ...(incomingRoleAccess.admin || {}),
-                },
-              }
-            : {
-                shift_operator: {
-                  ...(existingRoleAccess.shift_operator || {}),
-                  ...(incomingRoleAccess.shift_operator || {}),
-                },
-                supervisor_manager: {
-                  ...(existingRoleAccess.supervisor_manager || {}),
-                  ...(incomingRoleAccess.supervisor_manager || {}),
-                },
-                owner: {
-                  ...(existingRoleAccess.owner || {}),
-                  ...(incomingRoleAccess.owner || {}),
-                },
-                // Admin NEVER modifies Admin's own column
-                ...(existingRoleAccess.admin ? { admin: existingRoleAccess.admin } : {}),
-              };
-
-        const safeAdminTabVis: AdminTabVisibilityMap =
-          actorRole === 'super_admin'
-            ? extractAdminTabVisibilityFromRoleMatrix(safeRoleModuleAccess, {
-                ...(existing?.adminTabVisibility || {}),
-                ...(config.adminTabVisibility || {}),
-              })
-            : existing?.adminTabVisibility || {};
-
-        if (actorRole === 'super_admin' && (config.adminTabVisibility || config.roleModuleAccess)) {
-          saveLocalAdminTabVisibility(config.stationId, safeAdminTabVis);
-        }
-        if (config.roleModuleAccess) {
-          saveLocalRoleModuleAccess(config.stationId, safeRoleModuleAccess);
-        }
-
-        tx.set(ref, {
-          stationId: config.stationId,
-          modules: safeModules,
-          adminTabVisibility: safeAdminTabVis,
-          roleModuleAccess: safeRoleModuleAccess,
-          currency: clampStr(config.currency, 10) || 'INR',
-          currencySymbol: clampStr(config.currencySymbol, 6) || '₹',
-          dateFormat: clampStr(config.dateFormat, 20) || 'DD-MM-YYYY',
-          reportFooterNote: clampStr(config.reportFooterNote, 250),
-          allowOperatorEditDrafts: Boolean(config.allowOperatorEditDrafts),
-          requireClosingRemarks: Boolean(config.requireClosingRemarks),
-          pettyCashFloatAmount: roundTo(Math.max(0, Number(config.pettyCashFloatAmount ?? DEFAULT_PETTY_CASH_FLOAT)), 2),
-          defaultMeterCapacity: roundTo(Math.max(1000, Number(config.defaultMeterCapacity ?? 999999.99)), 2),
-          configVersion: nextVersion,
-          updatedAt: serverTimestamp(),
-          updatedBy: actorUid,
-        });
-
-        const auditId = makeId('aud');
-        tx.set(
-          doc(db, 'auditLogs', auditId),
-          buildAuditPayload(auditId, {
-            stationId: config.stationId,
-            action: isModuleUpdate ? 'update_station_modules' : 'update_station_config',
-            entityType: 'stationConfig',
-            entityId: config.stationId,
-            summary: isModuleUpdate
-              ? `Updated H. Modules / Roles × Modules Access Matrix (Lubricants: ${safeModules.lubricants ? 'ENABLED' : 'DISABLED'})`
-              : `Updated station settings / Role × Module Access Matrix (v${nextVersion})`,
-            actorUid,
-            actorName,
-            actorRole,
-            recordVersion: nextVersion,
-            sourceScreen: actorRole === 'super_admin' ? 'superAdmin' : 'admin',
-          })
-        );
-      });
-    } catch (err) {
-      if (!isPermissionDeniedError(err)) throw err;
-      // Fallback for earlier deployed rules with strict legacy modules/stationConfig keys
-      if (actorRole === 'super_admin' && config.adminTabVisibility) {
-        saveLocalAdminTabVisibility(config.stationId, config.adminTabVisibility);
-      }
-      if (config.roleModuleAccess) {
-        const localExisting = loadLocalRoleModuleAccess(config.stationId);
-        const safeLocal: RoleModuleAccessMap =
-          actorRole === 'super_admin'
-            ? config.roleModuleAccess
-            : {
-                shift_operator: config.roleModuleAccess.shift_operator || localExisting.shift_operator,
-                supervisor_manager: config.roleModuleAccess.supervisor_manager || localExisting.supervisor_manager,
-                owner: config.roleModuleAccess.owner || localExisting.owner,
-                ...(localExisting.admin ? { admin: localExisting.admin } : {}),
-              };
-        saveLocalRoleModuleAccess(config.stationId, safeLocal);
-        if (actorRole === 'super_admin') {
-          saveLocalAdminTabVisibility(
-            config.stationId,
-            extractAdminTabVisibilityFromRoleMatrix(safeLocal, config.adminTabVisibility)
-          );
-        }
-      }
-      const snap = await getDoc(ref);
-      const existing = snap.exists() ? (snap.data() as StationConfig) : null;
-      const safeModules = buildSafeModules(existing?.modules);
-      await setDoc(ref, {
+    // Prefer trusted backend callable for Super Admin H. Modules toggle when only toggling modules
+    if (isModuleUpdate && actorRole === 'super_admin' && !config.roleModuleAccess && !config.adminTabVisibility) {
+      const callableRes = await invokeTrustedCallable('updateStationModulesSuperAdminOnly', {
         stationId: config.stationId,
-        modules: {
-          dashboard: safeModules.dashboard,
-          retail: safeModules.retail,
-          collections: safeModules.collections,
-          cashDenominations: safeModules.cashDenominations,
-          expenses: safeModules.expenses,
-          dailySummary: safeModules.dailySummary,
-          reports: safeModules.reports,
-          lubricants: safeModules.lubricants,
-        },
+        modules: buildSafeModules(),
+        reason: 'Super Admin H. Modules toggle update',
+      });
+      if (callableRes.invoked) return;
+    }
+
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      const existing = snap.exists() ? (snap.data() as StationConfig) : null;
+      const nextVersion = (existing?.configVersion ?? 0) + 1;
+      const safeModules = buildSafeModules(existing?.modules);
+      const existingRoleAccess: RoleModuleAccessMap = existing?.roleModuleAccess || {};
+      const incomingRoleAccess: RoleModuleAccessMap = config.roleModuleAccess || {};
+      const safeRoleModuleAccess: RoleModuleAccessMap =
+        actorRole === 'super_admin'
+          ? {
+              shift_operator: {
+                ...(existingRoleAccess.shift_operator || {}),
+                ...(incomingRoleAccess.shift_operator || {}),
+              },
+              supervisor_manager: {
+                ...(existingRoleAccess.supervisor_manager || {}),
+                ...(incomingRoleAccess.supervisor_manager || {}),
+              },
+              owner: {
+                ...(existingRoleAccess.owner || {}),
+                ...(incomingRoleAccess.owner || {}),
+              },
+              admin: {
+                ...(existingRoleAccess.admin || {}),
+                ...(incomingRoleAccess.admin || {}),
+              },
+            }
+          : {
+              shift_operator: {
+                ...(existingRoleAccess.shift_operator || {}),
+                ...(incomingRoleAccess.shift_operator || {}),
+              },
+              supervisor_manager: {
+                ...(existingRoleAccess.supervisor_manager || {}),
+                ...(incomingRoleAccess.supervisor_manager || {}),
+              },
+              owner: {
+                ...(existingRoleAccess.owner || {}),
+                ...(incomingRoleAccess.owner || {}),
+              },
+              // Admin NEVER modifies Admin's own column
+              ...(existingRoleAccess.admin ? { admin: existingRoleAccess.admin } : {}),
+            };
+
+      const safeAdminTabVis: AdminTabVisibilityMap =
+        actorRole === 'super_admin'
+          ? extractAdminTabVisibilityFromRoleMatrix(safeRoleModuleAccess, {
+              ...(existing?.adminTabVisibility || {}),
+              ...(config.adminTabVisibility || {}),
+            })
+          : existing?.adminTabVisibility || {};
+
+      const cleanNonOpDates = Array.isArray(config.nonOperatingDates)
+        ? Array.from(new Set(config.nonOperatingDates.map((d) => String(d).trim()).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)))).sort()
+        : existing?.nonOperatingDates || [];
+
+      const cleanHistoricalExceptions: HistoricalExceptionRecord[] = Array.isArray(config.approvedHistoricalExceptions)
+        ? config.approvedHistoricalExceptions
+        : existing?.approvedHistoricalExceptions || [];
+
+      // Note: Do NOT store access permissions in localStorage. Firestore stationConfig is the single source of truth.
+      tx.set(ref, {
+        stationId: config.stationId,
+        modules: safeModules,
+        adminTabVisibility: safeAdminTabVis,
+        roleModuleAccess: safeRoleModuleAccess,
         currency: clampStr(config.currency, 10) || 'INR',
         currencySymbol: clampStr(config.currencySymbol, 6) || '₹',
         dateFormat: clampStr(config.dateFormat, 20) || 'DD-MM-YYYY',
+        timeZone: clampStr(config.timeZone, 64) || existing?.timeZone || 'Asia/Kolkata',
+        allowFutureDates: Boolean(config.allowFutureDates ?? existing?.allowFutureDates ?? false),
+        nonOperatingDates: cleanNonOpDates,
+        approvedHistoricalExceptions: cleanHistoricalExceptions,
         reportFooterNote: clampStr(config.reportFooterNote, 250),
         allowOperatorEditDrafts: Boolean(config.allowOperatorEditDrafts),
         requireClosingRemarks: Boolean(config.requireClosingRemarks),
+        pettyCashFloatAmount: roundTo(Math.max(0, Number(config.pettyCashFloatAmount ?? DEFAULT_PETTY_CASH_FLOAT)), 2),
+        defaultMeterCapacity: roundTo(Math.max(1000, Number(config.defaultMeterCapacity ?? 999999.99)), 2),
+        configVersion: nextVersion,
         updatedAt: serverTimestamp(),
         updatedBy: actorUid,
       });
-      await logAuditEvent({
-        stationId: config.stationId,
-        action: isModuleUpdate ? 'update_station_modules' : 'update_station_config',
-        entityType: 'stationConfig',
-        entityId: config.stationId,
-        summary: isModuleUpdate
-          ? `Updated H. Modules (Lubricants: ${safeModules.lubricants ? 'ENABLED' : 'DISABLED'})`
-          : 'Updated general station settings',
-        actorUid,
-        actorName,
-        actorRole,
-        sourceScreen: actorRole === 'super_admin' ? 'superAdmin' : 'admin',
-      });
-    }
+
+      const auditId = makeId('aud');
+      tx.set(
+        doc(db, 'auditLogs', auditId),
+        buildAuditPayload(auditId, {
+          stationId: config.stationId,
+          action: isModuleUpdate ? 'update_station_modules' : 'update_station_config',
+          entityType: 'stationConfig',
+          entityId: config.stationId,
+          summary: isModuleUpdate
+            ? `Updated H. Modules / Roles × Modules Access Matrix (Lubricants: ${safeModules.lubricants ? 'ENABLED' : 'DISABLED'})`
+            : `Updated station settings / Role × Module Access Matrix (v${nextVersion})`,
+          actorUid,
+          actorName,
+          actorRole,
+          recordVersion: nextVersion,
+          sourceScreen: actorRole === 'super_admin' ? 'superAdmin' : 'admin',
+          auditSource: 'client_fallback',
+        })
+      );
+    });
   } catch (error) {
-    if (error instanceof AuthorizationError) throw error;
+    if (error instanceof AuthorizationError || error instanceof StateTransitionError) throw error;
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
@@ -1840,48 +2576,136 @@ export async function deleteMasterCatalogItem(params: {
 }
 
 // ---------------------------------------------------------------------------
-// Operational Data Fetch (Station-Wide Bounded Queries)
+// Operational Data Fetch (Station-Wide Cursor Pagination + Completeness Detection)
 // ---------------------------------------------------------------------------
+async function fetchAllStationDocs(
+  colName: string,
+  stationId: string,
+  opts?: { pageSize?: number; maxPages?: number; optional?: boolean }
+): Promise<{ docs: QueryDocumentSnapshot[]; truncated: boolean }> {
+  const pageSize = opts?.pageSize ?? 500;
+  const maxPages = opts?.maxPages ?? 20; // up to 10,000 docs per collection before flagging truncated
+  const collected: QueryDocumentSnapshot[] = [];
+  let lastDoc: QueryDocumentSnapshot | null = null;
+  let truncated = false;
+
+  try {
+    for (let page = 0; page < maxPages; page++) {
+      const constraints: QueryConstraint[] = lastDoc
+        ? [
+            where('stationId', '==', stationId),
+            orderBy(documentId()),
+            startAfter(lastDoc),
+            limit(pageSize),
+          ]
+        : [where('stationId', '==', stationId), orderBy(documentId()), limit(pageSize)];
+      const snap: QuerySnapshot<DocumentData> = await getDocs(query(collection(db, colName), ...constraints));
+      collected.push(...snap.docs);
+      if (snap.docs.length < pageSize) {
+        break;
+      }
+      lastDoc = snap.docs[snap.docs.length - 1];
+      if (page === maxPages - 1) {
+        truncated = true;
+      }
+    }
+    return { docs: collected, truncated };
+  } catch (err) {
+    if (opts?.optional) {
+      return { docs: [], truncated: false };
+    }
+    // Fallback to simple single-page query if composite index is absent on an un-migrated DB
+    try {
+      const snap = await getDocs(query(collection(db, colName), where('stationId', '==', stationId), limit(pageSize)));
+      return { docs: snap.docs, truncated: snap.docs.length >= pageSize };
+    } catch {
+      throw err;
+    }
+  }
+}
+
 export async function fetchStationOperationalData(
   stationId = DEFAULT_STATION_ID
 ): Promise<StationOperationalBundle> {
-  const safeQuery = async (colName: string, lim: number) => {
-    try {
-      return await getDocs(query(collection(db, colName), where('stationId', '==', stationId), limit(lim)));
-    } catch {
-      return { docs: [] };
-    }
-  };
   try {
     const [
-      txSnap,
-      readSnap,
-      receiptSnap,
-      dipSnap,
-      adjSnap,
-      colSnap,
-      credSnap,
-      denomSnap,
-      expSnap,
-      closeSnap,
-      lubeTxSnap,
-      lube2TSnap,
+      txRes,
+      readRes,
+      receiptRes,
+      dipRes,
+      adjRes,
+      colRes,
+      credRes,
+      denomRes,
+      expRes,
+      closeRes,
+      lubeTxRes,
+      lube2TRes,
+      pettyRes,
     ] = await Promise.all([
-      getDocs(query(collection(db, 'retailTransactions'), where('stationId', '==', stationId), limit(400))),
-      getDocs(query(collection(db, 'retailNozzleReadings'), where('stationId', '==', stationId), limit(1500))),
-      safeQuery('tankerReceipts', 300),
-      safeQuery('tankDips', 400),
-      safeQuery('stockAdjustments', 200),
-      getDocs(query(collection(db, 'collections'), where('stationId', '==', stationId), limit(1000))),
-      safeQuery('creditLedger', 1000),
-      getDocs(query(collection(db, 'cashDenominations'), where('stationId', '==', stationId), limit(400))),
-      getDocs(query(collection(db, 'expenses'), where('stationId', '==', stationId), limit(1000))),
-      getDocs(query(collection(db, 'dailyClosings'), where('stationId', '==', stationId), limit(400))),
-      safeQuery('lubricantTransactions', 600),
-      safeQuery('lubricant2TMeterReadings', 400),
+      fetchAllStationDocs('retailTransactions', stationId),
+      fetchAllStationDocs('retailNozzleReadings', stationId),
+      fetchAllStationDocs('tankerReceipts', stationId, { optional: true }),
+      fetchAllStationDocs('tankDips', stationId, { optional: true }),
+      fetchAllStationDocs('stockAdjustments', stationId, { optional: true }),
+      fetchAllStationDocs('collections', stationId),
+      fetchAllStationDocs('creditLedger', stationId, { optional: true }),
+      fetchAllStationDocs('cashDenominations', stationId),
+      fetchAllStationDocs('expenses', stationId),
+      fetchAllStationDocs('dailyClosings', stationId),
+      fetchAllStationDocs('lubricantTransactions', stationId, { optional: true }),
+      fetchAllStationDocs('lubricant2TMeterReadings', stationId, { optional: true }),
+      fetchAllStationDocs('pettyCashMovements', stationId, { optional: true }),
     ]);
 
+    const txSnap = txRes;
+    const readSnap = readRes;
+    const receiptSnap = receiptRes;
+    const dipSnap = dipRes;
+    const adjSnap = adjRes;
+    const colSnap = colRes;
+    const credSnap = credRes;
+    const denomSnap = denomRes;
+    const expSnap = expRes;
+    const closeSnap = closeRes;
+    const lubeTxSnap = lubeTxRes;
+    const lube2TSnap = lube2TRes;
+
+    const incompleteCollections: string[] = [];
+    const checked: Array<[string, { truncated: boolean }]> = [
+      ['retailTransactions', txRes],
+      ['retailNozzleReadings', readRes],
+      ['tankerReceipts', receiptRes],
+      ['tankDips', dipRes],
+      ['stockAdjustments', adjRes],
+      ['collections', colRes],
+      ['creditLedger', credRes],
+      ['cashDenominations', denomRes],
+      ['expenses', expRes],
+      ['dailyClosings', closeRes],
+      ['lubricantTransactions', lubeTxRes],
+      ['lubricant2TMeterReadings', lube2TRes],
+      ['pettyCashMovements', pettyRes],
+    ];
+    for (const [name, r] of checked) {
+      if (r.truncated) incompleteCollections.push(name);
+    }
+
     return {
+      isIncomplete: incompleteCollections.length > 0,
+      incompleteCollections,
+      pettyCashMovements: pettyRes.docs
+        .map((d) => {
+          const raw = d.data() as Partial<PettyCashMovement>;
+          return {
+            ...raw,
+            id: d.id,
+            stationId: raw.stationId || stationId,
+            businessDate: String(raw.businessDate || ''),
+            status: raw.status || 'draft',
+          } as PettyCashMovement;
+        })
+        .sort((a, b) => safeCompare(b.businessDate, a.businessDate)),
       transactions: txSnap.docs
         .map((d) => {
           const raw = d.data() as Partial<RetailTransaction> & { date?: string };
@@ -2057,9 +2881,13 @@ export interface RetailReadingDraftInput {
   productCode: FuelProductCode;
   openingReading: number;
   closingReading: number;
+  grossDispensedLitres?: number;
   testingQty: number;
+  testingReturnedToTank?: boolean;
   netLitres: number;
   sellingRate: number;
+  rateSource?: 'transaction_snapshot' | 'rate_history' | 'active_product_rate' | 'missing_historical_rate';
+  rateMissingFlag?: boolean;
   salesAmount: number;
   carryoverSourceShiftId?: string;
   suggestedOpeningReading?: number;
@@ -2114,6 +2942,18 @@ export async function saveRetailShiftEntry(params: {
   const txRef = doc(db, 'retailTransactions', txId);
 
   try {
+    // 1. Prefer trusted backend Cloud Function for shift approval or exceptional unlock
+    if (params.existingTransaction && (params.status === 'approved' || params.isExceptionalUnlock)) {
+      const callableRes = await invokeTrustedCallable('transitionRetailShiftState', {
+        transactionId: txId,
+        targetStatus: params.status,
+        expectedVersion: params.existingTransaction.recordVersion,
+        reason: params.reason,
+        isExceptionalUnlock: Boolean(params.isExceptionalUnlock),
+      });
+      if (callableRes.invoked) return txId;
+    }
+
     await runTransaction(db, async (tx) => {
       const snap = await tx.get(txRef);
       const serverData = snap.exists() ? (snap.data() as RetailTransaction) : null;
@@ -2228,12 +3068,20 @@ export async function saveRetailShiftEntry(params: {
             : `rnr_${txId}_${r.nozzleId}`.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 124);
         incomingIds.add(readingId);
         const rRef = doc(db, 'retailNozzleReadings', readingId);
+        const grossDispensed =
+          typeof r.grossDispensedLitres === 'number'
+            ? roundTo(r.grossDispensedLitres, 3)
+            : roundTo(Math.max(0, r.netLitres + r.testingQty), 3);
         const readingPayload: Record<string, unknown> = {
           openingReading: roundTo(r.openingReading, 3),
           closingReading: roundTo(r.closingReading, 3),
+          grossDispensedLitres: grossDispensed,
           testingQty: roundTo(r.testingQty, 3),
+          testingReturnedToTank: Boolean(r.testingReturnedToTank),
           netLitres: roundTo(r.netLitres, 3),
           sellingRate: roundTo(r.sellingRate, 2),
+          rateSource: r.rateSource || 'rate_history',
+          rateMissingFlag: Boolean(r.rateMissingFlag),
           salesAmount: roundTo(r.salesAmount, 2),
           status: params.status,
           locked: nextLocked,
@@ -2512,6 +3360,22 @@ export async function saveCollectionEntry(params: {
       : null;
 
   try {
+    // 1. Prefer trusted backend Cloud Function for atomic idempotent UTR settlement
+    if (
+      params.existing &&
+      params.paymentMode.trackBankSettlement &&
+      targetSettlement === 'settled' &&
+      params.existing.settlementStatus !== 'settled' &&
+      normUtr
+    ) {
+      const callableRes = await invokeTrustedCallable('settleDigitalCollectionUtr', {
+        collectionId: id,
+        utr: normUtr,
+        expectedVersion: params.existing.recordVersion,
+      });
+      if (callableRes.invoked) return id;
+    }
+
     await runTransaction(db, async (tx) => {
       const snap = await tx.get(colRef);
       const serverData = snap.exists() ? (snap.data() as CollectionEntry) : null;
@@ -2840,7 +3704,9 @@ export async function saveCashDenomination(params: {
     d5: Math.max(0, Math.floor(params.counts.d5 || 0)),
     d2: Math.max(0, Math.floor(params.counts.d2 || 0)),
     d1: Math.max(0, Math.floor(params.counts.d1 || 0)),
+    looseCoinsAmount: roundTo(Math.max(0, Number(params.counts.looseCoinsAmount ?? 0)), 2),
   };
+  const authoritativePhysicalCash = calculateCashDenominations(cleanCounts, params.expectedCashSnapshot).physicalCashTotal;
 
   try {
     await runTransaction(db, async (tx) => {
@@ -2864,9 +3730,10 @@ export async function saveCashDenomination(params: {
 
       const body: Record<string, unknown> = {
         counts: cleanCounts,
-        physicalCashTotal: roundTo(params.physicalCashTotal, 2),
+        looseCoinsAmount: cleanCounts.looseCoinsAmount ?? 0,
+        physicalCashTotal: authoritativePhysicalCash,
         expectedCashSnapshot: roundTo(params.expectedCashSnapshot, 2),
-        differenceSnapshot: roundTo(params.differenceSnapshot, 2),
+        differenceSnapshot: roundTo(authoritativePhysicalCash - params.expectedCashSnapshot, 2),
         pettyCashFloatSnapshot: roundTo(params.pettyCashFloatSnapshot ?? DEFAULT_PETTY_CASH_FLOAT, 2),
         remarks: clampStr(params.remarks, 300),
         status: params.status,
@@ -2903,7 +3770,7 @@ export async function saveCashDenomination(params: {
           entityType: 'cashDenomination',
           entityId: id,
           businessDate: params.businessDate,
-          summary: `Cash denomination ${params.status.toUpperCase()}: Physical ₹${params.physicalCashTotal.toFixed(2)} vs Expected ₹${params.expectedCashSnapshot.toFixed(2)} (Diff ₹${params.differenceSnapshot.toFixed(2)}; Petty Cash ₹${(params.pettyCashFloatSnapshot ?? DEFAULT_PETTY_CASH_FLOAT).toFixed(0)} separate)`,
+          summary: `Cash denomination ${params.status.toUpperCase()}: Physical ₹${authoritativePhysicalCash.toFixed(2)} (Loose Coins ₹${(cleanCounts.looseCoinsAmount ?? 0).toFixed(2)}) vs Expected ₹${params.expectedCashSnapshot.toFixed(2)}`,
           actorUid: params.actorUid,
           actorName: params.actorName,
           actorRole,
@@ -2912,55 +3779,13 @@ export async function saveCashDenomination(params: {
           reason: params.reason,
           recordVersion: nextVersion,
           sourceScreen: 'cashDenominations',
+          auditSource: 'client_fallback',
         })
       );
     });
     return id;
   } catch (error) {
     if (error instanceof StateTransitionError || error instanceof AuthorizationError) throw error;
-    if (isPermissionDeniedError(error)) {
-      try {
-        const lNow = serverTimestamp();
-        const legacyStatus = params.status === 'draft' ? 'draft' : 'submitted';
-        const dBody: Record<string, unknown> = {
-          counts: cleanCounts,
-          physicalCashTotal: roundTo(params.physicalCashTotal, 2),
-          expectedCashSnapshot: roundTo(params.expectedCashSnapshot, 2),
-          differenceSnapshot: roundTo(params.differenceSnapshot, 2),
-          remarks: clampStr(params.remarks, 300),
-          status: legacyStatus,
-          updatedAt: lNow,
-          updatedBy: params.actorUid,
-        };
-        const dSnap = await getDoc(doc(db, 'cashDenominations', id));
-        if (dSnap.exists()) {
-          await updateDoc(doc(db, 'cashDenominations', id), dBody);
-        } else {
-          await setDoc(doc(db, 'cashDenominations', id), {
-            stationId: params.stationId,
-            businessDate: params.businessDate,
-            ...dBody,
-            createdAt: lNow,
-            createdBy: params.actorUid,
-          });
-        }
-        await logAuditEvent({
-          stationId: params.stationId,
-          action: `cash_denomination_${legacyStatus}`,
-          entityType: 'cashDenomination',
-          entityId: id,
-          businessDate: params.businessDate,
-          summary: `Cash denomination ${legacyStatus.toUpperCase()}: Physical ₹${params.physicalCashTotal.toFixed(2)}`,
-          actorUid: params.actorUid,
-          actorName: params.actorName,
-          actorRole,
-          sourceScreen: 'cashDenominations',
-        });
-        return id;
-      } catch (legacyErr) {
-        handleFirestoreError(legacyErr, OperationType.WRITE, `cashDenominations/${id}`);
-      }
-    }
     handleFirestoreError(error, OperationType.WRITE, `cashDenominations/${id}`);
   }
 }
@@ -2979,6 +3804,7 @@ export async function saveExpenseEntry(params: {
   amount: number;
   paymentMode: PaymentMode;
   custodySource?: ExpenseCustodySource;
+  isAdvance?: boolean;
   vendorName: string;
   billNumber: string;
   remarks: string;
@@ -3053,6 +3879,7 @@ export async function saveExpenseEntry(params: {
         vendorName: clampStr(params.vendorName, 120),
         billNumber: clampStr(params.billNumber, 80),
         normalizedBillNumber: normBill,
+        isAdvance: Boolean(params.isAdvance),
         remarks: clampStr(params.remarks, 300),
         staffId: clampStr(params.staffId, 80),
         enteredByName: clampStr(params.enteredByName || params.actorName, 100),
@@ -3299,6 +4126,8 @@ export async function saveDailyClosingRecord(params: {
   cardPosCollections?: number;
   creditSales: number;
   creditCollections?: number;
+  receiptsTotal?: number;
+  advancesTotal?: number;
   lubricantsCash?: number;
   lubricantsSales?: number;
   totalCollections: number;
@@ -3307,6 +4136,7 @@ export async function saveDailyClosingRecord(params: {
   pettyCashExpenses?: number;
   bankDigitalExpenses?: number;
   pettyCashFloat?: number;
+  pettyCashClosing?: number;
   expectedCash: number;
   actualCash: number;
   cashDifference: number;
@@ -3321,6 +4151,35 @@ export async function saveDailyClosingRecord(params: {
   const ref = doc(db, 'dailyClosings', id);
 
   try {
+    // 1. Prefer trusted backend Cloud Function (enforces strict lifecycle, separation of duties, server audit)
+    const callableRes = await invokeTrustedCallable('transitionDailyClosingState', {
+      stationId: params.stationId,
+      businessDate: params.businessDate,
+      targetStatus: params.status,
+      summaryPayload: {
+        msLitres: roundTo(params.msLitres, 3),
+        msAmount: roundTo(params.msAmount, 2),
+        hsdLitres: roundTo(params.hsdLitres, 3),
+        hsdAmount: roundTo(params.hsdAmount, 2),
+        totalFuelSales: roundTo(params.totalFuelSales, 2),
+        lubesSalesTotal: roundTo(params.lubricantsSales ?? 0, 2),
+        cashTotal: roundTo(params.cashCollections, 2),
+        digitalTotal: roundTo(params.digitalCollections, 2),
+        creditTotal: roundTo(params.creditSales, 2),
+        receiptsTotal: roundTo(params.receiptsTotal ?? 0, 2),
+        advancesTotal: roundTo(params.advancesTotal ?? 0, 2),
+        expenseTotal: roundTo(params.totalExpenses, 2),
+        pettyCashClosing: roundTo(params.pettyCashClosing ?? params.pettyCashFloat ?? DEFAULT_PETTY_CASH_FLOAT, 2),
+        expectedCash: roundTo(params.expectedCash, 2),
+        actualCash: roundTo(params.actualCash, 2),
+        cashDifference: roundTo(params.cashDifference, 2),
+      },
+      remarks: params.remarks,
+      reason: params.reason,
+      expectedVersion: params.existing?.recordVersion,
+    });
+    if (callableRes.invoked) return id;
+
     await runTransaction(db, async (tx) => {
       const snap = await tx.get(ref);
       const serverData = snap.exists() ? (snap.data() as DailyClosing) : null;
@@ -3331,6 +4190,19 @@ export async function saveDailyClosingRecord(params: {
         actorRole,
         reason: params.reason,
       });
+
+      // Consistent separation of duties on close & verify
+      if (params.status === 'closed' && actorRole !== 'super_admin') {
+        const submitter = serverData?.submittedBy || serverData?.createdBy;
+        if (submitter && submitter === params.actorUid) {
+          throw new AuthorizationError('Separation of duties: the submitter cannot self-close the business day.');
+        }
+      }
+      if (params.status === 'verified' && actorRole !== 'super_admin') {
+        if (serverData?.closedBy && serverData.closedBy === params.actorUid) {
+          throw new AuthorizationError('Separation of duties: the closer cannot self-verify the business day.');
+        }
+      }
 
       const nextVersion = serverData
         ? assertRecordVersion('DailyClosing', params.existing?.recordVersion, serverData.recordVersion)
@@ -3361,6 +4233,32 @@ export async function saveDailyClosingRecord(params: {
         });
       }
 
+      const existingVerifiedHistory: VerifiedClosingSnapshot[] = Array.isArray(serverData?.verifiedSnapshotHistory)
+        ? [...serverData.verifiedSnapshotHistory]
+        : [];
+      const newVerifiedSnapshot: VerifiedClosingSnapshot | undefined =
+        params.status === 'verified'
+          ? {
+              verifiedAt: new Date().toISOString(),
+              verifiedBy: params.actorUid,
+              verifiedByName: params.actorName,
+              recordVersion: nextVersion,
+              totalFuelSales: roundTo(params.totalFuelSales, 2),
+              receiptsTotal: roundTo(params.receiptsTotal ?? 0, 2),
+              digitalCollections: roundTo(params.digitalCollections, 2),
+              advancesTotal: roundTo(params.advancesTotal ?? 0, 2),
+              creditSales: roundTo(params.creditSales, 2),
+              totalExpenses: roundTo(params.totalExpenses, 2),
+              expectedCash: roundTo(params.expectedCash, 2),
+              actualCash: roundTo(params.actualCash, 2),
+              cashDifference: roundTo(params.cashDifference, 2),
+            }
+          : serverData?.verifiedSnapshot;
+
+      if (params.status === 'verified' && newVerifiedSnapshot) {
+        existingVerifiedHistory.push(newVerifiedSnapshot);
+      }
+
       const body: Record<string, unknown> = {
         status: params.status,
         locked: nextLocked,
@@ -3375,6 +4273,8 @@ export async function saveDailyClosingRecord(params: {
         cardPosCollections: roundTo(params.cardPosCollections ?? 0, 2),
         creditSales: roundTo(params.creditSales, 2),
         creditCollections: roundTo(params.creditCollections ?? 0, 2),
+        receiptsTotal: roundTo(params.receiptsTotal ?? 0, 2),
+        advancesTotal: roundTo(params.advancesTotal ?? 0, 2),
         lubricantsCash: roundTo(params.lubricantsCash ?? 0, 2),
         lubricantsSales: roundTo(params.lubricantsSales ?? 0, 2),
         totalCollections: roundTo(params.totalCollections, 2),
@@ -3383,17 +4283,25 @@ export async function saveDailyClosingRecord(params: {
         pettyCashExpenses: roundTo(params.pettyCashExpenses ?? 0, 2),
         bankDigitalExpenses: roundTo(params.bankDigitalExpenses ?? 0, 2),
         pettyCashFloat: roundTo(params.pettyCashFloat ?? DEFAULT_PETTY_CASH_FLOAT, 2),
+        pettyCashClosing: roundTo(params.pettyCashClosing ?? params.pettyCashFloat ?? DEFAULT_PETTY_CASH_FLOAT, 2),
         expectedCash: roundTo(params.expectedCash, 2),
         actualCash: roundTo(params.actualCash, 2),
         cashDifference: roundTo(params.cashDifference, 2),
         remarks: clampStr(params.remarks, 400),
         reopenHistory,
+        verifiedSnapshotHistory: existingVerifiedHistory,
+        ...(newVerifiedSnapshot ? { verifiedSnapshot: newVerifiedSnapshot } : {}),
+        ...(isReopen ? { reopenReason: clampStr(params.reason, 300) } : {}),
         sourceVersion: nextVersion,
         recordVersion: nextVersion,
         updatedAt: now,
         updatedBy: params.actorUid,
       };
 
+      if (params.status === 'submitted') {
+        body.submittedBy = params.actorUid;
+        body.submittedAt = now;
+      }
       if (params.status === 'closed') {
         body.closedBy = params.actorUid;
         body.closedAt = now;
@@ -3433,68 +4341,112 @@ export async function saveDailyClosingRecord(params: {
           reason: params.reason,
           recordVersion: nextVersion,
           sourceScreen: 'dailySummary',
+          auditSource: 'client_fallback',
         })
       );
     });
     return id;
   } catch (error) {
     if (error instanceof StateTransitionError || error instanceof AuthorizationError) throw error;
-    if (isPermissionDeniedError(error)) {
-      try {
-        const lNow = serverTimestamp();
-        const legacyCloseStatus = params.status === 'submitted' ? 'open' : params.status;
-        const cBody: Record<string, unknown> = {
-          status: legacyCloseStatus,
-          msLitres: roundTo(params.msLitres, 3),
-          msAmount: roundTo(params.msAmount, 2),
-          hsdLitres: roundTo(params.hsdLitres, 3),
-          hsdAmount: roundTo(params.hsdAmount, 2),
-          totalFuelSales: roundTo(params.totalFuelSales, 2),
-          cashCollections: roundTo(params.cashCollections, 2),
-          digitalCollections: roundTo(params.digitalCollections, 2),
-          creditSales: roundTo(params.creditSales, 2),
-          totalCollections: roundTo(params.totalCollections, 2),
-          totalExpenses: roundTo(params.totalExpenses, 2),
-          expectedCash: roundTo(params.expectedCash, 2),
-          actualCash: roundTo(params.actualCash, 2),
-          cashDifference: roundTo(params.cashDifference, 2),
-          remarks: clampStr(params.remarks, 400),
-          updatedAt: lNow,
-          updatedBy: params.actorUid,
-        };
-        const cSnap = await getDoc(doc(db, 'dailyClosings', id));
-        if (cSnap.exists()) {
-          await updateDoc(doc(db, 'dailyClosings', id), cBody);
-        } else {
-          await setDoc(doc(db, 'dailyClosings', id), {
-            stationId: params.stationId,
-            businessDate: params.businessDate,
-            ...cBody,
-            createdAt: lNow,
-            createdBy: params.actorUid,
-          });
-        }
-        await logAuditEvent({
-          stationId: params.stationId,
-          action: `daily_closing_${legacyCloseStatus}`,
-          entityType: 'dailyClosing',
-          entityId: id,
-          businessDate: params.businessDate,
-          summary: `Daily closing ${legacyCloseStatus.toUpperCase()} for ${params.businessDate}`,
-          actorUid: params.actorUid,
-          actorName: params.actorName,
-          actorRole,
-          sourceScreen: 'dailySummary',
-        });
-        return id;
-      } catch (legacyErr) {
-        handleFirestoreError(legacyErr, OperationType.WRITE, `dailyClosings/${id}`);
-      }
-    }
     handleFirestoreError(error, OperationType.WRITE, `dailyClosings/${id}`);
   }
 }
 
+// ---------------------------------------------------------------------------
+// Petty Cash Movements (Opening Float, Replenishment, Return to Drawer, Adjustments)
+// ---------------------------------------------------------------------------
+export async function savePettyCashMovement(params: {
+  existing?: PettyCashMovement | null;
+  stationId: string;
+  businessDate: string;
+  movementType: PettyCashMovement['movementType'];
+  amount: number;
+  reference?: string;
+  reason: string;
+  status: 'draft' | 'submitted' | 'approved';
+  actorUid: string;
+  actorName: string;
+  actorRole: UserRole;
+}): Promise<string> {
+  const numAmount = roundTo(Number(params.amount), 2);
+  if (!Number.isFinite(numAmount) || numAmount <= 0) {
+    throw new StateTransitionError('Petty cash movement amount must be greater than 0.');
+  }
+  if (!params.reason || params.reason.trim().length < 3) {
+    throw new StateTransitionError('A reason is required for every petty cash movement.');
+  }
+  const id = params.existing?.id || makeId('pcm');
+  const ref = doc(db, 'pettyCashMovements', id);
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      const serverData = snap.exists() ? (snap.data() as PettyCashMovement) : null;
+      if (serverData && (serverData.status === 'approved' || serverData.locked)) {
+        throw new StateTransitionError('Approved petty cash movements are immutable.');
+      }
+      if (params.status === 'approved') {
+        if (!hasPermission(params.actorRole, 'approve.expense')) {
+          throw new AuthorizationError('Not authorized to approve petty cash movements.');
+        }
+        if (params.actorRole !== 'super_admin' && serverData?.createdBy === params.actorUid) {
+          throw new AuthorizationError('Separation of duties: cannot self-approve your own petty cash movement.');
+        }
+      }
+      const nextVersion = serverData ? (serverData.recordVersion || 1) + 1 : 1;
+      const now = serverTimestamp();
+      const body: Record<string, unknown> = {
+        movementType: params.movementType,
+        amount: numAmount,
+        reference: clampStr(params.reference, 100),
+        reason: clampStr(params.reason, 300),
+        status: params.status,
+        locked: params.status === 'approved',
+        recordVersion: nextVersion,
+        updatedAt: now,
+        updatedBy: params.actorUid,
+      };
+      if (params.status === 'approved') {
+        body.approvedBy = params.actorUid;
+        body.approvedAt = now;
+      }
+      if (serverData) {
+        tx.update(ref, body);
+      } else {
+        tx.set(ref, {
+          stationId: params.stationId,
+          businessDate: params.businessDate,
+          ...body,
+          createdAt: now,
+          createdBy: params.actorUid,
+        });
+      }
+      const auditId = makeId('aud');
+      tx.set(
+        doc(db, 'auditLogs', auditId),
+        buildAuditPayload(auditId, {
+          stationId: params.stationId,
+          action: `petty_cash_${params.movementType}_${params.status}`,
+          entityType: 'pettyCashMovement',
+          entityId: id,
+          businessDate: params.businessDate,
+          summary: `Petty Cash ${params.movementType.toUpperCase()} (${params.status}): ₹${numAmount.toFixed(2)} — ${params.reason}`,
+          actorUid: params.actorUid,
+          actorName: params.actorName,
+          actorRole: params.actorRole,
+          reason: params.reason,
+          recordVersion: nextVersion,
+          sourceScreen: 'dailySummary',
+          auditSource: 'client_fallback',
+        })
+      );
+    });
+    return id;
+  } catch (error) {
+    if (error instanceof StateTransitionError || error instanceof AuthorizationError) throw error;
+    handleFirestoreError(error, OperationType.WRITE, `pettyCashMovements/${id}`);
+  }
+}
 
 // ===========================================================================
 // Immutable Append-Only Audit Logging Service
@@ -3531,6 +4483,7 @@ export interface LogAuditEventParams {
   recordVersion?: number;
   approvalReference?: string;
   relatedTransactionIds?: string[];
+  auditSource?: 'client_fallback';
 }
 
 export function buildAuditPayload(id: string, params: LogAuditEventParams): Record<string, unknown> {
@@ -3546,6 +4499,7 @@ export function buildAuditPayload(id: string, params: LogAuditEventParams): Reco
     actorUid: params.actorUid,
     actorName: clampStr(params.actorName, 100) || 'Staff',
     actorRole: params.actorRole || 'shift_operator',
+    auditSource: 'client_fallback',
     createdAt: serverTimestamp(),
     serverTimestamp: serverTimestamp(),
     clientTimestamp: new Date().toISOString(),
@@ -3606,7 +4560,6 @@ export async function logAuditEvent(params: LogAuditEventParams): Promise<string
         await setDoc(doc(db, 'auditLogs', id), buildLegacyAuditPayload(params));
         return id;
       } catch {
-        // Primary business write already committed; do not fail the caller if legacy rules restrict audit logs
         return id;
       }
     }
@@ -3618,50 +4571,30 @@ export async function logAuditEvent(params: LogAuditEventParams): Promise<string
 // Centralized System Error Telemetry & Super Admin Error Log Service
 // ===========================================================================
 const ERROR_LOG_STORAGE_KEY = 'fv360_system_error_logs_v1';
-const ADMIN_TAB_VIS_STORAGE_PREFIX = 'fv360_admin_tab_visibility_';
-const ROLE_MODULE_ACCESS_STORAGE_PREFIX = 'fv360_role_module_access_';
 const errorLogListeners = new Set<() => void>();
 
-export function loadLocalAdminTabVisibility(stationId: string): AdminTabVisibilityMap {
-  if (typeof window === 'undefined') return {};
-  try {
-    const raw = window.localStorage.getItem(`${ADMIN_TAB_VIS_STORAGE_PREFIX}${stationId}`);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as AdminTabVisibilityMap;
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    return {};
-  }
+/**
+ * SECURITY INVARIANT: localStorage is NEVER an authoritative source for access permissions.
+ * Retained as no-op shims solely for backwards API compatibility; permissions always load from Firestore.
+ */
+export function loadLocalAdminTabVisibility(_stationId: string): AdminTabVisibilityMap {
+  void _stationId;
+  return {};
 }
 
-export function saveLocalAdminTabVisibility(stationId: string, map: AdminTabVisibilityMap): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(`${ADMIN_TAB_VIS_STORAGE_PREFIX}${stationId}`, JSON.stringify(map));
-  } catch {
-    // Ignore storage quota errors
-  }
+export function saveLocalAdminTabVisibility(_stationId: string, _map: AdminTabVisibilityMap): void {
+  void _stationId;
+  void _map;
 }
 
-export function loadLocalRoleModuleAccess(stationId: string): RoleModuleAccessMap {
-  if (typeof window === 'undefined') return {};
-  try {
-    const raw = window.localStorage.getItem(`${ROLE_MODULE_ACCESS_STORAGE_PREFIX}${stationId}`);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as RoleModuleAccessMap;
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    return {};
-  }
+export function loadLocalRoleModuleAccess(_stationId: string): RoleModuleAccessMap {
+  void _stationId;
+  return {};
 }
 
-export function saveLocalRoleModuleAccess(stationId: string, map: RoleModuleAccessMap): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(`${ROLE_MODULE_ACCESS_STORAGE_PREFIX}${stationId}`, JSON.stringify(map));
-  } catch {
-    // Ignore storage quota errors
-  }
+export function saveLocalRoleModuleAccess(_stationId: string, _map: RoleModuleAccessMap): void {
+  void _stationId;
+  void _map;
 }
 
 export function buildErrorDiagnosis(message: string, path?: string): {
@@ -4490,6 +5423,27 @@ export async function postCreditLedgerEntry(params: {
   const utrLockRef = normUtr ? doc(db, 'utrRegistry', `${params.stationId}_${normUtr}`) : null;
 
   try {
+    // 1. Prefer trusted backend Cloud Function for atomic server-side balance & UTR settlement
+    if (params.entryType === 'credit_collection' && !params.allowOverCollection) {
+      const callableRes = await invokeTrustedCallable<Record<string, unknown>, { ok: boolean; entryId: string }>(
+        'postCreditSettlement',
+        {
+          stationId: params.stationId,
+          businessDate: params.businessDate,
+          customerId: params.customer.customerId,
+          customerName: params.customer.displayName,
+          amount: numAmount,
+          paymentModeName: clampStr(params.paymentModeName || 'Cash', 60),
+          receiptNo: clampStr(params.receiptReference, 60),
+          utrReference: normUtr,
+          notes: clampStr(params.remarks, 300),
+        }
+      );
+      if (callableRes.invoked && callableRes.data?.entryId) {
+        return callableRes.data.entryId;
+      }
+    }
+
     await runTransaction(db, async (tx) => {
       const existingSnap = await tx.get(entryRef);
       if (existingSnap.exists()) {

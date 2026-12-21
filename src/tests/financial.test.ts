@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import {
   aggregateCollections,
   aggregateExpenses,
@@ -9,6 +10,7 @@ import {
   calculateCustomerBalancesFromLedger,
   calculateLubricantsSummary,
   calculateNozzleReading,
+  calculatePettyCashLedger,
   calculateTankBookAndVariance,
   DEFAULT_PETTY_CASH_FLOAT,
   EMPTY_DENOMINATION_COUNTS,
@@ -17,6 +19,7 @@ import {
   normalizeIdentifier,
   normalizeUtr,
   normalizeVoucherNumber,
+  resolveEffectiveRateDetailed,
   validateTankerReceiptQuantity,
 } from '../utils/calculations';
 import {
@@ -28,6 +31,7 @@ import {
   DuplicateIdempotencyError,
   StateTransitionError,
 } from '../utils/calculations';
+import { parseAndValidate17Dec2026Workbook } from '../services/firestoreService';
 import type {
   CollectionEntry,
   CreditCustomer,
@@ -36,6 +40,7 @@ import type {
   FuelTank,
   LubricantProduct,
   LubricantTransaction,
+  PettyCashMovement,
   RetailNozzleReading,
   RetailTransaction,
   TankDip,
@@ -408,8 +413,8 @@ test('Cash Denominations, ₹5,000 Petty Cash Separation, Expenses, Lubes Cash S
   assert.equal(daily.cashDifference, -200);
   assert.equal(daily.cashDifferenceLabel, 'Cash Reconciliation Difference (Short Cash)');
 
-  // Historical Cash Diff Anomaly Highlighting (11-12-2026, 20-12-2026, 21-12-2026) preserved unaltered
-  const period = buildPeriodAuditReport({
+  // Historical Cash Diff Anomaly Register (no hardcoded dates; driven by stationConfig.approvedHistoricalExceptions)
+  const unregisteredPeriod = buildPeriodAuditReport({
     startDate: '2026-12-11',
     endDate: '2026-12-11',
     transactions: [],
@@ -431,8 +436,251 @@ test('Cash Denominations, ₹5,000 Petty Cash Separation, Expenses, Lubes Cash S
     ],
     closings: [],
   });
-  assert.equal(period.cashDiffAnomalies.length, 1);
-  assert.equal(period.cashDiffAnomalies[0].businessDate, '2026-12-11');
-  assert.equal(period.cashDiffAnomalies[0].classification, 'historical_flagged');
-  assert.equal(period.cashDiffAnomalies[0].cashDifference, -500);
+  assert.equal(unregisteredPeriod.cashDiffAnomalies.length, 1);
+  assert.equal(unregisteredPeriod.cashDiffAnomalies[0].classification, 'new_operational');
+
+  const registeredPeriod = buildPeriodAuditReport({
+    startDate: '2026-12-11',
+    endDate: '2026-12-11',
+    transactions: [],
+    readings: [],
+    collections: [
+      {
+        id: 'c11', stationId: 's1', businessDate: '2026-12-11', paymentModeId: 'pm_cash', paymentModeName: 'Cash',
+        modeCategory: 'cash', amount: 50000, settlementStatus: 'na', status: 'active', createdBy: 'u1', updatedBy: 'u1',
+      },
+    ],
+    expenses: [],
+    denominations: [
+      {
+        id: 's1_2026-12-11', stationId: 's1', businessDate: '2026-12-11',
+        counts: { ...EMPTY_DENOMINATION_COUNTS, d500: 99 },
+        physicalCashTotal: 49500, expectedCashSnapshot: 50000, differenceSnapshot: -500,
+        status: 'submitted', createdBy: 'u1', updatedBy: 'u1',
+      },
+    ],
+    closings: [],
+    approvedHistoricalExceptions: [
+      {
+        businessDate: '2026-12-11',
+        category: 'cash_diff',
+        note: 'Verified opening migration variance',
+        approvedByUid: 'own_1',
+        approvedByName: 'Owner',
+        approvedAt: '2026-12-18T10:00:00Z',
+        acknowledgedAmount: -500,
+      },
+    ],
+  });
+  assert.equal(registeredPeriod.cashDiffAnomalies[0].classification, 'historical_flagged');
+  assert.equal(registeredPeriod.cashDiffAnomalies[0].cashDifference, -500);
+});
+
+test('Real 17.12.2026.xlsx Workbook: exact SHA-256, E42 expected cash (₹65,393.55), physical cash (₹65,253.12 with ₹16,253.12 coins), diff (-₹140.43), HP SKUTEX (97->96), 2T Machine 1 (₹876) & Lubes Grand Total (₹1,291)', async () => {
+  const realPath = '/home/antigravity/upload/483edb13-3b6b-4bbe-91b2-f4285f197ad5/17.12.2026.xlsx';
+  assert.equal(fs.existsSync(realPath), true, 'Customer source workbook 17.12.2026.xlsx must be present for baseline verification');
+  const buf = fs.readFileSync(realPath);
+  const parsed = await parseAndValidate17Dec2026Workbook(new Uint8Array(buf), '17.12.2026.xlsx');
+
+  assert.equal(
+    parsed.sha256Checksum,
+    'c75bb02fbeb4d6c0dbe503ab0dd857337b8008f822315737017d4d0e20e7f17e'
+  );
+  assert.deepEqual(parsed.sheetNames, ['Retail', 'Lubes']);
+
+  // Retail MS & HSD exact match
+  assert.equal(parsed.retail.msNetLitres, 624.14);
+  assert.equal(parsed.retail.msGrossLitres, 644.14);
+  assert.equal(parsed.retail.msRate, 108.36);
+  assert.equal(parsed.retail.msAmount, 67631.81);
+
+  assert.equal(parsed.retail.hsdNetLitres, 1307.05);
+  assert.equal(parsed.retail.hsdGrossLitres, 1317.05);
+  assert.equal(parsed.retail.hsdRate, 100.19);
+  assert.equal(parsed.retail.hsdAmount, 130953.34);
+
+  assert.equal(parsed.retail.totalFuelSales, 198585.15);
+  assert.equal(parsed.retail.digitalTotal, 84332.88);
+  assert.equal(parsed.retail.advancesTotal, 0);
+  assert.equal(parsed.retail.receiptsTotal, 0);
+  assert.equal(parsed.retail.creditSalesTotal, 41487.72);
+  assert.equal(parsed.retail.expensesTotal, 7371);
+
+  // Cash denominations with decimal paise loose coin amount (₹16,253.12)
+  assert.equal(parsed.retail.denominationCounts.looseCoinsAmount, 16253.12);
+  assert.equal(parsed.retail.physicalCashTotal, 65253.12);
+  assert.equal(parsed.retail.pettyCashFloat, 5000);
+  assert.equal(parsed.retail.todayCardAuxiliary.total, 16253.12);
+
+  // Exact Excel E42 / E43 reconciliation against FuelVision 360 engine
+  assert.equal(parsed.retail.workbookExpectedCash, 65393.55);
+  assert.equal(parsed.retail.workbookCashDifference, -140.43);
+  assert.equal(parsed.reconciliation.engineExpectedCash, 65393.55);
+  assert.equal(parsed.reconciliation.enginePhysicalCash, 65253.12);
+  assert.equal(parsed.reconciliation.engineCashDifference, -140.43);
+  assert.equal(parsed.reconciliation.matched, true);
+
+  // Lubes sheet exact match (including HP SKUTEX 800 ML = 97 -> 96, Sales 1 @ ₹415)
+  assert.equal(parsed.lubes.skus.length, 11);
+  const skutex = parsed.lubes.skus.find((s) => s.skuName.includes('SKUTEX'));
+  assert.ok(skutex);
+  assert.equal(skutex.openingStock, 97);
+  assert.equal(skutex.closingStock, 96);
+  assert.equal(skutex.salesQty, 1);
+  assert.equal(skutex.mrp, 415);
+  assert.equal(skutex.salesAmount, 415);
+
+  assert.equal(parsed.lubes.packedLubesTotal, 415);
+  assert.equal(parsed.lubes.machine2T.openingMeter, 414.463);
+  assert.equal(parsed.lubes.machine2T.closingMeter, 416.653);
+  assert.equal(parsed.lubes.machine2T.salesLitres, 2.19);
+  assert.equal(parsed.lubes.machine2T.salesAmount, 876);
+  assert.equal(parsed.lubes.grandTotal, 1291);
+  assert.equal(parsed.reconciliation.engineLubesGrandTotal, 1291);
+
+  // Unexplained auxiliary cells (2 T BERAL / MG / 4 CAN CREDIT) preserved verbatim
+  assert.ok(parsed.lubes.unexplainedAuxiliaryCells.some((c) => c.cellRef === 'Lubes!N13' && c.rawValue.includes('BERAL')));
+  assert.ok(parsed.lubes.unexplainedAuxiliaryCells.some((c) => c.cellRef === 'Lubes!O20' && c.rawValue.includes('CREDIT')));
+});
+
+test('Tank Stock: reduces by GROSS dispensed (incl. testing unless returned), excludes DRAFT readings, and respects station-configurable tank capacity', () => {
+  const customTank: FuelTank = {
+    id: 'tank_ms_15k',
+    stationId: 's1',
+    tankCode: 'T-MS-15K',
+    name: 'MS Tank 15KL',
+    productCode: 'MS',
+    capacityLitres: 15000, // station-configured, NOT hardcoded 20,000 L
+    openingBookStock: 10000,
+    active: true,
+    updatedBy: 'adm',
+  };
+
+  // Validate station-configured 15,000 L capacity (6,000 L receipt -> 16,000 L > 15,000 L blocked!)
+  const capCheck = validateTankerReceiptQuantity({
+    quantityLitres: 6000,
+    tankCapacityLitres: customTank.capacityLitres,
+    existingStockLitres: 10000,
+    businessDate: '2026-12-17',
+    invoiceNumber: 'INV-15K-01',
+    existingReceipts: [],
+  });
+  assert.equal(capCheck.requiresExceptionReview, true);
+
+  const readings: RetailNozzleReading[] = [
+    // Approved reading: gross 217.06 L (net 207.06 + testing 10 L NOT returned to tank)
+    {
+      id: 'r_ap', stationId: 's1', transactionId: 'tx1', businessDate: '2026-12-17', shiftId: 'sh1',
+      dispenserId: 'd1', dispenserName: 'D1', nozzleId: 'n1', nozzleNumber: 'MS-1', productCode: 'MS',
+      openingReading: 52772.83, closingReading: 52989.89, grossDispensedLitres: 217.06, testingQty: 10,
+      testingReturnedToTank: false, netLitres: 207.06, sellingRate: 108.36, salesAmount: 22437.02,
+      status: 'approved', locked: true, createdBy: 'op1', updatedBy: 'sup1',
+    },
+    // Approved reading where testing WAS returned to tank (gross 110, testing 10 returned -> reduces by 100 L only)
+    {
+      id: 'r_ap_ret', stationId: 's1', transactionId: 'tx2', businessDate: '2026-12-17', shiftId: 'sh1',
+      dispenserId: 'd1', dispenserName: 'D1', nozzleId: 'n2', nozzleNumber: 'MS-2', productCode: 'MS',
+      openingReading: 1000, closingReading: 1110, grossDispensedLitres: 110, testingQty: 10,
+      testingReturnedToTank: true, netLitres: 100, sellingRate: 108.36, salesAmount: 10836,
+      status: 'approved', locked: true, createdBy: 'op1', updatedBy: 'sup1',
+    },
+    // Draft reading: MUST be excluded from official closing book stock!
+    {
+      id: 'r_draft', stationId: 's1', transactionId: 'tx3', businessDate: '2026-12-17', shiftId: 'sh2',
+      dispenserId: 'd1', dispenserName: 'D1', nozzleId: 'n1', nozzleNumber: 'MS-1', productCode: 'MS',
+      openingReading: 52989.89, closingReading: 53489.89, grossDispensedLitres: 500, testingQty: 0,
+      netLitres: 500, sellingRate: 108.36, salesAmount: 54180,
+      status: 'draft', locked: false, createdBy: 'op1', updatedBy: 'op1',
+    },
+  ];
+
+  const stock = calculateTankBookAndVariance({
+    tank: customTank,
+    tankerReceipts: [],
+    readings,
+    tankDips: [],
+    stockAdjustments: [],
+    businessDate: '2026-12-17',
+  });
+
+  // Total physical withdrawal = 217.06 (testing NOT returned) + 100 (testing returned) = 317.06 L
+  // Draft 500 L MUST NOT affect official stock!
+  assert.equal(stock.meterSalesLitres, 317.06);
+  assert.equal(stock.approvedGrossDispensedLitres, 327.06);
+  assert.equal(stock.approvedTestingLitres, 20);
+  assert.equal(stock.approvedNetSalesLitres, 307.06);
+  assert.equal(stock.draftSalesExcludedLitres, 500);
+  assert.equal(stock.closingBookStock, 9682.94);
+  assert.equal(stock.tankCapacityLitres, 15000);
+});
+
+test('Historical Rate Protection: never reconstructs historical sales from mutable currentRate when history is missing', () => {
+  const history = [
+    { id: 'rh1', stationId: 's1', productId: 'prod_ms', productCode: 'MS' as const, rate: 108.36, effectiveDate: '2026-12-17', createdBy: 'adm' },
+  ];
+
+  // 1. Historical date WITH rate history -> uses exact history rate
+  const matched = resolveEffectiveRateDetailed('MS', '2026-12-17', history, 105.0, { referenceTodayISO: '2026-12-21' });
+  assert.equal(matched.rate, 108.36);
+  assert.equal(matched.source, 'rate_history');
+  assert.equal(matched.rateMissingFlag, false);
+
+  // 2. Earlier historical date WITHOUT rate history -> flags missing historical rate instead of substituting mutable 105.00!
+  const missing = resolveEffectiveRateDetailed('MS', '2026-12-10', history, 105.0, { referenceTodayISO: '2026-12-21' });
+  assert.equal(missing.rate, 0);
+  assert.equal(missing.source, 'missing_historical_rate');
+  assert.equal(missing.rateMissingFlag, true);
+
+  // 3. Transaction snapshot ALWAYS takes precedence over both history and current rate
+  const snap = resolveEffectiveRateDetailed('MS', '2026-12-10', history, 105.0, {
+    referenceTodayISO: '2026-12-21',
+    storedTransactionRate: 107.5,
+  });
+  assert.equal(snap.rate, 107.5);
+  assert.equal(snap.source, 'transaction_snapshot');
+  assert.equal(snap.rateMissingFlag, false);
+});
+
+test('Petty Cash Movement & Replenishment Model + Non-Operating Days vs Missing Days', () => {
+  const movements: PettyCashMovement[] = [
+    {
+      id: 'm1', stationId: 's1', businessDate: '2026-12-17', movementType: 'replenishment',
+      amount: 2000, reason: 'Owner replenished float', status: 'approved', locked: true, createdBy: 'own1', updatedBy: 'sa1',
+    },
+    {
+      id: 'm2', stationId: 's1', businessDate: '2026-12-17', movementType: 'return_to_drawer',
+      amount: 500, reason: 'Excess float returned', status: 'approved', locked: true, createdBy: 'sup1', updatedBy: 'own1',
+    },
+    {
+      id: 'm3', stationId: 's1', businessDate: '2026-12-17', movementType: 'replenishment',
+      amount: 9999, reason: 'Unapproved draft replenishment — must be excluded', status: 'draft', createdBy: 'op1', updatedBy: 'op1',
+    },
+  ];
+  const ledger = calculatePettyCashLedger({
+    openingFloat: 5000,
+    pettyCashExpenses: 1200,
+    movements,
+    businessDate: '2026-12-17',
+  });
+  // 5000 + 2000 - 1200 - 500 = 5300 (draft 9999 excluded!)
+  assert.equal(ledger.approvedReplenishments, 2000);
+  assert.equal(ledger.approvedReturnsToDrawer, 500);
+  assert.equal(ledger.closingBalance, 5300);
+
+  // Period audit distinguishes non-operating days from missing days
+  const period = buildPeriodAuditReport({
+    startDate: '2026-12-16',
+    endDate: '2026-12-18',
+    transactions: [],
+    readings: [],
+    collections: [],
+    expenses: [],
+    denominations: [],
+    closings: [],
+    nonOperatingDates: ['2026-12-17'],
+  });
+  assert.deepEqual(period.nonOperatingDates, ['2026-12-17']);
+  assert.deepEqual(period.missingDates, ['2026-12-16', '2026-12-18']);
+  assert.equal(period.dayRows.find((r) => r.businessDate === '2026-12-17')?.completeness, 'non_operating');
+  assert.equal(period.dayRows.find((r) => r.businessDate === '2026-12-16')?.completeness, 'missing');
 });

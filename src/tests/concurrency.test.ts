@@ -166,9 +166,38 @@ test('Concurrency 6: two users approving the same expense simultaneously -> only
   assert.equal(engine.get('exp_1')?.locked, true);
 });
 
-test('Concurrency 7: two users closing the same business day simultaneously + stale version rejected', async () => {
+test('Concurrency 7: strict daily closing lifecycle rejects skipping + two users closing submitted day simultaneously -> only one succeeds', async () => {
+  // Strict closing lifecycle rejects skipping SUBMITTED (OPEN -> CLOSED, OPEN -> VERIFIED, SUBMITTED -> VERIFIED)
+  assert.throws(
+    () =>
+      assertDailyClosingTransition({
+        currentStatus: 'open',
+        targetStatus: 'closed',
+        actorRole: 'supervisor_manager',
+      }),
+    /OPEN cannot skip directly to CLOSED/
+  );
+  assert.throws(
+    () =>
+      assertDailyClosingTransition({
+        currentStatus: 'open',
+        targetStatus: 'verified',
+        actorRole: 'owner',
+      }),
+    /OPEN cannot skip directly to VERIFIED/
+  );
+  assert.throws(
+    () =>
+      assertDailyClosingTransition({
+        currentStatus: 'submitted',
+        targetStatus: 'verified',
+        actorRole: 'owner',
+      }),
+    /SUBMITTED cannot skip directly to VERIFIED/
+  );
+
   const engine = new AtomicRecordEngine<GenericDoc>();
-  engine.setSeed('close_2026-12-17', { id: 'close_2026-12-17', status: 'open', recordVersion: 1 });
+  engine.setSeed('close_2026-12-17', { id: 'close_2026-12-17', status: 'submitted', recordVersion: 1 });
 
   const closeDay = (expectedVersion: number) =>
     engine.executeAtomic({
@@ -176,7 +205,7 @@ test('Concurrency 7: two users closing the same business day simultaneously + st
       handler: (read, write) => {
         const cur = read('close_2026-12-17')!;
         const { nextLocked } = assertDailyClosingTransition({
-          currentStatus: cur.status as 'open',
+          currentStatus: cur.status as 'submitted',
           targetStatus: 'closed',
           actorRole: 'supervisor_manager',
         });

@@ -87,6 +87,7 @@ export const ExpensesScreen: React.FC<ExpensesScreenProps> = ({
     activeModes.find((m) => m.category === 'cash')?.id || activeModes[0]?.id || ''
   );
   const [custodySource, setCustodySource] = useState<ExpenseCustodySource>('cash_drawer');
+  const [isAdvance, setIsAdvance] = useState<boolean>(false);
   const [vendorName, setVendorName] = useState<string>('');
   const [billNumber, setBillNumber] = useState<string>('');
   const [remarks, setRemarks] = useState<string>('');
@@ -119,6 +120,7 @@ export const ExpensesScreen: React.FC<ExpensesScreenProps> = ({
     setAmount('');
     setPaymentModeId(activeModes.find((m) => m.category === 'cash')?.id || activeModes[0]?.id || '');
     setCustodySource('cash_drawer');
+    setIsAdvance(false);
     setVendorName('');
     setBillNumber('');
     setRemarks('');
@@ -132,6 +134,7 @@ export const ExpensesScreen: React.FC<ExpensesScreenProps> = ({
     setAmount(String(entry.amount));
     setPaymentModeId(entry.paymentModeId);
     setCustodySource(entry.custodySource || (entry.modeCategory === 'cash' ? 'cash_drawer' : 'digital'));
+    setIsAdvance(Boolean(entry.isAdvance));
     setVendorName(entry.vendorName || '');
     setBillNumber(entry.billNumber || '');
     setRemarks(entry.remarks || '');
@@ -171,6 +174,7 @@ export const ExpensesScreen: React.FC<ExpensesScreenProps> = ({
         amount: numAmount,
         paymentMode: selectedMode,
         custodySource,
+        isAdvance,
         vendorName,
         billNumber,
         remarks,
@@ -398,6 +402,18 @@ export const ExpensesScreen: React.FC<ExpensesScreenProps> = ({
                 />
               </div>
             </div>
+
+            <label className="flex items-center gap-2 text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-md px-3 py-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={isAdvance}
+                onChange={(e) => setIsAdvance(e.target.checked)}
+                className="rounded border-slate-300"
+              />
+              <span>
+                <strong>Staff / Party Advance (Workbook B32)</strong> — tracked separately from regular operating expenses in E42 cash reconciliation
+              </span>
+            </label>
 
             {editing && (
               <div>

@@ -71,6 +71,9 @@ interface ReportsScreenProps {
   closings: DailyClosing[];
   lubricantTransactions: LubricantTransaction[];
   lubricant2TReadings: Lubricant2TMeterReading[];
+  pettyCashMovements?: import('../types/models').PettyCashMovement[];
+  isIncomplete?: boolean;
+  incompleteCollections?: string[];
   userProfile: UserProfile;
   effectiveRole: UserRole;
 }
@@ -89,6 +92,9 @@ export const ReportsScreen: React.FC<ReportsScreenProps> = ({
   closings,
   lubricantTransactions,
   lubricant2TReadings,
+  pettyCashMovements,
+  isIncomplete,
+  incompleteCollections,
   userProfile,
   effectiveRole,
 }) => {
@@ -96,12 +102,16 @@ export const ReportsScreen: React.FC<ReportsScreenProps> = ({
   const today = getTodayISO();
   const [todayYear, todayMonth] = today.split('-').map(Number);
 
-  // Respect persisted 16-report configuration (visible + allowed roles)
+  // Respect persisted 16-report configuration AND hide Lubricant reports when modules.lubricants === false
+  const lubricantsEnabled = masterData.config?.modules.lubricants === true;
   const visibleReports = useMemo(() => {
     return masterData.reportConfigurations.filter(
-      (cfg) => cfg.visible && cfg.allowedRoles.includes(effectiveRole)
+      (cfg) =>
+        cfg.visible &&
+        cfg.allowedRoles.includes(effectiveRole) &&
+        (lubricantsEnabled || cfg.reportId !== 'lubricants_stock_sales')
     );
-  }, [masterData.reportConfigurations, effectiveRole]);
+  }, [masterData.reportConfigurations, effectiveRole, lubricantsEnabled]);
 
   const [reportType, setReportType] = useState<ReportTypeId>(
     visibleReports[0]?.reportId || 'monthly_summary'
@@ -155,12 +165,16 @@ export const ReportsScreen: React.FC<ReportsScreenProps> = ({
       transactions,
       readings,
       collections,
+      creditLedger,
       expenses,
       denominations,
       closings,
       tankDips,
       lubricantTransactions,
       lubricant2TReadings,
+      pettyCashMovements,
+      nonOperatingDates: masterData.config?.nonOperatingDates,
+      approvedHistoricalExceptions: masterData.config?.approvedHistoricalExceptions,
     });
   }, [
     startDate,
@@ -168,12 +182,16 @@ export const ReportsScreen: React.FC<ReportsScreenProps> = ({
     transactions,
     readings,
     collections,
+    creditLedger,
     expenses,
     denominations,
     closings,
     tankDips,
     lubricantTransactions,
     lubricant2TReadings,
+    pettyCashMovements,
+    masterData.config?.nonOperatingDates,
+    masterData.config?.approvedHistoricalExceptions,
   ]);
 
   const exportStatusByFormat = useMemo(() => {
@@ -806,6 +824,17 @@ export const ReportsScreen: React.FC<ReportsScreenProps> = ({
 
       {/* Printable Audit Sheet (Always prints white paper!) */}
       <div className="bg-white border border-slate-200 rounded-lg overflow-hidden relative">
+        {isIncomplete && (
+          <div className="px-6 py-2.5 bg-red-700 text-white text-xs font-semibold flex items-center justify-center gap-2">
+            <ShieldAlert className="w-4 h-4 shrink-0" />
+            <span>
+              INCOMPLETE AUDIT DATASET — One or more collections could not be fully fetched
+              {incompleteCollections && incompleteCollections.length > 0
+                ? ` (${incompleteCollections.join(', ')})`
+                : ''}. Do NOT treat this output as a final audit report until full pagination succeeds.
+            </span>
+          </div>
+        )}
         {primaryEval.showDraftWatermark && primaryEval.watermarkText && (
           <div className="px-6 py-2 bg-red-600 text-white text-xs font-bold tracking-wide text-center uppercase">
             {primaryEval.watermarkText}
@@ -827,6 +856,7 @@ export const ReportsScreen: React.FC<ReportsScreenProps> = ({
             <div>
               Operating Days: <strong className="font-num text-slate-900">{auditReport.completeOperatingDays}</strong> complete /{' '}
               <strong className="font-num text-slate-900">{auditReport.operatingDays}</strong> operating /{' '}
+              <span className="font-num">{auditReport.nonOperatingDates.length}</span> non-operating /{' '}
               <span className="font-num">{auditReport.totalCalendarDays}</span> calendar
             </div>
             <div>
@@ -835,16 +865,25 @@ export const ReportsScreen: React.FC<ReportsScreenProps> = ({
           </div>
         </div>
 
-        {/* Operating-Day Audit Completeness Notice (Section 13.1) */}
-        {(auditReport.missingDates.length > 0 || auditReport.incompleteDates.length > 0) && (
+        {/* Operating-Day Audit Completeness Notice (Distinguishes Scheduled Non-Operating Days vs Missing Records) */}
+        {(auditReport.missingDates.length > 0 || auditReport.incompleteDates.length > 0 || auditReport.nonOperatingDates.length > 0) && (
           <div className="px-6 py-3.5 bg-amber-50 border-b border-amber-200 text-xs text-amber-950 space-y-1.5">
             <div className="font-semibold flex items-center gap-1.5">
               <AlertTriangle className="w-4 h-4 text-amber-700" />
               Audit Completeness Notice — Reconciled Against Operating Days ({auditReport.completeOperatingDays} of {auditReport.operatingDays} Operating Days Complete)
             </div>
+            {auditReport.nonOperatingDates.length > 0 && (
+              <div>
+                <strong>{auditReport.nonOperatingDates.length} configured non-operating day(s) (excluded from missing-day gap count):</strong>{' '}
+                <span className="font-num">
+                  {auditReport.nonOperatingDates.slice(0, 8).map(formatDateDDMMYYYY).join(', ')}
+                  {auditReport.nonOperatingDates.length > 8 ? ` (+${auditReport.nonOperatingDates.length - 8} more)` : ''}
+                </span>
+              </div>
+            )}
             {auditReport.missingDates.length > 0 && (
               <div>
-                <strong>{auditReport.missingDates.length} calendar day(s) without operating records:</strong>{' '}
+                <strong>{auditReport.missingDates.length} missing operating day(s) without business records:</strong>{' '}
                 <span className="font-num">
                   {auditReport.missingDates.slice(0, 8).map(formatDateDDMMYYYY).join(', ')}
                   {auditReport.missingDates.length > 8 ? ` (+${auditReport.missingDates.length - 8} more)` : ''}
@@ -867,7 +906,7 @@ export const ReportsScreen: React.FC<ReportsScreenProps> = ({
           </div>
         )}
 
-        {/* Cash Diff Anomalies Highlight Panel (Section 13.2: 11-12-2026, 20-12-2026, 21-12-2026) */}
+        {/* Cash Diff Anomalies Highlight Panel (Driven by Approved Historical Exception Register) */}
         {auditReport.cashDiffAnomalies.length > 0 && (
           <div className="px-6 py-3.5 bg-red-50 border-b border-red-200 text-xs text-red-950 space-y-1.5">
             <div className="font-semibold flex items-center gap-1.5">

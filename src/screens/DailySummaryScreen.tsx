@@ -10,7 +10,7 @@ import { ConfirmDialog } from '../components/ConfirmDialog';
 import { ScreenToastBar, useScreenToast } from '../components/AppShell';
 import { parseFriendlyError } from '../firebase';
 import { hasPermission } from '../utils/calculations';
-import { saveDailyClosingRecord } from '../services/firestoreService';
+import { saveDailyClosingRecord, savePettyCashMovement } from '../services/firestoreService';
 import type {
   CashDenomination,
   CollectionEntry,
@@ -20,6 +20,7 @@ import type {
   ExpenseEntry,
   Lubricant2TMeterReading,
   LubricantTransaction,
+  PettyCashMovement,
   RetailNozzleReading,
   RetailTransaction,
   UserProfile,
@@ -47,6 +48,7 @@ interface DailySummaryScreenProps {
   closings: DailyClosing[];
   lubricantTransactions: LubricantTransaction[];
   lubricant2TReadings: Lubricant2TMeterReading[];
+  pettyCashMovements?: import('../types/models').PettyCashMovement[];
   userProfile: UserProfile;
   effectiveRole: UserRole;
   onDataChanged: () => Promise<void>;
@@ -66,6 +68,7 @@ export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
   closings,
   lubricantTransactions,
   lubricant2TReadings,
+  pettyCashMovements,
   userProfile,
   effectiveRole,
   onDataChanged,
@@ -95,6 +98,7 @@ export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
       creditLedger,
       lubricantTransactions,
       lubricant2TReadings,
+      pettyCashMovements,
       pettyCashFloat,
     });
   }, [
@@ -108,6 +112,7 @@ export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
     creditLedger,
     lubricantTransactions,
     lubricant2TReadings,
+    pettyCashMovements,
     pettyCashFloat,
   ]);
 
@@ -116,6 +121,46 @@ export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
   const [confirmTargetStatus, setConfirmTargetStatus] = useState<DailyClosingStatus | null>(null);
   const [reopenModalOpen, setReopenModalOpen] = useState(false);
   const [reopenReason, setReopenReason] = useState('');
+  const [pettyMoveType, setPettyMoveType] = useState<PettyCashMovement['movementType']>('replenishment');
+  const [pettyMoveAmount, setPettyMoveAmount] = useState('');
+  const [pettyMoveReason, setPettyMoveReason] = useState('');
+  const [savingPettyMove, setSavingPettyMove] = useState(false);
+
+  const canManagePettyCash = hasPermission(effectiveRole, 'approve.expense') || hasPermission(effectiveRole, 'submit.dailyClosing');
+
+  const handleSavePettyMove = async () => {
+    const amt = Number(pettyMoveAmount);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      notify('error', 'Enter a positive petty cash movement amount.');
+      return;
+    }
+    if (pettyMoveReason.trim().length < 3) {
+      notify('error', 'Enter a reason (at least 3 characters) for the petty cash movement.');
+      return;
+    }
+    setSavingPettyMove(true);
+    try {
+      await savePettyCashMovement({
+        stationId,
+        businessDate,
+        movementType: pettyMoveType,
+        amount: amt,
+        reason: pettyMoveReason.trim(),
+        status: 'submitted',
+        actorUid: userProfile.uid,
+        actorName: userProfile.displayName,
+        actorRole: effectiveRole,
+      });
+      setPettyMoveAmount('');
+      setPettyMoveReason('');
+      await onDataChanged();
+      notify('success', `Submitted petty cash ${pettyMoveType.replace(/_/g, ' ')} of ${formatINR(amt)} for approval.`);
+    } catch (err) {
+      notify('error', parseFriendlyError(err));
+    } finally {
+      setSavingPettyMove(false);
+    }
+  };
 
   useEffect(() => {
     setRemarks(existingClosing?.remarks || '');
@@ -144,6 +189,8 @@ export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
         cardPosCollections: consolidated.collections.cardTotal,
         creditSales: consolidated.collections.creditReceivablesTotal,
         creditCollections: consolidated.creditCollectionsReceived,
+        receiptsTotal: consolidated.receiptsTotal,
+        advancesTotal: consolidated.advancesTotal,
         lubricantsCash: consolidated.lubricantsCash,
         lubricantsSales: consolidated.lubricantsSales,
         totalCollections: consolidated.collections.overallRecordedTotal,
@@ -152,6 +199,7 @@ export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
         pettyCashExpenses: consolidated.expenses.pettyCashExpenses,
         bankDigitalExpenses: consolidated.expenses.bankExpenses + consolidated.expenses.digitalExpenses,
         pettyCashFloat,
+        pettyCashClosing: consolidated.pettyCashLedger.closingBalance,
         expectedCash: consolidated.expectedCashInHand,
         actualCash: consolidated.actualPhysicalCash,
         cashDifference: consolidated.cashDifference,
@@ -266,8 +314,12 @@ export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
         </div>
         <div className="bg-amber-50 border border-amber-200 rounded-lg p-3.5">
           <div className="text-[11px] font-semibold text-amber-900">Petty Cash Float (Separate)</div>
-          <div className="mt-1 font-num text-base font-bold text-amber-950">{formatINR(consolidated.custody.pettyCashFloatRemaining)}</div>
-          <div className="text-[11px] text-amber-800 font-num">Opening {formatINR(pettyCashFloat)}</div>
+          <div className="mt-1 font-num text-base font-bold text-amber-950">{formatINR(consolidated.pettyCashLedger.closingBalance)}</div>
+          <div className="text-[11px] text-amber-800 font-num">
+            Open {formatINR(consolidated.pettyCashLedger.openingFloat)}
+            {consolidated.pettyCashLedger.approvedReplenishments > 0 ? ` +${formatINR(consolidated.pettyCashLedger.approvedReplenishments)}` : ''}
+            {consolidated.pettyCashLedger.approvedReturnsToDrawer > 0 ? ` −${formatINR(consolidated.pettyCashLedger.approvedReturnsToDrawer)}` : ''}
+          </div>
         </div>
         <div className="bg-sky-50 border border-sky-200 rounded-lg p-3.5">
           <div className="text-[11px] font-semibold text-sky-900">Lubricants Cash (Separate)</div>
@@ -287,6 +339,54 @@ export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
           <div className="text-[11px] text-emerald-700 font-num">Collected: {formatINR(consolidated.creditCollectionsReceived)}</div>
         </div>
       </div>
+
+      {/* Petty Cash Movement & Replenishment Panel (Correction 15) */}
+      {canManagePettyCash && !isClosedOrVerified && (
+        <div className="bg-amber-50/60 border border-amber-200 rounded-lg p-4 flex flex-wrap items-end gap-3 text-xs">
+          <div className="flex-1 min-w-[160px]">
+            <label className="block font-semibold text-amber-950 mb-1">Petty Cash Movement</label>
+            <select
+              value={pettyMoveType}
+              onChange={(e) => setPettyMoveType(e.target.value as PettyCashMovement['movementType'])}
+              className="w-full px-2.5 py-1.5 bg-white border border-amber-300 rounded text-xs"
+            >
+              <option value="replenishment">Replenishment (+ Float)</option>
+              <option value="return_to_drawer">Return to Drawer (− Float)</option>
+              <option value="opening_float">Opening Float Set (+ Float)</option>
+            </select>
+          </div>
+          <div className="w-32">
+            <label className="block font-semibold text-amber-950 mb-1">Amount (₹)</label>
+            <input
+              type="number"
+              step="0.01"
+              min="0.01"
+              value={pettyMoveAmount}
+              onChange={(e) => setPettyMoveAmount(e.target.value)}
+              placeholder="e.g. 2000"
+              className="w-full px-2.5 py-1.5 bg-white border border-amber-300 rounded font-num text-xs"
+            />
+          </div>
+          <div className="flex-[2] min-w-[200px]">
+            <label className="block font-semibold text-amber-950 mb-1">Reason / Voucher Ref</label>
+            <input
+              type="text"
+              value={pettyMoveReason}
+              onChange={(e) => setPettyMoveReason(e.target.value)}
+              placeholder="e.g. Owner replenished petty float from bank"
+              className="w-full px-2.5 py-1.5 bg-white border border-amber-300 rounded text-xs"
+            />
+          </div>
+          <button
+            type="button"
+            disabled={savingPettyMove}
+            onClick={() => void handleSavePettyMove()}
+            className="px-3.5 py-1.5 bg-amber-800 text-white font-semibold rounded hover:bg-amber-900 disabled:opacity-50"
+          >
+            {savingPettyMove ? 'Recording…' : 'Record Movement'}
+          </button>
+        </div>
+      )}
 
       {/* 4 Authoritative Statement Sections */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -372,21 +472,47 @@ export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
 
         <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
           <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50">
-            <h3 className="font-display text-sm font-semibold text-slate-900">4. Cash Reconciliation (Actual − Expected)</h3>
+            <h3 className="font-display text-sm font-semibold text-slate-900">
+              4. Cash Reconciliation (Workbook E42 Formula &amp; Actual − Expected)
+            </h3>
           </div>
           <div className="p-5">
-            <dl className="space-y-2.5 text-sm">
-              <div className="flex items-center justify-between">
-                <dt className="text-slate-600">Expected Cash (Retail Cash − Drawer Expenses)</dt>
+            <dl className="space-y-2 text-sm">
+              <div className="flex items-center justify-between text-xs text-slate-600">
+                <dt>+ Fuel Sales (MS + HSD)</dt>
+                <dd className="font-num">{formatINR(consolidated.expectedCashFormulaBreakdown.fuelSales)}</dd>
+              </div>
+              <div className="flex items-center justify-between text-xs text-slate-600">
+                <dt>+ Receipts (Other / Credit Cash Receipts)</dt>
+                <dd className="font-num">{formatINR(consolidated.expectedCashFormulaBreakdown.receipts)}</dd>
+              </div>
+              <div className="flex items-center justify-between text-xs text-slate-600">
+                <dt>− Digital Collections (UPI + Card/POS)</dt>
+                <dd className="font-num">({formatINR(consolidated.expectedCashFormulaBreakdown.digitalCollections)})</dd>
+              </div>
+              <div className="flex items-center justify-between text-xs text-slate-600">
+                <dt>− Advances (B32)</dt>
+                <dd className="font-num">({formatINR(consolidated.expectedCashFormulaBreakdown.advances)})</dd>
+              </div>
+              <div className="flex items-center justify-between text-xs text-slate-600">
+                <dt>− Credit Sales (B49)</dt>
+                <dd className="font-num">({formatINR(consolidated.expectedCashFormulaBreakdown.creditSales)})</dd>
+              </div>
+              <div className="flex items-center justify-between text-xs text-slate-600">
+                <dt>− Cash Drawer Expenses (E29)</dt>
+                <dd className="font-num">({formatINR(consolidated.expectedCashFormulaBreakdown.cashExpenses)})</dd>
+              </div>
+              <div className="pt-2 border-t border-slate-200 flex items-center justify-between">
+                <dt className="text-slate-800 font-medium">Expected Cash (E42)</dt>
                 <dd className="font-num font-semibold text-slate-900">{formatINR(consolidated.expectedCashInHand)}</dd>
               </div>
               <div className="flex items-center justify-between">
-                <dt className="text-slate-600">Actual Cash (Physical Denomination Tally)</dt>
+                <dt className="text-slate-600">Actual Cash (Physical Denomination + Loose Coins)</dt>
                 <dd className="font-num font-semibold text-slate-900">
                   {consolidated.hasDenominationRecord ? formatINR(consolidated.actualPhysicalCash) : 'Not Counted Yet'}
                 </dd>
               </div>
-              <div className="pt-3 border-t border-slate-200 flex items-center justify-between">
+              <div className="pt-2.5 border-t border-slate-200 flex items-center justify-between">
                 <dt className="font-semibold text-slate-900 text-xs">{consolidated.cashDifferenceLabel}</dt>
                 <dd
                   className={`font-num text-base font-bold ${
@@ -409,10 +535,31 @@ export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
         </section>
       </div>
 
-      {/* Daily Closing Controls */}
+      {/* Preserved Verified Snapshot Notice (if previously verified & reopened) */}
+      {existingClosing?.verifiedSnapshot && (
+        <div className="p-3.5 rounded-md border border-indigo-200 bg-indigo-50 text-xs text-indigo-950 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <strong>Preserved Verified Snapshot (v{existingClosing.verifiedSnapshot.recordVersion}):</strong>{' '}
+            Verified by {existingClosing.verifiedSnapshot.verifiedByName || existingClosing.verifiedSnapshot.verifiedBy} ·
+            Expected {formatINR(existingClosing.verifiedSnapshot.expectedCash)} · Actual{' '}
+            {formatINR(existingClosing.verifiedSnapshot.actualCash)} · Diff{' '}
+            {formatINR(existingClosing.verifiedSnapshot.cashDifference)}
+          </div>
+          {Array.isArray(existingClosing.verifiedSnapshotHistory) && existingClosing.verifiedSnapshotHistory.length > 0 && (
+            <span className="font-semibold">{existingClosing.verifiedSnapshotHistory.length} snapshot(s) archived</span>
+          )}
+        </div>
+      )}
+
+      {/* Daily Closing Controls — Strict Sequential Lifecycle (OPEN -> SUBMITTED -> CLOSED -> VERIFIED) */}
       <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="font-display text-sm font-semibold text-slate-900">Business-Day Closure Sign-Off</h3>
+          <div>
+            <h3 className="font-display text-sm font-semibold text-slate-900">Business-Day Closure Sign-Off</h3>
+            <p className="text-[11px] text-slate-500">
+              Strict sequential workflow enforced on frontend, Cloud Function, and Firestore Rules: OPEN → SUBMITTED → CLOSED → VERIFIED.
+            </p>
+          </div>
           {existingClosing && (
             <span className="text-xs text-slate-500">
               Last Updated: {formatTimestampIST(existingClosing.updatedAt)} (v{existingClosing.recordVersion ?? 1})
@@ -429,43 +576,51 @@ export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
         />
         {!isClosedOrVerified && (
           <div className="flex flex-wrap items-center justify-end gap-2.5">
-            <button
-              type="button"
-              onClick={() => void handleSaveClosing('open')}
-              disabled={saving}
-              className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md"
-            >
-              Save Open
-            </button>
-            {canSubmit && (
-              <button
-                type="button"
-                onClick={() => setConfirmTargetStatus('submitted')}
-                disabled={saving}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-sky-700 rounded-md hover:bg-sky-800"
-              >
-                <Send className="w-3.5 h-3.5" /> Submit Day
-              </button>
+            {consolidated.closingStatus === 'open' && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handleSaveClosing('open')}
+                  disabled={saving}
+                  className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md"
+                >
+                  Save Open
+                </button>
+                {canSubmit && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmTargetStatus('submitted')}
+                    disabled={saving}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-sky-700 rounded-md hover:bg-sky-800"
+                  >
+                    <Send className="w-3.5 h-3.5" /> Submit Business Day
+                  </button>
+                )}
+              </>
             )}
-            {canClose && (
-              <button
-                type="button"
-                onClick={() => setConfirmTargetStatus('closed')}
-                disabled={saving}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800"
-              >
-                <ClipboardCheck className="w-3.5 h-3.5" /> Close Business Day
-              </button>
-            )}
-            {canVerify && (
-              <button
-                type="button"
-                onClick={() => setConfirmTargetStatus('verified')}
-                disabled={saving}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-emerald-700 rounded-md hover:bg-emerald-800"
-              >
-                <ShieldCheck className="w-3.5 h-3.5" /> Verify &amp; Lock
-              </button>
+            {consolidated.closingStatus === 'submitted' && (
+              <>
+                {canClose && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmTargetStatus('open')}
+                    disabled={saving}
+                    className="px-4 py-2 text-xs font-medium text-amber-900 bg-amber-50 border border-amber-300 rounded-md hover:bg-amber-100"
+                  >
+                    Return to Open
+                  </button>
+                )}
+                {canClose && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmTargetStatus('closed')}
+                    disabled={saving}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800"
+                  >
+                    <ClipboardCheck className="w-3.5 h-3.5" /> Close Business Day
+                  </button>
+                )}
+              </>
             )}
           </div>
         )}

@@ -75,8 +75,10 @@ import {
   fetchLoaderHistory,
   fetchStationUsers,
   fetchSystemErrorLogs,
+  import17Dec2026WorkbookBaseline,
   initializeDefaultStationMasterData,
-  load17Dec2026ReferenceRegister,
+  parseAndValidate17Dec2026Workbook,
+  recordBaselineMetadataSnapshot,
   saveDispenser,
   saveExpenseCategory,
   saveFuelProduct,
@@ -93,6 +95,7 @@ import {
   updateFuelRateWithHistory,
   updateUserRoleAndStatus,
   type DeletableMasterCollection,
+  type Parsed17Dec2026Workbook,
 } from '../services/firestoreService';
 import type {
   AdminTabId,
@@ -147,11 +150,11 @@ const ALL_ADMIN_TABS: Array<{
   { id: 'general', label: 'I. General Settings', icon: Settings },
   { id: 'staffAudit', label: 'Staff & Audit Log', icon: Users },
   { id: 'rolesPermissions', label: 'Roles & Responsibilities', icon: ShieldCheck },
-  { id: 'reportConfig', label: 'Report Configuration (16 Reports)', icon: FileBarChart2, superAdminOnly: true },
-  { id: 'errorLog', label: 'Error Log', icon: Bug, superAdminOnly: true },
+  { id: 'reportConfig', label: 'Report Configuration (16 Reports)', icon: FileBarChart2 },
+  { id: 'errorLog', label: 'Error Log', icon: Bug },
   { id: 'productGuide', label: 'Product Guide & Formulas', icon: Calculator },
   { id: 'screenFlow', label: 'Screen Flow & Usage Guide', icon: GitBranch },
-  { id: 'referenceLoader', label: 'Reference Data Loader (17-12-2026)', icon: HardDriveDownload, superAdminOnly: true },
+  { id: 'referenceLoader', label: 'Reference Data Loader (17-12-2026)', icon: HardDriveDownload },
 ];
 
 const MODULE_META: Array<{ key: keyof ModuleConfig; label: string; description: string }> = [
@@ -191,8 +194,11 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
   const toastScope = panelMode === 'super_admin' ? 'superAdmin' : 'admin';
   const { toasts, notify, dismiss } = useScreenToast(toastScope);
   const isSuperAdmin = effectiveRole === 'super_admin';
-  // Respects user requirement: "Keep the fields editable for only super admin"
+  const isAdminOrAbove = effectiveRole === 'admin' || effectiveRole === 'super_admin';
   const canEditMasterFields = canEditProtectedField(effectiveRole, 'station_config_fields');
+  const [workbookBuffer, setWorkbookBuffer] = useState<ArrayBuffer | null>(null);
+  const [workbookFileName, setWorkbookFileName] = useState<string>('');
+  const [workbookPreview, setWorkbookPreview] = useState<Parsed17Dec2026Workbook | null>(null);
 
   const [adminTabVisibility, setAdminTabVisibility] = useState<AdminTabVisibilityMap>(
     () => masterData.config?.adminTabVisibility || {}
@@ -391,15 +397,15 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
     }
   }, [masterData, nozDispenserId, rateProductId]);
 
-  // Live error log subscription for Super Admin (immediately shows any error thrown on any screen)
+  // Live error log subscription for Admin & Super Admin (immediately shows any error thrown on any screen)
   useEffect(() => {
-    if (!isSuperAdmin) return;
+    if (!isAdminOrAbove) return;
     const refreshLogs = () => {
       void fetchSystemErrorLogs(stationId).then(setErrorLogs);
     };
     refreshLogs();
     return subscribeToSystemErrorLogs(refreshLogs);
-  }, [isSuperAdmin, stationId]);
+  }, [isAdminOrAbove, stationId]);
 
   useEffect(() => {
     if (activeTab === 'staffAudit') {
@@ -409,12 +415,12 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
           setAuditLogs(logs);
         })
         .catch((err) => notify('error', parseFriendlyError(err)));
-    } else if (activeTab === 'referenceLoader' && isSuperAdmin) {
+    } else if (activeTab === 'referenceLoader' && isAdminOrAbove) {
       void fetchLoaderHistory(stationId).then(setLoaderHistory);
-    } else if (activeTab === 'errorLog' && isSuperAdmin) {
+    } else if (activeTab === 'errorLog' && isAdminOrAbove) {
       void fetchSystemErrorLogs(stationId).then(setErrorLogs);
     }
-  }, [activeTab, stationId, isSuperAdmin, notify]);
+  }, [activeTab, stationId, isAdminOrAbove, notify]);
 
   const runAction = async (fn: () => Promise<unknown>, successMessage: string) => {
     setSaving(true);
@@ -432,7 +438,7 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
   const handleSaveStation = (e: React.FormEvent) => {
     e.preventDefault();
     if (!canEditMasterFields) {
-      notify('error', 'Configuration fields are editable by Super Admin only.');
+      notify('error', 'Configuration fields require Admin or Super Admin access.');
       return;
     }
     void runAction(
@@ -456,14 +462,62 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
     );
   };
 
+  const handleWorkbookFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const buf = await file.arrayBuffer();
+      const parsed = await parseAndValidate17Dec2026Workbook(buf, file.name);
+      setWorkbookBuffer(buf);
+      setWorkbookFileName(file.name);
+      setWorkbookPreview(parsed);
+      notify(
+        parsed.reconciliation.matched ? 'success' : 'warning',
+        `Parsed "${file.name}" (SHA-256 ${parsed.sha256Checksum.slice(0, 12)}…) · Expected Cash ₹${parsed.retail.workbookExpectedCash.toFixed(2)} · Physical ₹${parsed.retail.physicalCashTotal.toFixed(2)} · Lubes ₹${parsed.lubes.grandTotal.toFixed(2)}`
+      );
+    } catch (err) {
+      setWorkbookBuffer(null);
+      setWorkbookPreview(null);
+      notify('error', parseFriendlyError(err));
+    }
+  };
+
+  const handleImportWorkbookBaseline = async () => {
+    if (!isAdminOrAbove || !workbookBuffer) return;
+    setSaving(true);
+    try {
+      const res = await import17Dec2026WorkbookBaseline({
+        stationId,
+        fileBuffer: workbookBuffer,
+        fileName: workbookFileName || '17.12.2026.xlsx',
+        reason: loaderReason.trim() || 'Import verified 17.12.2026.xlsx workbook baseline',
+        dryRun: false,
+        actorUid: userProfile.uid,
+        actorName: userProfile.displayName,
+        actorRole: effectiveRole,
+      });
+      await onDataChanged();
+      setLoaderHistory(await fetchLoaderHistory(stationId));
+      setLoaderReason('');
+      notify(
+        'success',
+        `Imported "${res.parsed.fileName}" (SHA-256 ${res.parsed.sha256Checksum.slice(0, 12)}): created ${res.wouldCreateCount}, preserved ${res.wouldSkipCount} existing docs.`
+      );
+    } catch (err) {
+      notify('error', parseFriendlyError(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleExecuteReferenceLoader = async () => {
-    if (!isSuperAdmin) {
-      notify('error', 'Only Super Admin may execute reference-data loaders.');
+    if (!isAdminOrAbove) {
+      notify('error', 'Admin or Super Admin access required to record baseline metadata snapshot.');
       return;
     }
     setSaving(true);
     try {
-      const rec = await load17Dec2026ReferenceRegister({
+      const rec = await recordBaselineMetadataSnapshot({
         stationId,
         reason: loaderReason.trim(),
         actorUid: userProfile.uid,
@@ -476,7 +530,7 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
       setLoaderReason('');
       notify(
         'success',
-        `17 Dec 2026 Reference Register Loader completed (v${rec.newVersion}): created ${rec.createdCount}, preserved ${rec.skippedExistingCount} existing docs without overwriting operational data.`
+        `Metadata-only snapshot recorded (v${rec.newVersion}): initialized ${rec.createdCount} missing config docs, preserved ${rec.skippedExistingCount} existing docs.`
       );
     } catch (err) {
       notify('error', parseFriendlyError(err));
@@ -2503,65 +2557,67 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
             ))}
           </div>
 
-          {/* Dummy Test Credentials (All Roles Except Super Admin) */}
-          <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
-            <div className="flex items-start gap-2.5">
-              <KeyRound className="w-4 h-4 text-slate-900 mt-0.5 shrink-0" aria-hidden="true" />
-              <div>
-                <h3 className="font-display text-sm font-bold text-slate-900">
-                  Dummy Test User Accounts (All Roles Except Super Admin)
-                </h3>
-                <p className="text-slate-500 mt-0.5">
-                  Register these demo emails on the Sign In screen (<strong>Create Account</strong> tab) → verify email → assign their role below in <strong>Staff &amp; Audit Log</strong> to test every role end-to-end. Super Admin credentials are never exposed as dummy accounts.
-                </p>
+          {/* Dummy Test Credentials — Development Mode Only (Hidden in Production Builds) */}
+          {import.meta.env.DEV && (
+            <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
+              <div className="flex items-start gap-2.5">
+                <KeyRound className="w-4 h-4 text-slate-900 mt-0.5 shrink-0" aria-hidden="true" />
+                <div>
+                  <h3 className="font-display text-sm font-bold text-slate-900">
+                    Development Test User Accounts (DEV Only — Hidden in Production)
+                  </h3>
+                  <p className="text-slate-500 mt-0.5">
+                    Register these demo emails on the Sign In screen (<strong>Create Account</strong> tab) → verify email → assign their role below in <strong>Staff &amp; Audit Log</strong> to test every role end-to-end. Super Admin credentials are never exposed as dummy accounts.
+                  </p>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {DUMMY_TEST_ACCOUNTS.map((acc) => (
+                  <div key={acc.role} className="p-4 border border-slate-200 rounded-lg bg-slate-50/70 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-display font-bold text-sm text-slate-900">{acc.roleLabel}</span>
+                      <span className="px-2 py-0.5 text-[10px] font-semibold bg-slate-900 text-amber-300 rounded">
+                        {acc.displayName}
+                      </span>
+                    </div>
+                    <div className="space-y-1 font-num text-[11px]">
+                      <div className="flex items-center justify-between gap-2 bg-white px-2.5 py-1.5 border border-slate-200 rounded">
+                        <span><strong>User ID:</strong> {acc.email}</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(acc.email);
+                            setCopiedKey(`${acc.role}_email`);
+                            setTimeout(() => setCopiedKey(null), 1500);
+                          }}
+                          className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900"
+                        >
+                          {copiedKey === `${acc.role}_email` ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                          {copiedKey === `${acc.role}_email` ? 'Copied' : 'Copy'}
+                        </button>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 bg-white px-2.5 py-1.5 border border-slate-200 rounded">
+                        <span><strong>Password:</strong> {acc.password}</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(acc.password);
+                            setCopiedKey(`${acc.role}_pwd`);
+                            setTimeout(() => setCopiedKey(null), 1500);
+                          }}
+                          className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900"
+                        >
+                          {copiedKey === `${acc.role}_pwd` ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                          {copiedKey === `${acc.role}_pwd` ? 'Copied' : 'Copy'}
+                        </button>
+                      </div>
+                    </div>
+                    <p className="text-[11px] text-slate-600">{acc.scopeSummary}</p>
+                  </div>
+                ))}
               </div>
             </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {DUMMY_TEST_ACCOUNTS.map((acc) => (
-                <div key={acc.role} className="p-4 border border-slate-200 rounded-lg bg-slate-50/70 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-display font-bold text-sm text-slate-900">{acc.roleLabel}</span>
-                    <span className="px-2 py-0.5 text-[10px] font-semibold bg-slate-900 text-amber-300 rounded">
-                      {acc.displayName}
-                    </span>
-                  </div>
-                  <div className="space-y-1 font-num text-[11px]">
-                    <div className="flex items-center justify-between gap-2 bg-white px-2.5 py-1.5 border border-slate-200 rounded">
-                      <span><strong>User ID:</strong> {acc.email}</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void navigator.clipboard?.writeText(acc.email);
-                          setCopiedKey(`${acc.role}_email`);
-                          setTimeout(() => setCopiedKey(null), 1500);
-                        }}
-                        className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900"
-                      >
-                        {copiedKey === `${acc.role}_email` ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                        {copiedKey === `${acc.role}_email` ? 'Copied' : 'Copy'}
-                      </button>
-                    </div>
-                    <div className="flex items-center justify-between gap-2 bg-white px-2.5 py-1.5 border border-slate-200 rounded">
-                      <span><strong>Password:</strong> {acc.password}</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void navigator.clipboard?.writeText(acc.password);
-                          setCopiedKey(`${acc.role}_pwd`);
-                          setTimeout(() => setCopiedKey(null), 1500);
-                        }}
-                        className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900"
-                      >
-                        {copiedKey === `${acc.role}_pwd` ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                        {copiedKey === `${acc.role}_pwd` ? 'Copied' : 'Copy'}
-                      </button>
-                    </div>
-                  </div>
-                  <p className="text-[11px] text-slate-600">{acc.scopeSummary}</p>
-                </div>
-              ))}
-            </div>
-          </div>
+          )}
 
           {/* Complete Authoritative Permission Matrix Table (with Search + Group + Role Filters) */}
           {(() => {
@@ -2680,8 +2736,8 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
         </div>
       )}
 
-      {/* Report Configuration (16 Reports) — STRICTLY SUPER ADMIN ONLY */}
-      {activeTab === 'reportConfig' && isSuperAdmin && (
+      {/* Report Configuration (16 Reports) — Admin & Super Admin */}
+      {activeTab === 'reportConfig' && isAdminOrAbove && (
         <ReportConfigurationPanel
           configs={masterData.reportConfigurations}
           userProfile={userProfile}
@@ -2691,8 +2747,8 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
         />
       )}
 
-      {/* System Error Log — STRICTLY SUPER ADMIN ONLY */}
-      {activeTab === 'errorLog' && isSuperAdmin && (() => {
+      {/* System Error Log — Admin & Super Admin */}
+      {activeTab === 'errorLog' && isAdminOrAbove && (() => {
         const screens = Array.from(new Set(errorLogs.map((e) => e.screen))).sort();
         const q = errSearch.trim().toLowerCase();
         const filtered = errorLogs.filter((e) => {
@@ -3641,26 +3697,91 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
         );
       })()}
 
-      {/* Reference Data Loader (17-12-2026 Baseline) — STRICTLY SUPER ADMIN ONLY */}
-      {activeTab === 'referenceLoader' && isSuperAdmin && (
+      {/* Reference Data Loader (17-12-2026 Baseline) — Admin & Super Admin */}
+      {activeTab === 'referenceLoader' && isAdminOrAbove && (
         <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-5 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
               <h2 className="font-display text-base font-bold text-slate-900">
-                17-12-2026 Baseline &amp; Reference Data Loader (Super Admin Only)
+                17-12-2026 Baseline Workbook Importer &amp; Metadata Sync
               </h2>
               <p className="text-slate-500 mt-0.5">
-                Idempotent, non-destructive loader. Preserves all existing historical operational records and logs an immutable baseline reference snapshot.
+                Upload the customer&apos;s actual <code>17.12.2026.xlsx</code> workbook for real SheetJS parsing, Web Crypto SHA-256 verification, financial reconciliation preview, and non-destructive baseline import.
               </p>
             </div>
             <button
               type="button"
               onClick={() => setLoaderModalOpen(true)}
-              className="inline-flex items-center gap-2 px-4 py-2 font-semibold text-white bg-slate-900 rounded-md hover:bg-slate-800"
+              className="inline-flex items-center gap-2 px-4 py-2 font-semibold text-slate-900 bg-slate-100 border border-slate-300 rounded-md hover:bg-slate-200"
             >
               <Database className="w-4 h-4" />
-              Load 17 Dec 2026 Reference Register
+              Record Metadata-Only Snapshot Sync
             </button>
+          </div>
+
+          {/* Real Excel Workbook Upload & Reconciliation Preview */}
+          <div className="p-4 bg-sky-50/60 border border-sky-200 rounded-md space-y-3">
+            <div className="font-semibold text-sky-950">
+              1. Real Excel Workbook Baseline Importer (<code>17.12.2026.xlsx</code>)
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <input
+                type="file"
+                accept=".xlsx,.xls"
+                onChange={(e) => void handleWorkbookFileChange(e)}
+                className="text-xs file:mr-3 file:py-1.5 file:px-3 file:rounded-md file:border-0 file:text-xs file:font-semibold file:bg-slate-900 file:text-white hover:file:bg-slate-800"
+              />
+              {workbookPreview && (
+                <span
+                  className={`px-2.5 py-1 rounded font-semibold ${
+                    workbookPreview.reconciliation.matched
+                      ? 'bg-emerald-100 text-emerald-900'
+                      : 'bg-red-100 text-red-900'
+                  }`}
+                >
+                  {workbookPreview.reconciliation.matched
+                    ? 'RECONCILIATION VERIFIED (0.00 Variance)'
+                    : 'RECONCILIATION MISMATCH — IMPORT BLOCKED'}
+                </span>
+              )}
+            </div>
+
+            {workbookPreview && (
+              <div className="p-3.5 bg-white border border-sky-200 rounded space-y-2.5">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2 font-num">
+                  <div>File: <strong>{workbookPreview.fileName}</strong> ({workbookPreview.byteLength} bytes)</div>
+                  <div>Sheets: <strong>{workbookPreview.sheetNames.join(', ')}</strong></div>
+                  <div className="md:col-span-2 break-all">
+                    SHA-256: <code>{workbookPreview.sha256Checksum}</code>
+                  </div>
+                  <div>MS Net / Gross: <strong>{workbookPreview.retail.msNetLitres} L</strong> / {workbookPreview.retail.msGrossLitres} L @ ₹{workbookPreview.retail.msRate} = <strong>{formatINR(workbookPreview.retail.msAmount)}</strong></div>
+                  <div>HSD Net / Gross: <strong>{workbookPreview.retail.hsdNetLitres} L</strong> / {workbookPreview.retail.hsdGrossLitres} L @ ₹{workbookPreview.retail.hsdRate} = <strong>{formatINR(workbookPreview.retail.hsdAmount)}</strong></div>
+                  <div>Total Fuel Sales: <strong>{formatINR(workbookPreview.retail.totalFuelSales)}</strong></div>
+                  <div>Digital: {formatINR(workbookPreview.retail.digitalTotal)} · Credit: {formatINR(workbookPreview.retail.creditSalesTotal)} · Expenses: {formatINR(workbookPreview.retail.expensesTotal)}</div>
+                  <div>Expected Cash (E42): <strong>{formatINR(workbookPreview.retail.workbookExpectedCash)}</strong> (Engine: {formatINR(workbookPreview.reconciliation.engineExpectedCash)})</div>
+                  <div>Physical Cash (incl. ₹{workbookPreview.retail.denominationCounts.looseCoinsAmount?.toFixed(2)} coins): <strong>{formatINR(workbookPreview.retail.physicalCashTotal)}</strong> · Diff: <strong>{formatINR(workbookPreview.retail.workbookCashDifference)}</strong></div>
+                  <div>Lubes ({workbookPreview.lubes.skus.length} SKUs): Packed {formatINR(workbookPreview.lubes.packedLubesTotal)} + 2T Machine 1 ({workbookPreview.lubes.machine2T.salesLitres} L) {formatINR(workbookPreview.lubes.machine2T.salesAmount)} = <strong>{formatINR(workbookPreview.lubes.grandTotal)}</strong></div>
+                  <div>Unexplained Aux Cells Preserved Verbatim: <strong>{workbookPreview.lubes.unexplainedAuxiliaryCells.length}</strong></div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200">
+                  <input
+                    type="text"
+                    value={loaderReason}
+                    onChange={(e) => setLoaderReason(e.target.value)}
+                    placeholder="Mandatory import reason (min 5 chars)"
+                    className="flex-1 min-w-[220px] px-3 py-1.5 border border-slate-300 rounded-md"
+                  />
+                  <button
+                    type="button"
+                    disabled={saving || !workbookPreview.reconciliation.matched || loaderReason.trim().length < 5}
+                    onClick={() => void handleImportWorkbookBaseline()}
+                    className="px-4 py-1.5 font-semibold text-white bg-emerald-700 rounded-md hover:bg-emerald-800 disabled:opacity-50"
+                  >
+                    {saving ? 'Importing...' : 'Import Verified Workbook Baseline (Non-Destructive)'}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           {masterData.baselineReference && (
@@ -3668,17 +3789,19 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
               <div className="font-semibold text-slate-900">
                 Active Baseline Record: {masterData.baselineReference.baselineId} ({masterData.baselineReference.sourceVersion})
               </div>
-              <div className="text-slate-600">
+              <div className="text-slate-600 break-all">
                 Status: <strong>{masterData.baselineReference.reconciliationStatus}</strong> · Checksum: <code className="font-num">{masterData.baselineReference.sourceChecksum}</code>
               </div>
-              <div className="pt-2 space-y-1.5">
-                <div className="font-semibold text-amber-900">Baseline Discrepancies &amp; Unverified Workbook Items:</div>
-                {masterData.baselineReference.discrepancies.map((d) => (
-                  <div key={d.id} className="p-2.5 bg-white border border-amber-200 rounded">
-                    <strong>{d.module} — {d.itemName}</strong> ({d.resolutionStatus}): {d.reason}
-                  </div>
-                ))}
-              </div>
+              {masterData.baselineReference.discrepancies.length > 0 && (
+                <div className="pt-2 space-y-1.5">
+                  <div className="font-semibold text-amber-900">Documented Baseline Notes / Auxiliary Cells:</div>
+                  {masterData.baselineReference.discrepancies.map((d) => (
+                    <div key={d.id} className="p-2.5 bg-white border border-amber-200 rounded">
+                      <strong>{d.module} — {d.itemName}</strong> ({d.resolutionStatus}): {d.reason}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -3705,29 +3828,27 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
         </div>
       )}
 
-      {/* Mandatory Confirmation Modal for Load 17 Dec 2026 Reference Register */}
-      {loaderModalOpen && isSuperAdmin && (
+      {/* Mandatory Confirmation Modal for Metadata-Only Snapshot Sync */}
+      {loaderModalOpen && isAdminOrAbove && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4" role="dialog" aria-modal="true">
           <div className="bg-white border border-slate-200 rounded-lg max-w-lg w-full p-6 shadow-lg space-y-4 text-xs">
             <div className="flex items-start gap-2.5">
               <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
               <div>
                 <h3 className="font-display text-base font-bold text-slate-900">
-                  Confirm: Load 17 Dec 2026 Reference Register
+                  Confirm: Record Metadata-Only Baseline Snapshot
                 </h3>
                 <p className="text-slate-600 mt-1">
-                  Review operation impact before executing. Historical operational transactions will NOT be overwritten.
+                  This initializes missing report configurations and records current Firestore document counts only (it does NOT parse an Excel file). To import actual workbook rows, use the Excel Upload Importer above.
                 </p>
               </div>
             </div>
 
             <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-md space-y-1 font-num">
-              <div>Operation: load_17_dec_2026_reference_register</div>
+              <div>Operation: record_baseline_metadata_snapshot (Metadata Only)</div>
               <div>Target Collections: reportConfigurations, baselineReferences, loaderExecutionHistory</div>
               <div>Existing Report Configs Detected: {masterData.reportConfigurations.length}</div>
-              <div>New Baseline Version: {masterData.baselineReference ? `v${Number(masterData.baselineReference.sourceVersion.replace(/\D/g, '') || 1) + 1}.0` : 'v1.0'}</div>
               <div>Records Overwritten: 0 (Strictly non-destructive / idempotent)</div>
-              <div>Historical Data Impact: None — existing retail, collection, expense &amp; stock records remain untouched</div>
             </div>
 
             <div>
@@ -3736,7 +3857,7 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
                 type="text"
                 value={loaderReason}
                 onChange={(e) => setLoaderReason(e.target.value)}
-                placeholder="e.g., Register 17-12-2026 baseline reference snapshot and missing report configs"
+                placeholder="e.g., Sync missing report configs and record metadata snapshot"
                 className="w-full px-3 py-2 border border-slate-300 rounded-md"
               />
             </div>
@@ -3751,7 +3872,7 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
                 onClick={() => void handleExecuteReferenceLoader()}
                 className="px-4 py-2 font-semibold text-white bg-slate-900 rounded-md hover:bg-slate-800 disabled:opacity-50"
               >
-                {saving ? 'Executing...' : 'Confirm & Execute Loader'}
+                {saving ? 'Executing...' : 'Confirm & Record Snapshot'}
               </button>
             </div>
           </div>

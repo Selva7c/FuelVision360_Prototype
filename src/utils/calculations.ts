@@ -13,23 +13,36 @@ import type {
   FuelProductCode,
   FuelRateHistory,
   FuelTank,
+  HistoricalExceptionRecord,
   Lubricant2TMeterReading,
   LubricantProduct,
   LubricantTransaction,
+  PettyCashMovement,
   RetailNozzleReading,
   RetailTransaction,
   StockAdjustment,
   TankDip,
   TankerReceipt,
 } from '../types/models';
-import { enumerateDatesInRange, roundTo } from './formatting';
+import { enumerateDatesInRange, getTodayISO, roundTo } from './formatting';
 
 export const DEFAULT_PETTY_CASH_FLOAT = 5000;
-export const HISTORICAL_CASH_DIFF_ANOMALY_DATES = [
-  '2026-12-11',
-  '2026-12-20',
-  '2026-12-21',
-] as const;
+/**
+ * Approved historical exception register defaults to empty — no hardcoded magic dates.
+ * Stations register acknowledged historical exceptions via StationConfig.approvedHistoricalExceptions.
+ */
+export const DEFAULT_HISTORICAL_EXCEPTIONS: readonly HistoricalExceptionRecord[] = [] as const;
+
+/** Exact integer paise conversion helpers to eliminate floating-point drift in financial totals */
+export function toPaise(rupees: number): number {
+  if (!Number.isFinite(rupees)) return 0;
+  return Math.round((rupees + Number.EPSILON) * 100);
+}
+
+export function fromPaise(paise: number): number {
+  if (!Number.isFinite(paise)) return 0;
+  return Math.round(paise) / 100;
+}
 
 export const DENOMINATION_SPEC = [
   { key: 'd500', label: '₹500', value: 500 },
@@ -53,6 +66,7 @@ export const EMPTY_DENOMINATION_COUNTS: DenominationCounts = {
   d5: 0,
   d2: 0,
   d1: 0,
+  looseCoinsAmount: 0,
 };
 
 // ---------------------------------------------------------------------------
@@ -109,6 +123,11 @@ export interface NozzleCalculationInput {
 
 export interface NozzleCalculationResult {
   meterDiff: number;
+  /** Physical fuel dispensed through nozzle (Closing - Opening, or rollover-adjusted) */
+  grossDispensedLitres: number;
+  /** Testing fuel dispensed (deducted from customer billing; reduces tank stock unless explicitly returned to tank) */
+  testingLitres: number;
+  /** Saleable fuel billed to customers = grossDispensedLitres - testingLitres */
   netLitres: number;
   salesAmount: number;
   isRolloverApplied: boolean;
@@ -171,10 +190,14 @@ export function calculateNozzleReading(input: NozzleCalculationInput): NozzleCal
     errors.push('Net litres cannot be negative.');
   }
 
-  const salesAmount = errors.length === 0 ? roundTo(netLitres * rate, 2) : 0;
+  const salesAmount = errors.length === 0 ? fromPaise(Math.round(netLitres * rate * 100)) : 0;
+  const grossDispensedLitres = Math.max(0, meterDiff);
+  const safeTesting = Number.isFinite(testing) && testing > 0 ? roundTo(testing, 3) : 0;
 
   return {
-    meterDiff: Math.max(0, meterDiff),
+    meterDiff: grossDispensedLitres,
+    grossDispensedLitres,
+    testingLitres: safeTesting,
     netLitres: Math.max(0, netLitres),
     salesAmount: Math.max(0, salesAmount),
     isRolloverApplied,
@@ -268,19 +291,83 @@ export function findPriorApprovedOpeningReading(params: {
   };
 }
 
-export function resolveEffectiveRate(
+export interface EffectiveRateResolution {
+  rate: number;
+  source: 'transaction_snapshot' | 'rate_history' | 'active_product_rate' | 'missing_historical_rate';
+  effectiveDate?: string;
+  rateMissingFlag: boolean;
+}
+
+/**
+ * Resolves the authoritative fuel selling rate without ever reconstructing historical sales
+ * from a mutable current selling rate:
+ * 1. Preserves stored transaction snapshot rate when present (> 0).
+ * 2. Otherwise looks up the latest FuelRateHistory record with effectiveDate <= businessDate.
+ * 3. For historical dates (businessDate < referenceTodayISO) with NO rate history, returns rate = 0
+ *    and rateMissingFlag = true so the transaction is flagged for authorized reconciliation.
+ * 4. Only allows active product.currentRate for today / active operational day when no history exists.
+ */
+export function resolveEffectiveRateDetailed(
   productCode: FuelProductCode,
   businessDate: string,
   rateHistory: FuelRateHistory[],
-  fallbackCurrentRate: number
-): number {
+  fallbackCurrentRate: number,
+  options?: { storedTransactionRate?: number; referenceTodayISO?: string }
+): EffectiveRateResolution {
+  if (
+    typeof options?.storedTransactionRate === 'number' &&
+    Number.isFinite(options.storedTransactionRate) &&
+    options.storedTransactionRate > 0
+  ) {
+    return {
+      rate: roundTo(options.storedTransactionRate, 2),
+      source: 'transaction_snapshot',
+      rateMissingFlag: false,
+    };
+  }
+
   const matching = rateHistory
     .filter((r) => r.productCode === productCode && String(r.effectiveDate ?? '') <= businessDate)
     .sort((a, b) => String(b.effectiveDate ?? '').localeCompare(String(a.effectiveDate ?? '')));
   if (matching.length > 0) {
-    return roundTo(matching[0].rate, 2);
+    return {
+      rate: roundTo(matching[0].rate, 2),
+      source: 'rate_history',
+      effectiveDate: matching[0].effectiveDate,
+      rateMissingFlag: false,
+    };
   }
-  return roundTo(fallbackCurrentRate, 2);
+
+  const todayISO = options?.referenceTodayISO || getTodayISO();
+  if (businessDate < todayISO) {
+    return {
+      rate: 0,
+      source: 'missing_historical_rate',
+      rateMissingFlag: true,
+    };
+  }
+
+  return {
+    rate: roundTo(fallbackCurrentRate, 2),
+    source: 'active_product_rate',
+    rateMissingFlag: false,
+  };
+}
+
+export function resolveEffectiveRate(
+  productCode: FuelProductCode,
+  businessDate: string,
+  rateHistory: FuelRateHistory[],
+  fallbackCurrentRate: number,
+  options?: { storedTransactionRate?: number; referenceTodayISO?: string }
+): number {
+  return resolveEffectiveRateDetailed(
+    productCode,
+    businessDate,
+    rateHistory,
+    fallbackCurrentRate,
+    options
+  ).rate;
 }
 
 // ---------------------------------------------------------------------------
@@ -293,7 +380,13 @@ export interface TankStockCalculationResult {
   tankCapacityLitres: number;
   openingBookStock: number;
   tankerReceiptsLitres: number;
+  /** Physical fuel dispensed reducing tank book stock (Gross dispensed unless testingReturnedToTank === true) */
   meterSalesLitres: number;
+  approvedGrossDispensedLitres: number;
+  approvedTestingLitres: number;
+  approvedNetSalesLitres: number;
+  /** Unapproved (draft/submitted) nozzle volume excluded from official book stock */
+  draftSalesExcludedLitres: number;
   approvedAdjustmentsLitres: number;
   closingBookStock: number;
   physicalDipLitres: number | null;
@@ -302,11 +395,26 @@ export interface TankStockCalculationResult {
   capacityExceeded: boolean;
 }
 
+function getTankReductionLitres(reading: RetailNozzleReading): number {
+  const net = Number.isFinite(reading.netLitres) ? reading.netLitres : 0;
+  const testing = Number.isFinite(reading.testingQty) ? reading.testingQty : 0;
+  if (reading.testingReturnedToTank === true) {
+    return net;
+  }
+  if (typeof reading.grossDispensedLitres === 'number' && Number.isFinite(reading.grossDispensedLitres)) {
+    return reading.grossDispensedLitres;
+  }
+  return roundTo(net + testing, 3);
+}
+
 /**
- * Authoritative Stock Formula (Section 6.1):
- * Closing Book Stock = Opening Book Stock + Tanker Receipts − Meter Sales ± Approved Adjustments
- * Stock Variance = Physical Dip Stock − Closing Book Stock
- * Note: Tank dip variance NEVER automatically alters book stock; only approved StockAdjustments do.
+ * Authoritative Stock Formula (Corrections 4, 13 & 14):
+ * - Opening Book Stock carries forward strictly from APPROVED prior receipts, APPROVED prior dispensed fuel,
+ *   and APPROVED prior stock adjustments. Draft/submitted entries NEVER alter official book stock.
+ * - Tank stock reduces by actual physical fuel dispensed (grossDispensedLitres, including testing),
+ *   unless reading.testingReturnedToTank === true is explicitly documented.
+ * - Tank capacity is read from station-configured tank.capacityLitres (never hardcoded to 20,000 L).
+ * - Stock Variance = Physical Dip Stock − Closing Book Stock (dip variance never auto-alters book stock).
  */
 export function calculateTankBookAndVariance(params: {
   tank: FuelTank;
@@ -329,21 +437,50 @@ export function calculateTankBookAndVariance(params: {
   const receiptsOnDate = receiptsUpToDate.filter((r) => r.businessDate === businessDate);
   const priorReceipts = receiptsUpToDate.filter((r) => r.businessDate < businessDate);
 
-  // Meter sales for this product (split across tanks of same product only if multiple tanks exist)
+  // ONLY APPROVED readings reduce official book stock (split across tanks of same product only if multiple tanks exist)
   const productCount = Math.max(1, params.totalTanksForProduct ?? 1);
-  const salesUpToDate = params.readings.filter(
+  const allProductReadingsUpToDate = params.readings.filter(
     (r) => r.productCode === tank.productCode && r.businessDate <= businessDate
   );
-  const priorSalesLitres = roundTo(
-    salesUpToDate
+  const approvedReadingsUpToDate = allProductReadingsUpToDate.filter(
+    (r) => r.status === 'approved' || r.locked === true
+  );
+  const unapprovedDayReadings = allProductReadingsUpToDate.filter(
+    (r) => r.businessDate === businessDate && r.status !== 'approved' && r.locked !== true
+  );
+
+  const priorDispensedLitres = roundTo(
+    approvedReadingsUpToDate
       .filter((r) => r.businessDate < businessDate)
-      .reduce((acc, r) => acc + (Number.isFinite(r.netLitres) ? r.netLitres : 0), 0) / productCount,
+      .reduce((acc, r) => acc + getTankReductionLitres(r), 0) / productCount,
     3
   );
-  const daySalesLitres = roundTo(
-    salesUpToDate
-      .filter((r) => r.businessDate === businessDate)
-      .reduce((acc, r) => acc + (Number.isFinite(r.netLitres) ? r.netLitres : 0), 0) / productCount,
+  const dayApprovedReadings = approvedReadingsUpToDate.filter((r) => r.businessDate === businessDate);
+  const dayDispensedLitres = roundTo(
+    dayApprovedReadings.reduce((acc, r) => acc + getTankReductionLitres(r), 0) / productCount,
+    3
+  );
+  const approvedGrossDispensedLitres = roundTo(
+    dayApprovedReadings.reduce(
+      (acc, r) =>
+        acc +
+        (typeof r.grossDispensedLitres === 'number' && Number.isFinite(r.grossDispensedLitres)
+          ? r.grossDispensedLitres
+          : roundTo((r.netLitres || 0) + (r.testingQty || 0), 3)),
+      0
+    ) / productCount,
+    3
+  );
+  const approvedTestingLitres = roundTo(
+    dayApprovedReadings.reduce((acc, r) => acc + (Number.isFinite(r.testingQty) ? r.testingQty : 0), 0) / productCount,
+    3
+  );
+  const approvedNetSalesLitres = roundTo(
+    dayApprovedReadings.reduce((acc, r) => acc + (Number.isFinite(r.netLitres) ? r.netLitres : 0), 0) / productCount,
+    3
+  );
+  const draftSalesExcludedLitres = roundTo(
+    unapprovedDayReadings.reduce((acc, r) => acc + getTankReductionLitres(r), 0) / productCount,
     3
   );
 
@@ -374,11 +511,11 @@ export function calculateTankBookAndVariance(params: {
   );
 
   const openingBookStock = roundTo(
-    tank.openingBookStock + priorReceiptsLitres - priorSalesLitres + priorAdjLitres,
+    tank.openingBookStock + priorReceiptsLitres - priorDispensedLitres + priorAdjLitres,
     3
   );
   const closingBookStock = roundTo(
-    openingBookStock + dayReceiptsLitres - daySalesLitres + dayAdjLitres,
+    openingBookStock + dayReceiptsLitres - dayDispensedLitres + dayAdjLitres,
     3
   );
 
@@ -387,7 +524,7 @@ export function calculateTankBookAndVariance(params: {
   const stockVarianceLitres =
     physicalDipLitres !== null ? roundTo(physicalDipLitres - closingBookStock, 3) : null;
 
-  // Abnormal variance threshold: > 0.75% of tank capacity or > 150 litres
+  // Abnormal variance threshold derived from station-configured tank capacity (> 0.75% of capacity or > 150 L)
   const varianceThreshold = Math.max(150, roundTo(tank.capacityLitres * 0.0075, 2));
   const abnormalVariance =
     stockVarianceLitres !== null && Math.abs(stockVarianceLitres) > varianceThreshold;
@@ -402,7 +539,11 @@ export function calculateTankBookAndVariance(params: {
     tankCapacityLitres: tank.capacityLitres,
     openingBookStock,
     tankerReceiptsLitres: dayReceiptsLitres,
-    meterSalesLitres: daySalesLitres,
+    meterSalesLitres: dayDispensedLitres,
+    approvedGrossDispensedLitres,
+    approvedTestingLitres,
+    approvedNetSalesLitres,
+    draftSalesExcludedLitres,
     approvedAdjustmentsLitres: dayAdjLitres,
     closingBookStock,
     physicalDipLitres,
@@ -538,6 +679,8 @@ export interface CollectionsBreakdown {
   cardTotal: number;
   otherTotal: number;
   creditReceivablesTotal: number;
+  /** Cash/non-fuel receipts recorded separately (mapped to Excel E41 / B40 Receipts) */
+  explicitReceiptsTotal: number;
   receivedCollectionsTotal: number; // cash + digital + other (excludes credit receivables)
   overallRecordedTotal: number; // cash + digital + other + credit
   pendingBankSettlementTotal: number;
@@ -548,15 +691,16 @@ export interface CollectionsBreakdown {
 }
 
 export function aggregateCollections(entries: CollectionEntry[]): CollectionsBreakdown {
-  let cashTotal = 0;
-  let digitalTotal = 0;
-  let paytmUpiTotal = 0;
-  let cardTotal = 0;
-  let otherTotal = 0;
-  let creditReceivablesTotal = 0;
-  let pendingBankSettlementTotal = 0;
-  let submittedBankSettlementTotal = 0;
-  let settledBankTotal = 0;
+  let cashPaise = 0;
+  let digitalPaise = 0;
+  let paytmUpiPaise = 0;
+  let cardPaise = 0;
+  let otherPaise = 0;
+  let creditReceivablesPaise = 0;
+  let explicitReceiptsPaise = 0;
+  let pendingBankSettlementPaise = 0;
+  let submittedBankSettlementPaise = 0;
+  let settledBankPaise = 0;
   let reversedCount = 0;
 
   const modeMap = new Map<string, CollectionModeSummary>();
@@ -568,7 +712,8 @@ export function aggregateCollections(entries: CollectionEntry[]): CollectionsBre
       continue;
     }
 
-    const amt = Number.isFinite(e.amount) ? roundTo(e.amount, 2) : 0;
+    const amt = Number.isFinite(e.amount) ? fromPaise(toPaise(e.amount)) : 0;
+    const amtPaise = toPaise(amt);
     const channel = resolvePaymentChannel(e);
     const key = e.paymentModeId || e.paymentModeName;
     const existing = modeMap.get(key) ?? {
@@ -583,54 +728,63 @@ export function aggregateCollections(entries: CollectionEntry[]): CollectionsBre
       submittedSettlementAmount: 0,
     };
 
-    existing.totalAmount = roundTo(existing.totalAmount + amt, 2);
+    existing.totalAmount = fromPaise(toPaise(existing.totalAmount) + amtPaise);
     existing.count += 1;
 
+    if (
+      e.collectionPurpose === 'receipt' ||
+      e.collectionPurpose === 'credit_recovery' ||
+      e.collectionPurpose === 'advance_return'
+    ) {
+      explicitReceiptsPaise += amtPaise;
+    }
+
     if (channel === 'cash') {
-      cashTotal += amt;
+      cashPaise += amtPaise;
     } else if (channel === 'upi' || channel === 'card_pos') {
-      digitalTotal += amt;
+      digitalPaise += amtPaise;
       if (channel === 'card_pos') {
-        cardTotal += amt;
+        cardPaise += amtPaise;
       } else {
-        paytmUpiTotal += amt;
+        paytmUpiPaise += amtPaise;
       }
       if (e.settlementStatus === 'settled') {
-        settledBankTotal += amt;
-        existing.settledAmount = roundTo(existing.settledAmount + amt, 2);
+        settledBankPaise += amtPaise;
+        existing.settledAmount = fromPaise(toPaise(existing.settledAmount) + amtPaise);
       } else if (e.settlementStatus === 'submitted') {
-        submittedBankSettlementTotal += amt;
-        existing.submittedSettlementAmount = roundTo(existing.submittedSettlementAmount + amt, 2);
+        submittedBankSettlementPaise += amtPaise;
+        existing.submittedSettlementAmount = fromPaise(toPaise(existing.submittedSettlementAmount) + amtPaise);
       } else if (e.settlementStatus === 'pending') {
-        pendingBankSettlementTotal += amt;
-        existing.pendingSettlementAmount = roundTo(existing.pendingSettlementAmount + amt, 2);
+        pendingBankSettlementPaise += amtPaise;
+        existing.pendingSettlementAmount = fromPaise(toPaise(existing.pendingSettlementAmount) + amtPaise);
       }
     } else if (channel === 'credit') {
-      creditReceivablesTotal += amt;
+      creditReceivablesPaise += amtPaise;
     } else {
-      otherTotal += amt;
+      otherPaise += amtPaise;
     }
 
     modeMap.set(key, existing);
   }
 
-  const rCash = roundTo(cashTotal, 2);
-  const rDigital = roundTo(digitalTotal, 2);
-  const rOther = roundTo(otherTotal, 2);
-  const rCredit = roundTo(creditReceivablesTotal, 2);
+  const rCash = fromPaise(cashPaise);
+  const rDigital = fromPaise(digitalPaise);
+  const rOther = fromPaise(otherPaise);
+  const rCredit = fromPaise(creditReceivablesPaise);
 
   return {
     cashTotal: rCash,
     digitalTotal: rDigital,
-    paytmUpiTotal: roundTo(paytmUpiTotal, 2),
-    cardTotal: roundTo(cardTotal, 2),
+    paytmUpiTotal: fromPaise(paytmUpiPaise),
+    cardTotal: fromPaise(cardPaise),
     otherTotal: rOther,
     creditReceivablesTotal: rCredit,
-    receivedCollectionsTotal: roundTo(rCash + rDigital + rOther, 2),
-    overallRecordedTotal: roundTo(rCash + rDigital + rOther + rCredit, 2),
-    pendingBankSettlementTotal: roundTo(pendingBankSettlementTotal, 2),
-    submittedBankSettlementTotal: roundTo(submittedBankSettlementTotal, 2),
-    settledBankTotal: roundTo(settledBankTotal, 2),
+    explicitReceiptsTotal: fromPaise(explicitReceiptsPaise),
+    receivedCollectionsTotal: fromPaise(cashPaise + digitalPaise + otherPaise),
+    overallRecordedTotal: fromPaise(cashPaise + digitalPaise + otherPaise + creditReceivablesPaise),
+    pendingBankSettlementTotal: fromPaise(pendingBankSettlementPaise),
+    submittedBankSettlementTotal: fromPaise(submittedBankSettlementPaise),
+    settledBankTotal: fromPaise(settledBankPaise),
     reversedCount,
     byMode: Array.from(modeMap.values()).sort((a, b) => b.totalAmount - a.totalAmount),
   };
@@ -727,6 +881,8 @@ export interface DenominationLineResult {
 export interface DenominationSummary {
   lines: DenominationLineResult[];
   totalNotesAndCoins: number;
+  notesAndCoinsSubtotal: number;
+  looseCoinsAmount: number;
   physicalCashTotal: number;
   expectedCash: number;
   pettyCashFloat: number;
@@ -741,36 +897,43 @@ export interface DenominationSummary {
 export function calculateCashDenominations(
   counts: DenominationCounts,
   expectedCash: number,
-  pettyCashFloat = DEFAULT_PETTY_CASH_FLOAT
+  pettyCashFloat = DEFAULT_PETTY_CASH_FLOAT,
+  explicitLooseCoinsAmount?: number
 ): DenominationSummary {
-  let physicalCashTotal = 0;
+  let notesPaise = 0;
   let totalNotesAndCoins = 0;
 
   const lines: DenominationLineResult[] = DENOMINATION_SPEC.map((spec) => {
     const rawQty = Number(counts[spec.key] ?? 0);
     const quantity = Number.isFinite(rawQty) && rawQty > 0 ? Math.floor(rawQty) : 0;
-    const total = roundTo(quantity * spec.value, 2);
-    physicalCashTotal += total;
+    const linePaise = quantity * spec.value * 100;
+    notesPaise += linePaise;
     totalNotesAndCoins += quantity;
     return {
       key: spec.key,
       label: spec.label,
       value: spec.value,
       quantity,
-      total,
+      total: fromPaise(linePaise),
     };
   });
 
-  const roundedPhysical = roundTo(physicalCashTotal, 2);
-  const roundedExpected = roundTo(Number.isFinite(expectedCash) ? expectedCash : 0, 2);
-  const difference = roundTo(roundedPhysical - roundedExpected, 2);
+  const rawLoose = Number(explicitLooseCoinsAmount ?? counts.looseCoinsAmount ?? 0);
+  const looseCoinsPaise = Number.isFinite(rawLoose) && rawLoose > 0 ? toPaise(rawLoose) : 0;
+  const physicalPaise = notesPaise + looseCoinsPaise;
+  const expectedPaise = toPaise(Number.isFinite(expectedCash) ? expectedCash : 0);
+  const diffPaise = physicalPaise - expectedPaise;
+
+  const roundedPhysical = fromPaise(physicalPaise);
+  const roundedExpected = fromPaise(expectedPaise);
+  const difference = fromPaise(diffPaise);
 
   let statusLabel: 'Matched' | 'Excess Cash' | 'Short Cash' = 'Matched';
   let reconciliationDisplayLabel: DenominationSummary['reconciliationDisplayLabel'] = 'Matched';
-  if (difference > 0.009) {
+  if (diffPaise > 0) {
     statusLabel = 'Excess Cash';
     reconciliationDisplayLabel = 'Cash Reconciliation Difference (Excess Cash)';
-  } else if (difference < -0.009) {
+  } else if (diffPaise < 0) {
     statusLabel = 'Short Cash';
     reconciliationDisplayLabel = 'Cash Reconciliation Difference (Short Cash)';
   }
@@ -778,9 +941,11 @@ export function calculateCashDenominations(
   return {
     lines,
     totalNotesAndCoins,
+    notesAndCoinsSubtotal: fromPaise(notesPaise),
+    looseCoinsAmount: fromPaise(looseCoinsPaise),
     physicalCashTotal: roundedPhysical,
     expectedCash: roundedExpected,
-    pettyCashFloat: roundTo(Math.max(0, pettyCashFloat), 2),
+    pettyCashFloat: fromPaise(toPaise(Math.max(0, pettyCashFloat))),
     difference,
     statusLabel,
     reconciliationDisplayLabel,
@@ -788,11 +953,12 @@ export function calculateCashDenominations(
 }
 
 // ---------------------------------------------------------------------------
-// 6. Expenses Aggregation with Custody Source Separation
+// 6. Expenses Aggregation with Custody Source & Advances Separation
 // ---------------------------------------------------------------------------
 export interface ExpensesBreakdown {
   totalExpenses: number;
-  cashExpenses: number; // Cash Drawer deductions ONLY (excludes Petty Cash float deductions!)
+  cashExpenses: number; // Cash Drawer deductions ONLY (excludes Petty Cash float & Advances!)
+  advancesTotal: number; // Staff/party advances (Excel B32; separated so never double-subtracted)
   pettyCashExpenses: number;
   bankExpenses: number;
   digitalExpenses: number;
@@ -802,14 +968,15 @@ export interface ExpensesBreakdown {
 }
 
 export function aggregateExpenses(expenses: ExpenseEntry[]): ExpensesBreakdown {
-  let totalExpenses = 0;
-  let cashExpenses = 0;
-  let pettyCashExpenses = 0;
-  let bankExpenses = 0;
-  let digitalExpenses = 0;
-  let creditExpenses = 0;
+  let totalExpensesPaise = 0;
+  let cashExpensesPaise = 0;
+  let advancesPaise = 0;
+  let pettyCashExpensesPaise = 0;
+  let bankExpensesPaise = 0;
+  let digitalExpensesPaise = 0;
+  let creditExpensesPaise = 0;
   let reversedCount = 0;
-  const catMap = new Map<string, { categoryName: string; amount: number; count: number }>();
+  const catMap = new Map<string, { categoryName: string; amountPaise: number; count: number }>();
 
   for (const e of expenses) {
     if (e.status === 'reversed' || e.status === 'cancelled') {
@@ -817,39 +984,50 @@ export function aggregateExpenses(expenses: ExpenseEntry[]): ExpensesBreakdown {
       continue;
     }
 
-    const amt = Number.isFinite(e.amount) ? roundTo(e.amount, 2) : 0;
-    totalExpenses += amt;
+    const amtPaise = toPaise(Number.isFinite(e.amount) ? e.amount : 0);
+    const isAdv =
+      e.isAdvance === true ||
+      (e.categoryName || '').trim().toLowerCase() === 'advance' ||
+      (e.categoryName || '').trim().toLowerCase() === 'advances' ||
+      (e.categoryName || '').trim().toLowerCase() === 'staff advance';
 
-    if (e.custodySource === 'petty_cash') {
-      pettyCashExpenses += amt;
-    } else if (e.custodySource === 'bank') {
-      bankExpenses += amt;
-    } else if (e.custodySource === 'digital') {
-      digitalExpenses += amt;
-    } else if (e.custodySource === 'cash_drawer') {
-      cashExpenses += amt;
+    if (isAdv) {
+      advancesPaise += amtPaise;
     } else {
-      // Backward compatibility for historical expenses without explicit custodySource
-      if (e.modeCategory === 'cash') cashExpenses += amt;
-      else if (e.modeCategory === 'digital') digitalExpenses += amt;
-      else creditExpenses += amt;
+      totalExpensesPaise += amtPaise;
+      if (e.custodySource === 'petty_cash') {
+        pettyCashExpensesPaise += amtPaise;
+      } else if (e.custodySource === 'bank') {
+        bankExpensesPaise += amtPaise;
+      } else if (e.custodySource === 'digital') {
+        digitalExpensesPaise += amtPaise;
+      } else if (e.custodySource === 'cash_drawer') {
+        cashExpensesPaise += amtPaise;
+      } else {
+        if (e.modeCategory === 'cash') cashExpensesPaise += amtPaise;
+        else if (e.modeCategory === 'digital') digitalExpensesPaise += amtPaise;
+        else creditExpensesPaise += amtPaise;
+      }
     }
 
-    const existing = catMap.get(e.categoryName) ?? { categoryName: e.categoryName, amount: 0, count: 0 };
-    existing.amount = roundTo(existing.amount + amt, 2);
+    const existing = catMap.get(e.categoryName) ?? { categoryName: e.categoryName, amountPaise: 0, count: 0 };
+    existing.amountPaise += amtPaise;
     existing.count += 1;
     catMap.set(e.categoryName, existing);
   }
 
   return {
-    totalExpenses: roundTo(totalExpenses, 2),
-    cashExpenses: roundTo(cashExpenses, 2),
-    pettyCashExpenses: roundTo(pettyCashExpenses, 2),
-    bankExpenses: roundTo(bankExpenses, 2),
-    digitalExpenses: roundTo(digitalExpenses, 2),
-    creditExpenses: roundTo(creditExpenses, 2),
+    totalExpenses: fromPaise(totalExpensesPaise),
+    cashExpenses: fromPaise(cashExpensesPaise),
+    advancesTotal: fromPaise(advancesPaise),
+    pettyCashExpenses: fromPaise(pettyCashExpensesPaise),
+    bankExpenses: fromPaise(bankExpensesPaise),
+    digitalExpenses: fromPaise(digitalExpensesPaise),
+    creditExpenses: fromPaise(creditExpensesPaise),
     reversedCount,
-    byCategory: Array.from(catMap.values()).sort((a, b) => b.amount - a.amount),
+    byCategory: Array.from(catMap.values())
+      .map((c) => ({ categoryName: c.categoryName, amount: fromPaise(c.amountPaise), count: c.count }))
+      .sort((a, b) => b.amount - a.amount),
   };
 }
 
@@ -867,6 +1045,7 @@ export interface LubricantSkuLedger {
   salesQty: number;
   approvedWriteOffsQty: number;
   approvedAdjustmentsQty: number;
+  draftQtyExcluded: number;
   closingStock: number;
   salesAmount: number;
   cashSalesAmount: number;
@@ -875,6 +1054,7 @@ export interface LubricantSkuLedger {
 
 export interface LubricantsDaySummary {
   totalSalesAmount: number;
+  draftSalesAmountExcluded: number;
   lubesCashAmount: number; // Strictly separated from Retail cash custody
   lubesDigitalAmount: number;
   lubesCreditAmount: number;
@@ -884,8 +1064,9 @@ export interface LubricantsDaySummary {
 }
 
 /**
- * Authoritative Lubricants Formula (Section 12.2):
- * Closing Stock = Opening Stock + Purchases − Sales − Approved Write-offs ± Approved Adjustments
+ * Authoritative Lubricants Formula (Corrections 11 & 14):
+ * Closing Stock = Opening Stock + Approved Purchases − Approved Sales − Approved Write-offs ± Approved Adjustments
+ * Draft and unapproved records NEVER alter official closing stock or official lubricant revenue.
  */
 export function calculateLubricantsSummary(params: {
   products: LubricantProduct[];
@@ -904,6 +1085,9 @@ export function calculateLubricantsSummary(params: {
     ? params.twoTReadings.filter((r) => r.businessDate === targetDate)
     : params.twoTReadings;
 
+  const isApproved = (rec: { status?: string; locked?: boolean }) =>
+    rec.status === 'approved' || rec.locked === true;
+
   const skuLedgers: LubricantSkuLedger[] = params.products.map((prod) => {
     const pTx = relevantTx.filter((t) => t.productId === prod.id);
     const pDayTx = dayTx.filter((t) => t.productId === prod.id);
@@ -911,24 +1095,29 @@ export function calculateLubricantsSummary(params: {
     let salesQty = 0;
     let approvedWriteOffsQty = 0;
     let approvedAdjustmentsQty = 0;
+    let draftQtyExcluded = 0;
 
     for (const tx of pTx) {
       const q = Number.isFinite(tx.quantity) ? tx.quantity : 0;
+      if (!isApproved(tx)) {
+        draftQtyExcluded += q;
+        continue;
+      }
       if (tx.entryType === 'purchase') purchasesQty += q;
       else if (tx.entryType === 'sale') salesQty += q;
-      else if (tx.entryType === 'write_off' && tx.status === 'approved') approvedWriteOffsQty += q;
-      else if (tx.entryType === 'adjustment' && tx.status === 'approved') approvedAdjustmentsQty += q;
+      else if (tx.entryType === 'write_off') approvedWriteOffsQty += q;
+      else if (tx.entryType === 'adjustment') approvedAdjustmentsQty += q;
     }
 
-    let salesAmount = 0;
-    let cashSalesAmount = 0;
-    let nonCashSalesAmount = 0;
+    let salesPaise = 0;
+    let cashSalesPaise = 0;
+    let nonCashSalesPaise = 0;
     for (const tx of pDayTx) {
-      if (tx.entryType !== 'sale') continue;
-      const amt = roundTo(tx.totalAmount, 2);
-      salesAmount += amt;
-      if (tx.paymentChannel === 'cash') cashSalesAmount += amt;
-      else nonCashSalesAmount += amt;
+      if (tx.entryType !== 'sale' || !isApproved(tx)) continue;
+      const p = toPaise(tx.totalAmount);
+      salesPaise += p;
+      if (tx.paymentChannel === 'cash') cashSalesPaise += p;
+      else nonCashSalesPaise += p;
     }
 
     const closingStock = roundTo(
@@ -947,61 +1136,123 @@ export function calculateLubricantsSummary(params: {
       salesQty: roundTo(salesQty, 3),
       approvedWriteOffsQty: roundTo(approvedWriteOffsQty, 3),
       approvedAdjustmentsQty: roundTo(approvedAdjustmentsQty, 3),
+      draftQtyExcluded: roundTo(draftQtyExcluded, 3),
       closingStock,
-      salesAmount: roundTo(salesAmount, 2),
-      cashSalesAmount: roundTo(cashSalesAmount, 2),
-      nonCashSalesAmount: roundTo(nonCashSalesAmount, 2),
+      salesAmount: fromPaise(salesPaise),
+      cashSalesAmount: fromPaise(cashSalesPaise),
+      nonCashSalesAmount: fromPaise(nonCashSalesPaise),
     };
   });
 
-  let lubesCash = 0;
-  let lubesDigital = 0;
-  let lubesCredit = 0;
+  let lubesCashPaise = 0;
+  let lubesDigitalPaise = 0;
+  let lubesCreditPaise = 0;
+  let draftSalesPaise = 0;
   for (const tx of dayTx) {
     if (tx.entryType !== 'sale') continue;
-    const amt = roundTo(tx.totalAmount, 2);
-    if (tx.paymentChannel === 'cash') lubesCash += amt;
-    else if (tx.paymentChannel === 'credit') lubesCredit += amt;
-    else if (tx.paymentChannel === 'upi' || tx.paymentChannel === 'card_pos') lubesDigital += amt;
+    const p = toPaise(tx.totalAmount);
+    if (!isApproved(tx)) {
+      draftSalesPaise += p;
+      continue;
+    }
+    if (tx.paymentChannel === 'cash') lubesCashPaise += p;
+    else if (tx.paymentChannel === 'credit') lubesCreditPaise += p;
+    else if (tx.paymentChannel === 'upi' || tx.paymentChannel === 'card_pos') lubesDigitalPaise += p;
   }
 
-  let twoTSales = 0;
-  let twoTCash = 0;
+  let twoTSalesPaise = 0;
+  let twoTCashPaise = 0;
   for (const r of day2T) {
-    const amt = roundTo(r.salesAmount, 2);
-    twoTSales += amt;
-    if (r.paymentChannel === 'cash') twoTCash += amt;
-    else if (r.paymentChannel === 'credit') lubesCredit += amt;
-    else lubesDigital += amt;
+    const p = toPaise(r.salesAmount);
+    if (!isApproved(r)) {
+      draftSalesPaise += p;
+      continue;
+    }
+    twoTSalesPaise += p;
+    if (r.paymentChannel === 'cash') twoTCashPaise += p;
+    else if (r.paymentChannel === 'credit') lubesCreditPaise += p;
+    else lubesDigitalPaise += p;
   }
 
-  const totalLubesCash = roundTo(lubesCash + twoTCash, 2);
-  const totalSales = roundTo(totalLubesCash + lubesDigital + lubesCredit, 2);
+  const totalLubesCashPaise = lubesCashPaise + twoTCashPaise;
+  const totalSalesPaise = totalLubesCashPaise + lubesDigitalPaise + lubesCreditPaise;
 
   return {
-    totalSalesAmount: totalSales,
-    lubesCashAmount: totalLubesCash,
-    lubesDigitalAmount: roundTo(lubesDigital, 2),
-    lubesCreditAmount: roundTo(lubesCredit, 2),
-    twoTMachineSalesAmount: roundTo(twoTSales, 2),
-    twoTMachineCashAmount: roundTo(twoTCash, 2),
+    totalSalesAmount: fromPaise(totalSalesPaise),
+    draftSalesAmountExcluded: fromPaise(draftSalesPaise),
+    lubesCashAmount: fromPaise(totalLubesCashPaise),
+    lubesDigitalAmount: fromPaise(lubesDigitalPaise),
+    lubesCreditAmount: fromPaise(lubesCreditPaise),
+    twoTMachineSalesAmount: fromPaise(twoTSalesPaise),
+    twoTMachineCashAmount: fromPaise(twoTCashPaise),
     skuLedgers,
   };
 }
 
 // ---------------------------------------------------------------------------
-// 8. Authoritative Daily Financial Reconciliation Service (Section 11)
+// 7B. Petty Cash Movement & Replenishment Ledger (Correction 15)
+// ---------------------------------------------------------------------------
+export interface PettyCashLedgerSummary {
+  openingFloat: number;
+  approvedReplenishments: number;
+  pettyCashExpenses: number;
+  approvedReturnsToDrawer: number;
+  approvedAdjustments: number;
+  closingBalance: number;
+}
+
+/**
+ * Closing Petty Cash = Opening Float + Approved Replenishments − Petty Cash Expenses − Approved Returns ± Approved Adjustments
+ */
+export function calculatePettyCashLedger(params: {
+  openingFloat: number;
+  pettyCashExpenses: number;
+  movements?: PettyCashMovement[];
+  businessDate?: string;
+}): PettyCashLedgerSummary {
+  const openPaise = toPaise(Math.max(0, params.openingFloat));
+  const expPaise = toPaise(Math.max(0, params.pettyCashExpenses));
+  let replPaise = 0;
+  let returnPaise = 0;
+  let adjPaise = 0;
+
+  for (const m of params.movements || []) {
+    if (m.status !== 'approved') continue;
+    if (params.businessDate && m.businessDate > params.businessDate) continue;
+    const p = toPaise(Math.abs(Number.isFinite(m.amount) ? m.amount : 0));
+    if (m.movementType === 'replenishment') replPaise += p;
+    else if (m.movementType === 'return_to_drawer') returnPaise += p;
+    else if (m.movementType === 'adjustment') adjPaise += toPaise(m.amount);
+  }
+
+  const closingPaise = openPaise + replPaise - expPaise - returnPaise + adjPaise;
+  return {
+    openingFloat: fromPaise(openPaise),
+    approvedReplenishments: fromPaise(replPaise),
+    pettyCashExpenses: fromPaise(expPaise),
+    approvedReturnsToDrawer: fromPaise(returnPaise),
+    approvedAdjustments: fromPaise(adjPaise),
+    closingBalance: fromPaise(closingPaise),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 8. Authoritative Daily Financial Reconciliation Service (Excel E42 Aligned)
 // ---------------------------------------------------------------------------
 export interface CustodyBalances {
-  cashDrawerExpected: number; // Retail Cash Collections - Cash Drawer Expenses (excludes Petty Cash & Lubes Cash)
+  cashDrawerExpected: number;
   pettyCashFloatOpening: number;
+  pettyCashReplenishments: number;
+  pettyCashReturnsToDrawer: number;
   pettyCashExpenses: number;
-  pettyCashFloatRemaining: number; // pettyCashFloatOpening - pettyCashExpenses
+  pettyCashFloatRemaining: number;
   lubricantsCashSeparate: number; // Strictly separate from Retail cash drawer
   digitalUpiCollections: number;
   cardPosCollections: number;
   creditSalesIssued: number;
   creditCollectionsReceived: number;
+  receiptsTotal: number;
+  advancesTotal: number;
 }
 
 export interface ConsolidatedDailySummary {
@@ -1009,14 +1260,32 @@ export interface ConsolidatedDailySummary {
   retail: RetailTotals;
   collections: CollectionsBreakdown;
   expenses: ExpensesBreakdown;
+  pettyCashLedger: PettyCashLedgerSummary;
   lubricantsCash: number;
   lubricantsSales: number;
   creditCollectionsReceived: number;
+  receiptsTotal: number;
+  advancesTotal: number;
   custody: CustodyBalances;
-  expectedCashInHand: number; // Cash Drawer Expected = retailCash - cashDrawerExpenses
+  /**
+   * Authoritative Workbook E42 Expected Cash:
+   * Expected Cash = Fuel Sales + Receipts − Digital Collections (UPI + Card/POS) − Advances − Credit Sales − Cash Drawer Expenses
+   * (Falls back to Cash Collections − Cash Drawer Expenses only when Fuel Sales = 0 on a cash-only day.)
+   */
+  expectedCashInHand: number;
+  expectedCashFormulaBreakdown: {
+    fuelSales: number;
+    receipts: number;
+    digitalCollections: number;
+    advances: number;
+    creditSales: number;
+    cashExpenses: number;
+    manualCashCollectionsRecorded: number;
+    formulaUsed: 'workbook_e42' | 'cash_collections_fallback';
+  };
   actualPhysicalCash: number;
   hasDenominationRecord: boolean;
-  cashDifference: number; // actualPhysicalCash - expectedCashInHand
+  cashDifference: number; // actualPhysicalCash - expectedCashInHand (Excel E43 = F38 - E42)
   cashDifferenceLabel:
     | 'Matched'
     | 'Cash Reconciliation Difference (Short Cash)'
@@ -1028,6 +1297,7 @@ export interface ConsolidatedDailySummary {
   shiftCount: number;
   unapprovedShiftCount: number;
   unsettledDigitalCount: number;
+  approvedExceptionNote?: string;
   isHistoricalAnomalyDate: boolean;
 }
 
@@ -1042,14 +1312,20 @@ export function buildDailySummary(params: {
   creditLedger?: CreditLedgerEntry[];
   lubricantTransactions?: LubricantTransaction[];
   lubricant2TReadings?: Lubricant2TMeterReading[];
+  pettyCashMovements?: PettyCashMovement[];
   pettyCashFloat?: number;
+  approvedHistoricalExceptions?: HistoricalExceptionRecord[];
 }): ConsolidatedDailySummary {
   const retail = aggregateRetailReadings(params.readings);
   const collections = aggregateCollections(params.collections);
   const expenses = aggregateExpenses(params.expenses);
 
-  const pettyCashOpening = roundTo(params.pettyCashFloat ?? DEFAULT_PETTY_CASH_FLOAT, 2);
-  const pettyCashRemaining = roundTo(pettyCashOpening - expenses.pettyCashExpenses, 2);
+  const pettyCashLedger = calculatePettyCashLedger({
+    openingFloat: params.pettyCashFloat ?? DEFAULT_PETTY_CASH_FLOAT,
+    pettyCashExpenses: expenses.pettyCashExpenses,
+    movements: params.pettyCashMovements,
+    businessDate: params.businessDate,
+  });
 
   // Separate Lubricants cash calculation (never merged silently into Retail cash custody)
   const lubesSummary = calculateLubricantsSummary({
@@ -1059,33 +1335,61 @@ export function buildDailySummary(params: {
     businessDate: params.businessDate,
   });
 
-  const creditCollectionsReceived = roundTo(
-    (params.creditLedger || [])
-      .filter(
-        (e) =>
-          e.businessDate === params.businessDate &&
-          e.entryType === 'credit_collection' &&
-          e.status !== 'reversed'
-      )
-      .reduce((acc, e) => acc + (Number.isFinite(e.amount) ? e.amount : 0), 0),
-    2
+  const dayCreditLedger = (params.creditLedger || []).filter(
+    (e) => e.businessDate === params.businessDate && e.status !== 'reversed'
   );
+  const creditCollectionsPaise = dayCreditLedger
+    .filter((e) => e.entryType === 'credit_collection')
+    .reduce((acc, e) => acc + toPaise(e.amount), 0);
+  const creditCollectionsReceived = fromPaise(creditCollectionsPaise);
 
-  // Expected Retail Cash Drawer = Retail Cash Collections minus Cash Drawer Expenses
-  // Petty Cash Float (₹5,000) and Lubricants Cash are displayed & tracked separately!
-  const expectedCashInHand = roundTo(collections.cashTotal - expenses.cashExpenses, 2);
+  const creditLedgerSalesPaise = dayCreditLedger
+    .filter((e) => e.entryType === 'credit_sale')
+    .reduce((acc, e) => acc + toPaise(e.amount), 0);
+
+  // Authoritative credit sales: use creditLedger sales if posted for the day, else credit collection entries (no double subtraction)
+  const creditSalesPaise =
+    creditLedgerSalesPaise > 0
+      ? creditLedgerSalesPaise
+      : toPaise(collections.creditReceivablesTotal);
+  const creditSalesEffective = fromPaise(creditSalesPaise);
+
+  // Receipts (Excel E41 / B40): credit recoveries + explicit cash receipts (avoiding double counting)
+  const receiptsPaise =
+    creditCollectionsPaise > 0
+      ? creditCollectionsPaise
+      : toPaise(collections.explicitReceiptsTotal);
+  const receiptsTotal = fromPaise(receiptsPaise);
+
+  const advancesPaise = toPaise(expenses.advancesTotal);
+  const advancesTotal = fromPaise(advancesPaise);
+  const digitalPaise = toPaise(collections.digitalTotal);
+  const cashExpensesPaise = toPaise(expenses.cashExpenses);
+  const fuelSalesPaise = toPaise(retail.totalAmount);
+
+  // Authoritative Workbook E42 Formula:
+  // Expected Cash = Fuel Sales + Receipts − Digital Collections − Advances − Credit Sales − Cash Expenses
+  // (Only fall back to Cash Collections − Cash Expenses when no fuel nozzle sales exist on the day.)
+  const useWorkbookFormula = fuelSalesPaise > 0;
+  const expectedCashPaise = useWorkbookFormula
+    ? fuelSalesPaise + receiptsPaise - digitalPaise - advancesPaise - creditSalesPaise - cashExpensesPaise
+    : toPaise(collections.cashTotal) - cashExpensesPaise;
+  const expectedCashInHand = fromPaise(expectedCashPaise);
+
   const hasDenominationRecord = params.denomination !== null;
-  const actualPhysicalCash = params.denomination ? roundTo(params.denomination.physicalCashTotal, 2) : 0;
-  const cashDifference = hasDenominationRecord
-    ? roundTo(actualPhysicalCash - expectedCashInHand, 2)
-    : 0;
-  const salesVsAccountedDifference = roundTo(retail.totalAmount - collections.overallRecordedTotal, 2);
+  const actualPhysicalPaise = params.denomination ? toPaise(params.denomination.physicalCashTotal) : 0;
+  const actualPhysicalCash = fromPaise(actualPhysicalPaise);
+  const cashDiffPaise = hasDenominationRecord ? actualPhysicalPaise - expectedCashPaise : 0;
+  const cashDifference = fromPaise(cashDiffPaise);
+  const salesVsAccountedDifference = fromPaise(
+    fuelSalesPaise - toPaise(collections.overallRecordedTotal)
+  );
 
   let cashDifferenceLabel: ConsolidatedDailySummary['cashDifferenceLabel'] = 'Pending Cash Count';
   if (hasDenominationRecord) {
-    if (cashDifference < -0.009) {
+    if (cashDiffPaise < 0) {
       cashDifferenceLabel = 'Cash Reconciliation Difference (Short Cash)';
-    } else if (cashDifference > 0.009) {
+    } else if (cashDiffPaise > 0) {
       cashDifferenceLabel = 'Cash Reconciliation Difference (Excess Cash)';
     } else {
       cashDifferenceLabel = 'Matched';
@@ -1102,7 +1406,7 @@ export function buildDailySummary(params: {
   if (hasAnyRecords) {
     if (!hasDenominationRecord && expectedCashInHand > 0) {
       reconciliationLabel = 'Pending Cash Count';
-    } else if (Math.abs(cashDifference) < 0.01 && Math.abs(salesVsAccountedDifference) < 0.01) {
+    } else if (Math.abs(cashDiffPaise) === 0) {
       reconciliationLabel = 'Matched';
     } else {
       reconciliationLabel = 'Variance';
@@ -1119,8 +1423,8 @@ export function buildDailySummary(params: {
       c.settlementStatus !== 'reversed'
   ).length;
 
-  const isHistoricalAnomalyDate = (HISTORICAL_CASH_DIFF_ANOMALY_DATES as readonly string[]).includes(
-    params.businessDate
+  const matchedException = (params.approvedHistoricalExceptions || []).find(
+    (ex) => ex.businessDate === params.businessDate && ex.category === 'cash_diff'
   );
 
   return {
@@ -1128,21 +1432,38 @@ export function buildDailySummary(params: {
     retail,
     collections,
     expenses,
+    pettyCashLedger,
     lubricantsCash: lubesSummary.lubesCashAmount,
     lubricantsSales: lubesSummary.totalSalesAmount,
     creditCollectionsReceived,
+    receiptsTotal,
+    advancesTotal,
     custody: {
       cashDrawerExpected: expectedCashInHand,
-      pettyCashFloatOpening: pettyCashOpening,
-      pettyCashExpenses: expenses.pettyCashExpenses,
-      pettyCashFloatRemaining: pettyCashRemaining,
+      pettyCashFloatOpening: pettyCashLedger.openingFloat,
+      pettyCashReplenishments: pettyCashLedger.approvedReplenishments,
+      pettyCashReturnsToDrawer: pettyCashLedger.approvedReturnsToDrawer,
+      pettyCashExpenses: pettyCashLedger.pettyCashExpenses,
+      pettyCashFloatRemaining: pettyCashLedger.closingBalance,
       lubricantsCashSeparate: lubesSummary.lubesCashAmount,
       digitalUpiCollections: collections.paytmUpiTotal,
       cardPosCollections: collections.cardTotal,
-      creditSalesIssued: collections.creditReceivablesTotal,
+      creditSalesIssued: creditSalesEffective,
       creditCollectionsReceived,
+      receiptsTotal,
+      advancesTotal,
     },
     expectedCashInHand,
+    expectedCashFormulaBreakdown: {
+      fuelSales: retail.totalAmount,
+      receipts: receiptsTotal,
+      digitalCollections: collections.digitalTotal,
+      advances: advancesTotal,
+      creditSales: creditSalesEffective,
+      cashExpenses: expenses.cashExpenses,
+      manualCashCollectionsRecorded: collections.cashTotal,
+      formulaUsed: useWorkbookFormula ? 'workbook_e42' : 'cash_collections_fallback',
+    },
     actualPhysicalCash,
     hasDenominationRecord,
     cashDifference,
@@ -1153,7 +1474,8 @@ export function buildDailySummary(params: {
     shiftCount: params.transactions.length,
     unapprovedShiftCount,
     unsettledDigitalCount,
-    isHistoricalAnomalyDate,
+    approvedExceptionNote: matchedException?.note,
+    isHistoricalAnomalyDate: Boolean(matchedException),
   };
 }
 
@@ -1192,7 +1514,7 @@ export interface DayWiseReportRow {
   actualCash: number;
   cashDifference: number;
   closingStatus: 'open' | 'submitted' | 'closed' | 'verified';
-  completeness: 'complete' | 'incomplete' | 'missing';
+  completeness: 'complete' | 'incomplete' | 'missing' | 'non_operating';
   missingNotes: string[];
   hasDraftRecords: boolean;
   hasUnapprovedRecords: boolean;
@@ -1205,6 +1527,8 @@ export interface PeriodAuditReport {
   endDate: string;
   totalCalendarDays: number;
   operatingDays: number;
+  nonOperatingDays: number;
+  nonOperatingDates: string[];
   completeOperatingDays: number;
   missingDates: string[];
   incompleteDates: string[];
@@ -1254,13 +1578,19 @@ export function buildPeriodAuditReport(params: {
   expenses: ExpenseEntry[];
   denominations: CashDenomination[];
   closings: DailyClosing[];
+  creditLedger?: CreditLedgerEntry[];
   tankDips?: TankDip[];
   lubricantTransactions?: LubricantTransaction[];
   lubricant2TReadings?: Lubricant2TMeterReading[];
+  pettyCashMovements?: PettyCashMovement[];
+  nonOperatingDates?: string[];
+  approvedHistoricalExceptions?: HistoricalExceptionRecord[];
 }): PeriodAuditReport {
   const allDates = enumerateDatesInRange(params.startDate, params.endDate);
+  const nonOperatingSet = new Set(params.nonOperatingDates || []);
   const dayRows: DayWiseReportRow[] = [];
   const missingDates: string[] = [];
+  const nonOperatingDatesFound: string[] = [];
   const incompleteDates: string[] = [];
   const incompleteReasonsByDate: Record<string, string[]> = {};
   const cashDiffAnomalies: CashDiffAnomalyItem[] = [];
@@ -1286,6 +1616,7 @@ export function buildPeriodAuditReport(params: {
   };
 
   let operatingDays = 0;
+  let nonOperatingDays = 0;
   let completeOperatingDays = 0;
   let hasDraftRecords = false;
   let hasSubmittedUnapprovedRecords = false;
@@ -1310,8 +1641,11 @@ export function buildPeriodAuditReport(params: {
       expenses: dayExpenses,
       denomination: dayDenom,
       closing: dayClosing,
+      creditLedger: params.creditLedger,
       lubricantTransactions: params.lubricantTransactions,
       lubricant2TReadings: params.lubricant2TReadings,
+      pettyCashMovements: params.pettyCashMovements,
+      approvedHistoricalExceptions: params.approvedHistoricalExceptions,
     });
 
     const hasAnyActivity =
@@ -1337,12 +1671,19 @@ export function buildPeriodAuditReport(params: {
     const dayHasStockVariance = dayDips.some((d) => Math.abs(d.stockVarianceLitres) > 0.01);
 
     const missingNotes: string[] = [];
-    let completeness: 'complete' | 'incomplete' | 'missing' = 'complete';
+    let completeness: 'complete' | 'incomplete' | 'missing' | 'non_operating' = 'complete';
 
     if (!hasAnyActivity) {
-      completeness = 'missing';
-      missingDates.push(date);
-      missingNotes.push('No operating records saved');
+      if (nonOperatingSet.has(date)) {
+        completeness = 'non_operating';
+        nonOperatingDays += 1;
+        nonOperatingDatesFound.push(date);
+        missingNotes.push('Configured non-operating day (holiday / planned closure)');
+      } else {
+        completeness = 'missing';
+        missingDates.push(date);
+        missingNotes.push('Missing business records (no operational data saved)');
+      }
     } else {
       operatingDays += 1;
       if (dayHasDraft) hasDraftRecords = true;
@@ -1379,27 +1720,32 @@ export function buildPeriodAuditReport(params: {
         hasUnresolvedVariances = true;
       }
 
-      // Highlight Cash Diff anomalies (especially 11-12-2026, 20-12-2026, 21-12-2026) without altering data
+      // Highlight actual Cash Diff variances (and annotate any date in the station's approved historical exception register)
       if (
         (summary.hasDenominationRecord && Math.abs(summary.cashDifference) >= 0.01) ||
-        summary.isHistoricalAnomalyDate
+        (dayClosing && Math.abs(dayClosing.cashDifference) >= 0.01)
       ) {
-        if (Math.abs(summary.cashDifference) >= 0.01 || (dayClosing && Math.abs(dayClosing.cashDifference) >= 0.01)) {
-          const diffVal = summary.hasDenominationRecord
-            ? summary.cashDifference
-            : (dayClosing?.cashDifference ?? 0);
-          cashDiffAnomalies.push({
-            businessDate: date,
-            expectedCash: summary.expectedCashInHand,
-            actualCash: summary.hasDenominationRecord ? summary.actualPhysicalCash : (dayClosing?.actualCash ?? 0),
-            cashDifference: diffVal,
-            differenceType: diffVal < 0 ? 'Short Cash' : 'Excess Cash',
-            classification: summary.isHistoricalAnomalyDate ? 'historical_flagged' : 'new_operational',
-            cashCollections: summary.collections.cashTotal,
-            cashExpenses: summary.expenses.cashExpenses,
-            sourceDetails: `Cash Collections ${summary.collections.cashTotal.toFixed(2)} − Cash Drawer Expenses ${summary.expenses.cashExpenses.toFixed(2)} = Expected ${summary.expectedCashInHand.toFixed(2)}; Physical Count ${(summary.hasDenominationRecord ? summary.actualPhysicalCash : (dayClosing?.actualCash ?? 0)).toFixed(2)}`,
-          });
-        }
+        const diffVal = summary.hasDenominationRecord
+          ? summary.cashDifference
+          : (dayClosing?.cashDifference ?? 0);
+        const actualVal = summary.hasDenominationRecord
+          ? summary.actualPhysicalCash
+          : (dayClosing?.actualCash ?? 0);
+        const fb = summary.expectedCashFormulaBreakdown;
+        cashDiffAnomalies.push({
+          businessDate: date,
+          expectedCash: summary.expectedCashInHand,
+          actualCash: actualVal,
+          cashDifference: diffVal,
+          differenceType: diffVal < 0 ? 'Short Cash' : 'Excess Cash',
+          classification: summary.isHistoricalAnomalyDate ? 'historical_flagged' : 'new_operational',
+          cashCollections: summary.collections.cashTotal,
+          cashExpenses: summary.expenses.cashExpenses,
+          sourceDetails:
+            fb.formulaUsed === 'workbook_e42'
+              ? `Fuel Sales ${fb.fuelSales.toFixed(2)} + Receipts ${fb.receipts.toFixed(2)} − Digital ${fb.digitalCollections.toFixed(2)} − Advances ${fb.advances.toFixed(2)} − Credit ${fb.creditSales.toFixed(2)} − Expenses ${fb.cashExpenses.toFixed(2)} = Expected ${summary.expectedCashInHand.toFixed(2)}; Physical ${actualVal.toFixed(2)}${summary.approvedExceptionNote ? ` · Approved Exception: ${summary.approvedExceptionNote}` : ''}`
+              : `Cash Collections ${fb.manualCashCollectionsRecorded.toFixed(2)} − Cash Expenses ${fb.cashExpenses.toFixed(2)} = Expected ${summary.expectedCashInHand.toFixed(2)}; Physical ${actualVal.toFixed(2)}`,
+        });
       }
     }
 
@@ -1465,6 +1811,8 @@ export function buildPeriodAuditReport(params: {
     endDate: params.endDate,
     totalCalendarDays: allDates.length,
     operatingDays,
+    nonOperatingDays,
+    nonOperatingDates: nonOperatingDatesFound,
     completeOperatingDays,
     missingDates,
     incompleteDates,
@@ -1693,26 +2041,11 @@ const ADMIN_PERMISSIONS: PermissionKey[] = [
   'config.paymentModes',
   'config.expenseCategories',
   'config.generalSettings',
+  'config.reportConfiguration',
   'config.guides',
   'config.rolesPermissions',
-  'staff.manage',
-  // STRICT EXCLUSIONS for Admin:
-  // - NO screen.superAdmin
-  // - NO config.modules (H. Modules)
-  // - NO config.reportConfiguration (Report Configuration — 16 Reports)
-  // - NO system.errorLog (Super Admin-only System Error Log)
-  // - NO referenceLoader.access / referenceLoader.execute
-  // - NO staff.assignSuperAdmin
-  // - NO edit.sellingRateOverride / edit.protectedMasterFields / edit.lockedRecordOverride
-];
-
-const SUPER_ADMIN_PERMISSIONS: PermissionKey[] = [
-  ...ADMIN_PERMISSIONS,
-  'screen.superAdmin',
-  'config.modules',
-  'config.reportConfiguration',
   'system.errorLog',
-  'staff.assignSuperAdmin',
+  'staff.manage',
   'referenceLoader.access',
   'referenceLoader.execute',
   'edit.sellingRateOverride',
@@ -1720,6 +2053,17 @@ const SUPER_ADMIN_PERMISSIONS: PermissionKey[] = [
   'edit.lockedRecordOverride',
   'edit.approvedExpenses',
   'delete.approvedRecords',
+  // STRICT EXCLUSIONS for Admin (Correction 1):
+  // - NO config.modules (H. Modules is the ONLY functional exclusion for Admin)
+  // - NO screen.superAdmin (Admin uses Admin Console)
+  // - NO staff.assignSuperAdmin (separate highest-privilege identity security safeguard)
+];
+
+const SUPER_ADMIN_PERMISSIONS: PermissionKey[] = [
+  ...ADMIN_PERMISSIONS,
+  'screen.superAdmin',
+  'config.modules',
+  'staff.assignSuperAdmin',
 ];
 
 export const ROLE_PERMISSION_MATRIX: Record<UserRole, ReadonlySet<PermissionKey>> = {
@@ -1762,12 +2106,7 @@ export function hasPermission(role: UserRole, permission: PermissionKey): boolea
   return ROLE_PERMISSION_MATRIX[role]?.has(permission) ?? false;
 }
 
-export const SUPER_ADMIN_ONLY_TABS: readonly AdminTabId[] = [
-  'modules',
-  'reportConfig',
-  'errorLog',
-  'referenceLoader',
-] as const;
+export const SUPER_ADMIN_ONLY_TABS: readonly AdminTabId[] = ['modules'] as const;
 
 export const ADMIN_TOGGLEABLE_TABS: Array<{ id: AdminTabId; label: string; description: string }> = [
   { id: 'station', label: 'A. Station Details', description: 'Station name, HPCL dealer code, address, contact details' },
@@ -1779,11 +2118,14 @@ export const ADMIN_TOGGLEABLE_TABS: Array<{ id: AdminTabId; label: string; descr
   { id: 'shifts', label: 'E. Shifts', description: 'Morning, Evening, Night shift definitions' },
   { id: 'paymentModes', label: 'F. Payment Modes', description: 'Cash, UPI/Paytm, Card/POS, Credit classifications' },
   { id: 'expenseCategories', label: 'G. Expense Categories', description: 'Station expense categories dropdown master' },
-  { id: 'general', label: 'I. General Settings', description: 'Currency, date format, ₹5,000 petty cash float, disclaimers' },
+  { id: 'general', label: 'I. General Settings', description: 'Currency, date format, petty cash float, non-operating days, disclaimers' },
   { id: 'staffAudit', label: 'Staff & Audit Log', description: 'Shared staff directory, role assignments (up to Admin), audit logs' },
   { id: 'rolesPermissions', label: 'Roles & Responsibilities', description: 'Role matrix and responsibility reference' },
+  { id: 'reportConfig', label: 'Report Configuration (16 Reports)', description: 'Configure report roles, export formats, approval gates & DRAFT watermarks' },
+  { id: 'errorLog', label: 'System Error Log', description: 'Diagnostic error telemetry, root-cause explanations & recommended fixes' },
   { id: 'productGuide', label: 'Product Guide & Formulas', description: 'Interactive formulas, worked examples, and calculator' },
   { id: 'screenFlow', label: 'Screen Flow & Usage Guide', description: 'Interactive clickable workflow diagram and screen walkthroughs' },
+  { id: 'referenceLoader', label: 'Reference Data & Baseline Importer', description: '17.12.2026.xlsx real workbook baseline importer & reconciliation controls' },
 ];
 
 export type ModuleMatrixCategory = 'operational' | 'admin_console' | 'super_admin_only';
@@ -1816,7 +2158,7 @@ export const MODULE_ROLE_MATRIX_ROWS: readonly ModuleRoleMatrixRow[] = [
   {
     key: 'screen:tankStock',
     label: 'Tank Stock & Dip',
-    description: 'Physical tank dips, 20,000 L tanker receipts, book vs physical stock variance',
+    description: 'Physical tank dips, station-configured tanker receipts, book vs physical stock variance',
     category: 'operational',
     screenId: 'tankStock',
   },
@@ -1837,21 +2179,21 @@ export const MODULE_ROLE_MATRIX_ROWS: readonly ModuleRoleMatrixRow[] = [
   {
     key: 'screen:cashDenominations',
     label: 'Cash Denominations',
-    description: 'Physical ₹500–₹1 note & coin tally separate from ₹5,000 Petty Cash float',
+    description: 'Physical ₹500–₹1 note counts + loose coins/paise amount separate from Petty Cash float',
     category: 'operational',
     screenId: 'cashDenominations',
   },
   {
     key: 'screen:expenses',
     label: 'Expenses',
-    description: 'Station vouchers with Cash Drawer vs Petty Cash vs Bank custody tracking',
+    description: 'Station vouchers & advances with Cash Drawer vs Petty Cash vs Bank custody tracking',
     category: 'operational',
     screenId: 'expenses',
   },
   {
     key: 'screen:dailySummary',
     label: 'Daily Summary & Closing',
-    description: 'Authoritative expected vs actual cash reconciliation & OPEN → VERIFIED closure',
+    description: 'Authoritative Excel E42 cash reconciliation & OPEN → SUBMITTED → CLOSED → VERIFIED closure',
     category: 'operational',
     screenId: 'dailySummary',
   },
@@ -1870,7 +2212,7 @@ export const MODULE_ROLE_MATRIX_ROWS: readonly ModuleRoleMatrixRow[] = [
     screenId: 'reports',
   },
 
-  // Admin Console Modules (Master Data, Settings & Interactive Guides)
+  // Admin Console Modules (All 17 modules accessible to Admin & Super Admin)
   ...ADMIN_TOGGLEABLE_TABS.map(
     (tab): ModuleRoleMatrixRow => ({
       key: `adminTab:${tab.id}`,
@@ -1881,34 +2223,13 @@ export const MODULE_ROLE_MATRIX_ROWS: readonly ModuleRoleMatrixRow[] = [
     })
   ),
 
-  // Super Admin Exclusive Modules (Permanently locked OFF for all other roles)
+  // Super Admin Exclusive Module (H. Modules is the ONLY functional exclusion for Admin)
   {
     key: 'adminTab:modules',
     label: 'H. Modules (Global Station Switches)',
-    description: 'Enable/disable operational modules globally for the entire station',
+    description: 'Enable/disable operational modules globally for the entire station (Super Admin exclusive)',
     category: 'super_admin_only',
     adminTabId: 'modules',
-  },
-  {
-    key: 'adminTab:reportConfig',
-    label: 'Report Configuration (16 Reports)',
-    description: 'Configure report roles, export formats, approval gates & DRAFT watermarks',
-    category: 'super_admin_only',
-    adminTabId: 'reportConfig',
-  },
-  {
-    key: 'adminTab:errorLog',
-    label: 'System Error Log',
-    description: 'Diagnostic error telemetry, root-cause explanations & recommended fixes',
-    category: 'super_admin_only',
-    adminTabId: 'errorLog',
-  },
-  {
-    key: 'adminTab:referenceLoader',
-    label: 'Reference Data Loader (17-Dec-2026)',
-    description: 'Idempotent baseline register loader & master initialization controls',
-    category: 'super_admin_only',
-    adminTabId: 'referenceLoader',
   },
 ] as const;
 
@@ -1921,9 +2242,6 @@ export const CONFIGURABLE_ROLES: readonly ConfigurableRole[] = [
 
 const SUPER_ADMIN_ONLY_MODULE_KEYS = new Set<ConfigurableModuleKey>([
   'adminTab:modules',
-  'adminTab:reportConfig',
-  'adminTab:errorLog',
-  'adminTab:referenceLoader',
 ]);
 
 export function getDefaultModuleAccessForRole(
@@ -1966,7 +2284,7 @@ export function isModuleEnabledForRole(
  * Determines whether `actorRole` is allowed to toggle `moduleKey` for `targetRole` in the Roles x Modules Matrix.
  * - Super Admin: may toggle any non-exclusive module for Shift Operator, Supervisor/Manager, Owner, and Admin.
  * - Admin: may toggle ONLY Shift Operator, Supervisor/Manager, and Owner (never Admin or Super Admin,
- *   never Super Admin-exclusive modules, and never a module Super Admin disabled for Admin).
+ *   never H. Modules, and never a module Super Admin disabled for Admin).
  * - Other roles: read-only / no access.
  */
 export function canActorEditModuleForRole(
@@ -2047,10 +2365,8 @@ export function canAccessAdminTab(
   roleModuleAccess?: RoleModuleAccessMap
 ): boolean {
   if (role === 'super_admin') return true;
+  // H. Modules is the ONLY functional exclusion for Admin
   if (tabId === 'modules') return false;
-  if (tabId === 'reportConfig') return false;
-  if (tabId === 'errorLog') return false;
-  if (tabId === 'referenceLoader') return false;
   return isModuleEnabledForRole(role, `adminTab:${tabId}`, roleModuleAccess, adminTabVisibility);
 }
 
@@ -2213,27 +2529,31 @@ export function canAssignRole(actorRole: UserRole, targetRole: UserRole, existin
 }
 
 /**
- * Separation of duties:
- * - Shift Operator can NEVER approve records (including their own).
- * - Supervisor/Manager cannot approve their own submitted operational record unless elevated (Owner/Admin/Super Admin).
+ * Separation of duties (Correction 12):
+ * - Shift Operator can NEVER approve records.
+ * - Self-approval is prohibited consistently across Supervisor/Manager, Owner, and Admin
+ *   (actorUid !== submittedByUid). Only Super Admin may perform an explicitly flagged
+ *   single-operator emergency override (which is always logged in the audit trail).
  */
 export function canApproveSubmittedRecord(
   actorRole: UserRole,
   actorUid: string,
   submittedByUid?: string,
-  permission: PermissionKey = 'approve.retailShift'
+  permission: PermissionKey = 'approve.retailShift',
+  allowEmergencySuperAdminSelfApproval = false
 ): boolean {
   if (!hasPermission(actorRole, permission)) return false;
   if (actorRole === 'shift_operator') return false;
-  if (actorRole === 'supervisor_manager' && submittedByUid && submittedByUid === actorUid) {
-    return false;
+  if (submittedByUid && submittedByUid === actorUid) {
+    return actorRole === 'super_admin' && allowEmergencySuperAdminSelfApproval;
   }
   return true;
 }
 
 /**
- * Enforces "Keep the fields editable for only super admin" consistently across
- * operational rate overrides, protected master/config fields, locked records, and system settings.
+ * Protected field editability aligned with Correction 1:
+ * - 'module_toggles' (H. Modules) is strictly Super Admin-only.
+ * - All other administrative/master/report/rate fields are editable by both Super Admin and Admin.
  */
 export type SuperAdminProtectedField =
   | 'retail_selling_rate'
@@ -2250,8 +2570,11 @@ export function isSuperAdminEditableOnly(role: UserRole): boolean {
   return role === 'super_admin';
 }
 
-export function canEditProtectedField(role: UserRole, _field: SuperAdminProtectedField): boolean {
-  return role === 'super_admin';
+export function canEditProtectedField(role: UserRole, field: SuperAdminProtectedField): boolean {
+  if (field === 'module_toggles') {
+    return role === 'super_admin';
+  }
+  return role === 'super_admin' || role === 'admin';
 }
 
 export function getPermissionMatrixRows(): Array<{
@@ -2615,7 +2938,7 @@ export function assertDailyClosingTransition(params: {
         throw new AuthorizationError('Only Owner, Admin, or Super Admin can reopen a CLOSED or VERIFIED business day.');
       }
       if (!params.reason || params.reason.trim().length < 5) {
-        throw new StateTransitionError('A mandatory reason (at least 5 characters) is required to reopen a closed business day.');
+        throw new StateTransitionError('A mandatory reason (at least 5 characters) is required to reopen a closed or verified business day.');
       }
       return { nextLocked: false };
     }
@@ -2630,18 +2953,10 @@ export function assertDailyClosingTransition(params: {
       }
       return { nextLocked: false };
     }
-    if (target === 'closed') {
-      if (!hasPermission(params.actorRole, 'approve.dailyClose')) {
-        throw new AuthorizationError('Only Supervisor/Manager or higher can close a business day.');
-      }
-      return { nextLocked: true };
-    }
-    if (target === 'verified') {
-      if (!hasPermission(params.actorRole, 'approve.dailyVerify')) {
-        throw new AuthorizationError('Only Owner, Admin, or Super Admin can mark a day as VERIFIED.');
-      }
-      return { nextLocked: true };
-    }
+    // Strictly prohibited: OPEN -> CLOSED or OPEN -> VERIFIED (no lifecycle skipping!)
+    throw new StateTransitionError(
+      `Invalid business day closing transition: OPEN cannot skip directly to ${target.toUpperCase()}. Submit the business day first (OPEN → SUBMITTED → CLOSED → VERIFIED).`
+    );
   }
 
   if (cur === 'submitted') {
@@ -2651,18 +2966,16 @@ export function assertDailyClosingTransition(params: {
       }
       return { nextLocked: true };
     }
-    if (target === 'verified') {
-      if (!hasPermission(params.actorRole, 'approve.dailyVerify')) {
-        throw new AuthorizationError('Not authorized to verify business day.');
-      }
-      return { nextLocked: true };
-    }
     if (target === 'open') {
       if (!hasPermission(params.actorRole, 'return.forCorrection') || !params.reason?.trim()) {
         throw new StateTransitionError('Returning a submitted closing requires supervisor role and a reason.');
       }
       return { nextLocked: false };
     }
+    // Strictly prohibited: SUBMITTED -> VERIFIED (must be CLOSED first!)
+    throw new StateTransitionError(
+      `Invalid business day closing transition: SUBMITTED cannot skip directly to ${target.toUpperCase()}. Close the business day first (SUBMITTED → CLOSED → VERIFIED).`
+    );
   }
 
   throw new StateTransitionError(`Invalid business day closing transition: ${cur} -> ${target}`);

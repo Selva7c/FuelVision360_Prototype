@@ -172,6 +172,16 @@ export interface StaffMember {
   history?: StaffHistoryEntry[];
 }
 
+export interface HistoricalExceptionRecord {
+  businessDate: string; // YYYY-MM-DD
+  category: 'cash_diff' | 'stock_variance' | 'rate_missing' | 'lubricant_stock';
+  note: string;
+  approvedByUid: string;
+  approvedByName: string;
+  approvedAt: string;
+  acknowledgedAmount?: number;
+}
+
 export interface StationConfig {
   id?: string;
   stationId: string;
@@ -181,6 +191,10 @@ export interface StationConfig {
   currency: string;
   currencySymbol: string;
   dateFormat: string;
+  timeZone?: string; // Default: 'Asia/Kolkata'
+  allowFutureDates?: boolean; // Default: false
+  nonOperatingDates?: string[]; // Explicit holidays / station closure dates (YYYY-MM-DD)
+  approvedHistoricalExceptions?: HistoricalExceptionRecord[];
   reportFooterNote: string;
   allowOperatorEditDrafts: boolean;
   requireClosingRemarks: boolean;
@@ -439,9 +453,13 @@ export interface RetailNozzleReading {
   productCode: FuelProductCode;
   openingReading: number;
   closingReading: number;
+  grossDispensedLitres?: number; // Closing - Opening (or rollover-adjusted physical fuel dispensed from tank)
   testingQty: number;
-  netLitres: number;
+  testingReturnedToTank?: boolean; // Default false: tank stock reduces by grossDispensedLitres unless testing was explicitly returned to tank
+  netLitres: number; // Saleable fuel billed to customers = grossDispensedLitres - testingQty
   sellingRate: number;
+  rateSource?: 'transaction_snapshot' | 'rate_history' | 'active_product_rate' | 'missing_historical_rate';
+  rateMissingFlag?: boolean;
   salesAmount: number;
   status: RetailStatus;
   locked?: boolean;
@@ -468,6 +486,7 @@ export interface CollectionEntry {
   paymentModeName: string;
   modeCategory: PaymentModeCategory;
   paymentChannel?: CustodyPaymentChannel;
+  collectionPurpose?: 'retail_sale' | 'receipt' | 'credit_recovery' | 'advance_return' | 'other';
   amount: number;
   referenceNumber?: string;
   normalizedReference?: string;
@@ -552,6 +571,8 @@ export interface DenominationCounts {
   d5: number;
   d2: number;
   d1: number;
+  /** Direct loose coins / paise cash amount (e.g., ₹16,253.12 in 17.12.2026.xlsx) */
+  looseCoinsAmount?: number;
 }
 
 export interface CashDenomination {
@@ -559,6 +580,7 @@ export interface CashDenomination {
   stationId: string;
   businessDate: string;
   counts: DenominationCounts;
+  looseCoinsAmount?: number;
   physicalCashTotal: number;
   expectedCashSnapshot: number;
   differenceSnapshot: number;
@@ -570,6 +592,27 @@ export interface CashDenomination {
   approvedByName?: string;
   approvedAt?: unknown;
   revisionReason?: string;
+  recordVersion?: number;
+  createdAt?: unknown;
+  createdBy: string;
+  updatedAt?: unknown;
+  updatedBy: string;
+}
+
+export interface PettyCashMovement {
+  id: string;
+  stationId: string;
+  businessDate: string;
+  movementType: 'opening_float' | 'replenishment' | 'expense_deduction' | 'return_to_drawer' | 'adjustment';
+  amount: number; // Always positive; direction is determined by movementType
+  reason: string;
+  referenceNumber?: string;
+  status: 'draft' | 'submitted' | 'approved' | 'reversed';
+  locked?: boolean;
+  approvedBy?: string;
+  approvedByName?: string;
+  approvedAt?: unknown;
+  idempotencyKey?: string;
   recordVersion?: number;
   createdAt?: unknown;
   createdBy: string;
@@ -589,6 +632,8 @@ export interface ExpenseEntry {
   paymentModeName: string;
   modeCategory: PaymentModeCategory;
   custodySource?: ExpenseCustodySource;
+  /** True when the entry is a staff/party advance (mapped to Excel B32 Advances in E42 cash reconciliation) */
+  isAdvance?: boolean;
   vendorName?: string;
   billNumber?: string;
   normalizedBillNumber?: string;
@@ -612,6 +657,22 @@ export interface ExpenseEntry {
   updatedBy: string;
 }
 
+export interface VerifiedClosingSnapshot {
+  verifiedAt: string;
+  verifiedBy: string;
+  verifiedByName?: string;
+  recordVersion: number;
+  totalFuelSales: number;
+  receiptsTotal: number;
+  digitalCollections: number;
+  advancesTotal: number;
+  creditSales: number;
+  totalExpenses: number;
+  expectedCash: number;
+  actualCash: number;
+  cashDifference: number;
+}
+
 export interface DailyClosing {
   id: string;
   stationId: string;
@@ -623,6 +684,8 @@ export interface DailyClosing {
   hsdLitres: number;
   hsdAmount: number;
   totalFuelSales: number;
+  receiptsTotal?: number;
+  advancesTotal?: number;
   cashCollections: number;
   digitalCollections: number;
   upiCollections?: number;
@@ -637,14 +700,19 @@ export interface DailyClosing {
   pettyCashExpenses?: number;
   bankDigitalExpenses?: number;
   pettyCashFloat?: number;
+  pettyCashClosing?: number;
   expectedCash: number;
   actualCash: number;
   cashDifference: number;
   remarks?: string;
+  submittedBy?: string;
+  submittedAt?: unknown;
   closedBy?: string;
   closedAt?: unknown;
   verifiedBy?: string;
   verifiedAt?: unknown;
+  verifiedSnapshot?: VerifiedClosingSnapshot;
+  verifiedSnapshotHistory?: VerifiedClosingSnapshot[];
   reopenHistory?: UnlockAuditRecord[];
   sourceVersion?: number;
   recordVersion?: number;
@@ -859,6 +927,7 @@ export interface AuditLog {
   recordVersion?: number;
   approvalReference?: string;
   relatedTransactionIds?: string[];
+  auditSource?: 'server_function' | 'client_fallback';
 }
 
 export interface MasterDataBundle {
@@ -889,7 +958,10 @@ export interface StationOperationalBundle {
   creditLedger: CreditLedgerEntry[];
   denominations: CashDenomination[];
   expenses: ExpenseEntry[];
+  pettyCashMovements?: PettyCashMovement[];
   closings: DailyClosing[];
   lubricantTransactions: LubricantTransaction[];
   lubricant2TReadings: Lubricant2TMeterReading[];
+  isIncomplete?: boolean;
+  incompleteCollections?: string[];
 }

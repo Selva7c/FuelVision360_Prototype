@@ -58,11 +58,11 @@ test('RBAC: Owner has financial, audit, unlock, and reopen permissions without a
   assert.equal(hasPermission('owner', 'referenceLoader.execute'), false);
 });
 
-test('RBAC: Admin accesses all permitted administrative categories EXCEPT H. Modules, Report Configuration, Error Log, Reference Loaders, Super Admin role, and tabs disabled by Super Admin', () => {
+test('RBAC: Admin has full functional parity with Super Admin EXCEPT H. Modules and separate Super Admin identity safeguard', () => {
   assert.equal(canAccessScreen('admin', 'admin'), true);
   assert.equal(canAccessScreen('admin', 'superAdmin'), false);
 
-  // Permitted categories by default
+  // Permitted categories by default (ALL categories except H. Modules!)
   const permittedTabs = [
     'station',
     'products',
@@ -76,8 +76,11 @@ test('RBAC: Admin accesses all permitted administrative categories EXCEPT H. Mod
     'general',
     'staffAudit',
     'rolesPermissions',
+    'reportConfig',
+    'errorLog',
     'productGuide',
     'screenFlow',
+    'referenceLoader',
   ] as const;
   for (const tab of permittedTabs) {
     assert.equal(canAccessAdminTab('admin', tab), true, `Admin should access ${tab}`);
@@ -91,19 +94,18 @@ test('RBAC: Admin accesses all permitted administrative categories EXCEPT H. Mod
   assert.equal(canAccessAdminTab('super_admin', 'products', customVisibility), true);
   assert.equal(canAccessAdminTab('super_admin', 'lubricantsCatalog', customVisibility), true);
 
-  // Strict permanent exclusions for Admin
+  // ONLY functional exclusion for Admin is H. Modules (`config.modules`) + separate Super Admin identity safeguard
   assert.equal(canAccessAdminTab('admin', 'modules'), false);
-  assert.equal(canAccessAdminTab('admin', 'reportConfig'), false);
-  assert.equal(canAccessAdminTab('admin', 'errorLog'), false);
-  assert.equal(canAccessAdminTab('admin', 'referenceLoader'), false);
   assert.equal(hasPermission('admin', 'config.modules'), false);
-  assert.equal(hasPermission('admin', 'config.reportConfiguration'), false);
-  assert.equal(hasPermission('admin', 'system.errorLog'), false);
-  assert.equal(hasPermission('admin', 'referenceLoader.access'), false);
-  assert.equal(hasPermission('admin', 'referenceLoader.execute'), false);
   assert.equal(hasPermission('admin', 'staff.assignSuperAdmin'), false);
 
-  // Privilege escalation prevention
+  // Admin HAS reportConfig, errorLog, and referenceLoader functional capabilities
+  assert.equal(hasPermission('admin', 'config.reportConfiguration'), true);
+  assert.equal(hasPermission('admin', 'system.errorLog'), true);
+  assert.equal(hasPermission('admin', 'referenceLoader.access'), true);
+  assert.equal(hasPermission('admin', 'referenceLoader.execute'), true);
+
+  // Separate privilege escalation safeguard: Admin cannot grant/modify/revoke super_admin
   assert.equal(canAssignRole('admin', 'shift_operator'), true);
   assert.equal(canAssignRole('admin', 'supervisor_manager'), true);
   assert.equal(canAssignRole('admin', 'owner'), true);
@@ -116,7 +118,7 @@ test('RBAC: Admin accesses all permitted administrative categories EXCEPT H. Mod
   );
 });
 
-test('RBAC: Super Admin has full access and exclusive editability on protected fields', () => {
+test('RBAC: Super Admin & Admin field editability (Admin equals Super Admin except module_toggles) + consistent separation of duties', () => {
   assert.equal(canAccessScreen('super_admin', 'superAdmin'), true);
   assert.equal(canAccessAdminTab('super_admin', 'modules'), true);
   assert.equal(canAccessAdminTab('super_admin', 'reportConfig'), true);
@@ -125,8 +127,8 @@ test('RBAC: Super Admin has full access and exclusive editability on protected f
   assert.equal(canAssignRole('super_admin', 'super_admin'), true);
   assert.equal(hasPermission('super_admin', 'referenceLoader.execute'), true);
 
-  // Protected fields editable ONLY for Super Admin
-  const protectedFields = [
+  // Protected fields editable by Super Admin AND Admin, EXCEPT module_toggles (Super Admin ONLY)
+  const adminAndSuperAdminFields = [
     'retail_selling_rate',
     'lubricant_unit_rate',
     'meter_rollover_capacity',
@@ -134,16 +136,27 @@ test('RBAC: Super Admin has full access and exclusive editability on protected f
     'station_config_fields',
     'report_config_fields',
     'baseline_reference_fields',
-    'module_toggles',
     'reference_loader',
   ] as const;
-  for (const field of protectedFields) {
+  for (const field of adminAndSuperAdminFields) {
     assert.equal(canEditProtectedField('super_admin', field), true);
-    assert.equal(canEditProtectedField('admin', field), false);
+    assert.equal(canEditProtectedField('admin', field), true);
     assert.equal(canEditProtectedField('owner', field), false);
     assert.equal(canEditProtectedField('supervisor_manager', field), false);
     assert.equal(canEditProtectedField('shift_operator', field), false);
   }
+  assert.equal(canEditProtectedField('super_admin', 'module_toggles'), true);
+  assert.equal(canEditProtectedField('admin', 'module_toggles'), false);
+
+  // Consistent separation of duties: Supervisor, Owner, and Admin cannot self-approve their own submission
+  assert.equal(canApproveSubmittedRecord('supervisor_manager', 'u1', 'u1', 'approve.retailShift'), false);
+  assert.equal(canApproveSubmittedRecord('owner', 'u1', 'u1', 'approve.retailShift'), false);
+  assert.equal(canApproveSubmittedRecord('admin', 'u1', 'u1', 'approve.retailShift'), false);
+  assert.equal(canApproveSubmittedRecord('owner', 'u2', 'u1', 'approve.retailShift'), true);
+  assert.equal(canApproveSubmittedRecord('admin', 'u2', 'u1', 'approve.retailShift'), true);
+  // Even Super Admin cannot silently self-approve without explicit emergency override flag
+  assert.equal(canApproveSubmittedRecord('super_admin', 'u1', 'u1', 'approve.retailShift'), false);
+  assert.equal(canApproveSubmittedRecord('super_admin', 'u1', 'u1', 'approve.retailShift', true), true);
 });
 
 test('RBAC: Modules x Roles Matrix controls all roles and enforces Super Admin vs Admin edit boundaries', () => {
@@ -179,15 +192,15 @@ test('RBAC: Modules x Roles Matrix controls all roles and enforces Super Admin v
   assert.equal(canAccessAdminTab('admin', 'lubricantsCatalog', undefined, customMatrix), false);
   assert.equal(canAccessAdminTab('admin', 'station', undefined, customMatrix), true);
 
-  // Super Admin can edit Shift Operator, Supervisor, Owner, and Admin on non-exclusive modules
+  // Super Admin can edit Shift Operator, Supervisor, Owner, and Admin on non-exclusive modules (including reportConfig, errorLog, referenceLoader)
   assert.equal(canActorEditModuleForRole('super_admin', 'shift_operator', 'screen:reports', customMatrix), true);
   assert.equal(canActorEditModuleForRole('super_admin', 'admin', 'adminTab:products', customMatrix), true);
-  // Nobody can toggle Super Admin or Super Admin-exclusive modules
+  assert.equal(canActorEditModuleForRole('super_admin', 'admin', 'adminTab:reportConfig', customMatrix), true);
+  assert.equal(canActorEditModuleForRole('super_admin', 'admin', 'adminTab:errorLog', customMatrix), true);
+  assert.equal(canActorEditModuleForRole('super_admin', 'admin', 'adminTab:referenceLoader', customMatrix), true);
+  // Nobody can toggle Super Admin or H. Modules for non-Super-Admin
   assert.equal(canActorEditModuleForRole('super_admin', 'super_admin', 'screen:dashboard', customMatrix), false);
   assert.equal(canActorEditModuleForRole('super_admin', 'admin', 'adminTab:modules', customMatrix), false);
-  assert.equal(canActorEditModuleForRole('super_admin', 'admin', 'adminTab:reportConfig', customMatrix), false);
-  assert.equal(canActorEditModuleForRole('super_admin', 'admin', 'adminTab:errorLog', customMatrix), false);
-  assert.equal(canActorEditModuleForRole('super_admin', 'admin', 'adminTab:referenceLoader', customMatrix), false);
 
   // Admin can edit Shift Operator, Supervisor, Owner — NEVER Admin or Super Admin, NEVER modules disabled for Admin
   assert.equal(canActorEditModuleForRole('admin', 'shift_operator', 'screen:reports', customMatrix), true);
