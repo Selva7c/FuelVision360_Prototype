@@ -261,83 +261,106 @@ export const LubricantsScreen: React.FC<LubricantsScreenProps> = ({
             )}
           </div>
 
-          <select
-            required
-            value={productId}
-            onChange={(e) => handleSelectProduct(e.target.value)}
-            className="w-full px-3 py-2 border border-slate-300 rounded-md"
-          >
-            <option value="">— Select Lubricant SKU (No silent default) —</option>
-            {activeProducts.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.skuCode} · {p.name} ({p.packSize}) — MRP {formatINR(p.mrp)}
-              </option>
-            ))}
-          </select>
+          <div>
+            <label className="block text-[11px] font-medium text-slate-700 mb-1">Lubricant Product (SKU) *</label>
+            <select
+              required
+              value={productId}
+              onChange={(e) => handleSelectProduct(e.target.value)}
+              className="w-full px-3 py-2 border border-slate-300 rounded-md"
+            >
+              <option value="">— Select Lubricant SKU (No silent default) —</option>
+              {activeProducts.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.skuCode} · {p.name} ({p.packSize}) — MRP {formatINR(p.mrp)}
+                </option>
+              ))}
+            </select>
+          </div>
 
           <div className="grid grid-cols-3 gap-2">
-            <select
-              value={entryType}
-              onChange={(e) => setEntryType(e.target.value as LubricantTransaction['entryType'])}
-              className="px-2.5 py-2 border border-slate-300 rounded-md"
-            >
-              <option value="sale">Daily Sale</option>
-              <option value="purchase">Purchase</option>
-              <option value="write_off">Write-Off</option>
-              <option value="adjustment">Adjustment</option>
-            </select>
-            <input
-              type="number"
-              step="0.01"
-              min="0.01"
-              required
-              value={quantity}
-              onChange={(e) => setQuantity(e.target.value)}
-              placeholder="Quantity *"
-              className="px-2.5 py-2 border border-slate-300 rounded-md font-num"
-            />
-            <input
-              type="number"
-              step="0.01"
-              min="0"
-              required
-              disabled={!canEditRate}
-              title={canEditRate ? 'Editable by Super Admin only' : 'Auto-populated from SKU MRP (Super Admin only override)'}
-              value={unitRate}
-              onChange={(e) => setUnitRate(e.target.value)}
-              placeholder="Rate / MRP"
-              className="px-2.5 py-2 border border-slate-300 rounded-md font-num disabled:bg-slate-100"
-            />
+            <div>
+              <label className="block text-[11px] font-medium text-slate-700 mb-1">Entry Type *</label>
+              <select
+                value={entryType}
+                onChange={(e) => setEntryType(e.target.value as LubricantTransaction['entryType'])}
+                className="w-full px-2.5 py-2 border border-slate-300 rounded-md"
+              >
+                <option value="sale">Daily Sale</option>
+                <option value="purchase">Purchase</option>
+                <option value="write_off">Write-Off</option>
+                <option value="adjustment">Adjustment</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-700 mb-1">Quantity *</label>
+              <input
+                type="number"
+                step="0.01"
+                min="0.01"
+                required
+                value={quantity}
+                onChange={(e) => setQuantity(e.target.value)}
+                placeholder="e.g., 5"
+                className="w-full px-2.5 py-2 border border-slate-300 rounded-md font-num"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                Unit Rate / MRP (₹) {!canEditRate && '🔒'}
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                required
+                disabled={!canEditRate}
+                title={canEditRate ? 'Editable by Super Admin only' : 'Auto-populated from SKU MRP (Super Admin only override)'}
+                value={unitRate}
+                onChange={(e) => setUnitRate(e.target.value)}
+                placeholder="MRP (₹)"
+                className="w-full px-2.5 py-2 border border-slate-300 rounded-md font-num disabled:bg-slate-100"
+              />
+            </div>
           </div>
 
           <div className="grid grid-cols-2 gap-2">
-            <select
-              value={paymentChannel}
-              onChange={(e) => setPaymentChannel(e.target.value as LubricantTransaction['paymentChannel'])}
-              disabled={entryType !== 'sale'}
-              className="px-2.5 py-2 border border-slate-300 rounded-md disabled:bg-slate-100"
-            >
-              <option value="cash">Lubes Cash (Separate)</option>
-              <option value="upi">UPI / Digital</option>
-              <option value="card_pos">Card / POS</option>
-              <option value="credit">Credit</option>
-            </select>
-            <input
-              type="text"
-              value={invoiceRef}
-              onChange={(e) => setInvoiceRef(e.target.value)}
-              placeholder="Invoice / Receipt Ref"
-              className="px-2.5 py-2 border border-slate-300 rounded-md font-num"
-            />
+            <div>
+              <label className="block text-[11px] font-medium text-slate-700 mb-1">Payment Mode</label>
+              <select
+                value={paymentChannel}
+                onChange={(e) => setPaymentChannel(e.target.value as LubricantTransaction['paymentChannel'])}
+                disabled={entryType !== 'sale'}
+                className="w-full px-2.5 py-2 border border-slate-300 rounded-md disabled:bg-slate-100"
+              >
+                <option value="cash">Lubes Cash (Separate)</option>
+                <option value="upi">UPI / Digital</option>
+                <option value="card_pos">Card / POS</option>
+                <option value="credit">Credit</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-700 mb-1">Invoice / Receipt Ref</label>
+              <input
+                type="text"
+                value={invoiceRef}
+                onChange={(e) => setInvoiceRef(e.target.value)}
+                placeholder="e.g., LUBE-INV-101"
+                className="w-full px-2.5 py-2 border border-slate-300 rounded-md font-num"
+              />
+            </div>
           </div>
 
-          <input
-            type="text"
-            value={remarks}
-            onChange={(e) => setRemarks(e.target.value)}
-            placeholder="Remarks"
-            className="w-full px-3 py-2 border border-slate-300 rounded-md"
-          />
+          <div>
+            <label className="block text-[11px] font-medium text-slate-700 mb-1">Remarks</label>
+            <input
+              type="text"
+              value={remarks}
+              onChange={(e) => setRemarks(e.target.value)}
+              placeholder="Optional notes"
+              className="w-full px-3 py-2 border border-slate-300 rounded-md"
+            />
+          </div>
 
           <button
             type="submit"
@@ -353,65 +376,83 @@ export const LubricantsScreen: React.FC<LubricantsScreenProps> = ({
         <form onSubmit={handleSave2TMeter} className="bg-white border border-slate-200 rounded-lg p-5 space-y-3 text-xs">
           <h2 className="font-display text-sm font-bold text-slate-900">2T Machine 1 — Meter Reading Entry</h2>
           <div className="grid grid-cols-2 gap-2">
-            <input
-              type="number"
-              step="0.01"
-              min="0"
-              required
-              value={m2tOpening}
-              onChange={(e) => setM2tOpening(e.target.value)}
-              placeholder="Opening Meter *"
-              className="px-2.5 py-2 border border-slate-300 rounded-md font-num"
-            />
-            <input
-              type="number"
-              step="0.01"
-              min="0"
-              required
-              value={m2tClosing}
-              onChange={(e) => setM2tClosing(e.target.value)}
-              placeholder="Closing Meter *"
-              className="px-2.5 py-2 border border-slate-300 rounded-md font-num"
-            />
+            <div>
+              <label className="block text-[11px] font-medium text-slate-700 mb-1">Opening Meter (L) *</label>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                required
+                value={m2tOpening}
+                onChange={(e) => setM2tOpening(e.target.value)}
+                placeholder="e.g., 100.00"
+                className="w-full px-2.5 py-2 border border-slate-300 rounded-md font-num"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-700 mb-1">Closing Meter (L) *</label>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                required
+                value={m2tClosing}
+                onChange={(e) => setM2tClosing(e.target.value)}
+                placeholder="Must be ≥ Opening"
+                className="w-full px-2.5 py-2 border border-slate-300 rounded-md font-num"
+              />
+            </div>
           </div>
           <div className="grid grid-cols-3 gap-2">
-            <input
-              type="number"
-              step="0.01"
-              min="0"
-              value={m2tTesting}
-              onChange={(e) => setM2tTesting(e.target.value)}
-              placeholder="Testing (L)"
-              className="px-2.5 py-2 border border-slate-300 rounded-md font-num"
-            />
-            <input
-              type="number"
-              step="0.01"
-              min="0.01"
-              required
-              value={m2tRate}
-              onChange={(e) => setM2tRate(e.target.value)}
-              placeholder="Rate (₹/L) *"
-              className="px-2.5 py-2 border border-slate-300 rounded-md font-num"
-            />
-            <select
-              value={m2tChannel}
-              onChange={(e) => setM2tChannel(e.target.value as Lubricant2TMeterReading['paymentChannel'])}
-              className="px-2.5 py-2 border border-slate-300 rounded-md"
-            >
-              <option value="cash">Lubes Cash</option>
-              <option value="upi">UPI</option>
-              <option value="card_pos">Card / POS</option>
-              <option value="credit">Credit</option>
-            </select>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-700 mb-1">Testing (L)</label>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                value={m2tTesting}
+                onChange={(e) => setM2tTesting(e.target.value)}
+                placeholder="0"
+                className="w-full px-2.5 py-2 border border-slate-300 rounded-md font-num"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-700 mb-1">Rate (₹/L) *</label>
+              <input
+                type="number"
+                step="0.01"
+                min="0.01"
+                required
+                value={m2tRate}
+                onChange={(e) => setM2tRate(e.target.value)}
+                placeholder="e.g., 400.00"
+                className="w-full px-2.5 py-2 border border-slate-300 rounded-md font-num"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-700 mb-1">Payment Mode</label>
+              <select
+                value={m2tChannel}
+                onChange={(e) => setM2tChannel(e.target.value as Lubricant2TMeterReading['paymentChannel'])}
+                className="w-full px-2.5 py-2 border border-slate-300 rounded-md"
+              >
+                <option value="cash">Lubes Cash</option>
+                <option value="upi">UPI</option>
+                <option value="card_pos">Card / POS</option>
+                <option value="credit">Credit</option>
+              </select>
+            </div>
           </div>
-          <input
-            type="text"
-            value={m2tRemarks}
-            onChange={(e) => setM2tRemarks(e.target.value)}
-            placeholder="2T Machine 1 remarks"
-            className="w-full px-3 py-2 border border-slate-300 rounded-md"
-          />
+          <div>
+            <label className="block text-[11px] font-medium text-slate-700 mb-1">2T Machine 1 Remarks</label>
+            <input
+              type="text"
+              value={m2tRemarks}
+              onChange={(e) => setM2tRemarks(e.target.value)}
+              placeholder="Optional 2T Machine 1 shift note"
+              className="w-full px-3 py-2 border border-slate-300 rounded-md"
+            />
+          </div>
           <button
             type="submit"
             disabled={saving}

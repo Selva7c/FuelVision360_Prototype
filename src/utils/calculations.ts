@@ -1,6 +1,6 @@
 import type { User } from "firebase/auth";
 import { BOOTSTRAPPED_SUPER_ADMIN_EMAIL } from "../firebase";
-import type { AdminTabId, AppScreenId, DailyClosingStatus, DenominationStatus, ExpenseStatus, RetailStatus, SettlementStatus, TankDipStatus, UserProfile, UserRole } from "../types/models";
+import type { AdminTabId, AdminTabVisibilityMap, AppScreenId, DailyClosingStatus, DenominationStatus, ExpenseStatus, RetailStatus, SettlementStatus, TankDipStatus, UserProfile, UserRole } from "../types/models";
 import type {
   CashDenomination,
   CollectionEntry,
@@ -506,16 +506,17 @@ export function resolvePaymentChannel(
   entry: Pick<CollectionEntry, 'modeCategory' | 'paymentModeName' | 'paymentChannel'>
 ): CustodyPaymentChannel {
   if (entry.paymentChannel) return entry.paymentChannel;
-  if (entry.modeCategory === 'cash') return 'cash';
-  if (entry.modeCategory === 'credit') return 'credit';
-  const lower = (entry.paymentModeName || '').toLowerCase();
+  const cat = String(entry.modeCategory || '').trim().toLowerCase();
+  const lower = (entry.paymentModeName || '').trim().toLowerCase();
+  if (cat === 'cash' || (cat !== 'credit' && cat !== 'digital' && lower.includes('cash'))) return 'cash';
+  if (cat === 'credit' || lower.includes('credit')) return 'credit';
   if (lower.includes('card') || lower.includes('pos') || lower.includes('swipe')) {
     return 'card_pos';
   }
   if (lower.includes('upi') || lower.includes('paytm') || lower.includes('phonepe') || lower.includes('gpay') || lower.includes('qr')) {
     return 'upi';
   }
-  return entry.modeCategory === 'digital' ? 'upi' : 'other';
+  return cat === 'digital' ? 'upi' : 'other';
 }
 
 export interface CollectionModeSummary {
@@ -1598,9 +1599,11 @@ export type PermissionKey =
   | 'config.paymentModes'
   | 'config.expenseCategories'
   | 'config.generalSettings'
-  | 'config.reportConfiguration'
+  | 'config.reportConfiguration' // SUPER ADMIN ONLY — Admin strictly excluded
   | 'config.guides'
+  | 'config.rolesPermissions'
   | 'config.modules' // SUPER ADMIN ONLY — Admin strictly excluded
+  | 'system.errorLog' // SUPER ADMIN ONLY — Admin strictly excluded
   // Staff management
   | 'staff.view'
   | 'staff.manage'
@@ -1690,12 +1693,14 @@ const ADMIN_PERMISSIONS: PermissionKey[] = [
   'config.paymentModes',
   'config.expenseCategories',
   'config.generalSettings',
-  'config.reportConfiguration',
   'config.guides',
+  'config.rolesPermissions',
   'staff.manage',
   // STRICT EXCLUSIONS for Admin:
   // - NO screen.superAdmin
   // - NO config.modules (H. Modules)
+  // - NO config.reportConfiguration (Report Configuration — 16 Reports)
+  // - NO system.errorLog (Super Admin-only System Error Log)
   // - NO referenceLoader.access / referenceLoader.execute
   // - NO staff.assignSuperAdmin
   // - NO edit.sellingRateOverride / edit.protectedMasterFields / edit.lockedRecordOverride
@@ -1705,6 +1710,8 @@ const SUPER_ADMIN_PERMISSIONS: PermissionKey[] = [
   ...ADMIN_PERMISSIONS,
   'screen.superAdmin',
   'config.modules',
+  'config.reportConfiguration',
+  'system.errorLog',
   'staff.assignSuperAdmin',
   'referenceLoader.access',
   'referenceLoader.execute',
@@ -1773,16 +1780,191 @@ export function canAccessScreen(role: UserRole, screenId: AppScreenId): boolean 
   return hasPermission(role, screenPermMap[screenId]);
 }
 
-export const SUPER_ADMIN_ONLY_TABS: readonly AdminTabId[] = ['modules', 'referenceLoader'] as const;
+export const SUPER_ADMIN_ONLY_TABS: readonly AdminTabId[] = [
+  'modules',
+  'reportConfig',
+  'errorLog',
+  'referenceLoader',
+] as const;
 
-export function canAccessAdminTab(role: UserRole, tabId: AdminTabId): boolean {
-  if (tabId === 'modules') return hasPermission(role, 'config.modules');
-  if (tabId === 'referenceLoader') return hasPermission(role, 'referenceLoader.access');
-  if (tabId === 'staffAudit') return hasPermission(role, 'staff.manage') || hasPermission(role, 'audit.view');
-  if (tabId === 'reportConfig') return hasPermission(role, 'config.reportConfiguration');
-  if (tabId === 'productGuide' || tabId === 'screenFlow') return hasPermission(role, 'config.guides');
-  return hasPermission(role, 'screen.admin') || hasPermission(role, 'screen.superAdmin');
+export const ADMIN_TOGGLEABLE_TABS: Array<{ id: AdminTabId; label: string; description: string }> = [
+  { id: 'station', label: 'A. Station Details', description: 'Station name, HPCL dealer code, address, contact details' },
+  { id: 'products', label: 'B. Fuel Products', description: 'MS (Petrol) & HSD (Diesel) product master' },
+  { id: 'lubricantsCatalog', label: 'Lubricants Catalog', description: 'Packed lubricant SKUs (HP SKUTEX, Koolgard, Racer 4T, 2T)' },
+  { id: 'dispensers', label: 'C. Dispensers & Nozzles', description: 'Dispenser islands, nozzles, linked tanks, meter capacity' },
+  { id: 'tanks', label: 'Fuel Tanks', description: 'Underground tank capacity master & opening stock' },
+  { id: 'rates', label: 'D. Fuel Rates', description: 'MS & HSD selling rate effective-date history' },
+  { id: 'shifts', label: 'E. Shifts', description: 'Morning, Evening, Night shift definitions' },
+  { id: 'paymentModes', label: 'F. Payment Modes', description: 'Cash, UPI/Paytm, Card/POS, Credit classifications' },
+  { id: 'expenseCategories', label: 'G. Expense Categories', description: 'Station expense categories dropdown master' },
+  { id: 'general', label: 'I. General Settings', description: 'Currency, date format, ₹5,000 petty cash float, disclaimers' },
+  { id: 'staffAudit', label: 'Staff & Audit Log', description: 'Shared staff directory, role assignments (up to Admin), audit logs' },
+  { id: 'rolesPermissions', label: 'Roles & Responsibilities', description: 'Role matrix and responsibility reference' },
+  { id: 'productGuide', label: 'Product Guide & Formulas', description: 'Interactive formulas, worked examples, and calculator' },
+  { id: 'screenFlow', label: 'Screen Flow & Usage Guide', description: 'Interactive clickable workflow diagram and screen walkthroughs' },
+];
+
+export function canAccessAdminTab(
+  role: UserRole,
+  tabId: AdminTabId,
+  adminTabVisibility?: AdminTabVisibilityMap
+): boolean {
+  if (role === 'super_admin') return true;
+  if (tabId === 'modules') return false;
+  if (tabId === 'reportConfig') return false;
+  if (tabId === 'errorLog') return false;
+  if (tabId === 'referenceLoader') return false;
+  if (!hasPermission(role, 'screen.admin')) return false;
+  if (adminTabVisibility && adminTabVisibility[tabId] === false) {
+    return false;
+  }
+  return true;
 }
+
+export interface DummyTestAccount {
+  role: Exclude<UserRole, 'super_admin'>;
+  roleLabel: string;
+  displayName: string;
+  email: string;
+  password: string;
+  scopeSummary: string;
+}
+
+export const DUMMY_TEST_ACCOUNTS: readonly DummyTestAccount[] = [
+  {
+    role: 'shift_operator',
+    roleLabel: 'Shift Operator',
+    displayName: 'Ramesh Kumar (Demo Operator)',
+    email: 'operator.demo@duraienergyfuels.in',
+    password: 'Durai@Op2026!',
+    scopeSummary: 'Enters daily Retail MS/HSD readings, Tank Dips, Collections, Credit Slips, Cash Denominations & Expenses as DRAFT → SUBMITTED.',
+  },
+  {
+    role: 'supervisor_manager',
+    roleLabel: 'Supervisor / Manager',
+    displayName: 'Suresh Babu (Demo Supervisor)',
+    email: 'supervisor.demo@duraienergyfuels.in',
+    password: 'Durai@Sup2026!',
+    scopeSummary: 'Reviews & approves operator entries, returns with reason, settles digital UTRs, approves dips/denominations/expenses, and closes business day.',
+  },
+  {
+    role: 'owner',
+    roleLabel: 'Owner',
+    displayName: 'Durai Owner (Demo Owner)',
+    email: 'owner.demo@duraienergyfuels.in',
+    password: 'Durai@Own2026!',
+    scopeSummary: 'Audits financial reports & audit logs, marks closed days VERIFIED, authorizes exceptional unlocks, reopens, stock adjustments & reversals.',
+  },
+  {
+    role: 'admin',
+    roleLabel: 'Admin',
+    displayName: 'Karthik Admin (Demo Admin)',
+    email: 'admin.demo@duraienergyfuels.in',
+    password: 'Durai@Adm2026!',
+    scopeSummary: 'Full operational + Admin console access (synced with Super Admin tab toggles), strictly excluding H. Modules, Report Configuration, Error Log, Reference Loader & Super Admin role.',
+  },
+] as const;
+
+export interface RoleResponsibilityInfo {
+  role: UserRole;
+  label: string;
+  tagline: string;
+  canSeeScreens: string[];
+  keyResponsibilities: string[];
+  cannotDo: string[];
+  realWorldExample: string;
+}
+
+export const ROLE_RESPONSIBILITY_GUIDE: readonly RoleResponsibilityInfo[] = [
+  {
+    role: 'shift_operator',
+    label: 'Shift Operator',
+    tagline: 'Frontline pump attendant & shift cashier',
+    canSeeScreens: ['Dashboard', 'Retail MS & HSD', 'Tank Stock & Dip', 'Collections', 'Credit Ledger', 'Cash Denominations', 'Expenses', 'Lubricants (if enabled)', 'Reports (permitted)'],
+    keyResponsibilities: [
+      'Enter morning/evening/night MS & HSD nozzle meter readings and testing litres.',
+      'Record daily physical tank dips and tanker unloading receipts.',
+      'Log cash, UPI/Paytm, Card/POS, and Credit sales collections during the shift.',
+      'Count physical ₹500–₹1 notes & coins and log daily station vouchers/expenses.',
+      'Save work as DRAFT while shift is active and Submit for Review at handover.',
+    ],
+    cannotDo: [
+      'Cannot approve their own submitted shifts or unlock approved records.',
+      'Cannot settle bank UTRs, reverse payments, or close/verify business days.',
+      'Cannot change selling rates, master setup, staff roles, or open Admin/Super Admin.',
+    ],
+    realWorldExample: 'At 2:00 PM shift handover, Ramesh enters N1 closing meter 10,505 L, logs ₹45,000 Cash + ₹6,315 UPI, counts the notes, and clicks Submit for Review.',
+  },
+  {
+    role: 'supervisor_manager',
+    label: 'Supervisor / Manager',
+    tagline: 'Forecourt shift verifier & daily operations controller',
+    canSeeScreens: ['Dashboard', 'Retail MS & HSD', 'Tank Stock & Dip', 'Collections', 'Credit Ledger', 'Cash Denominations', 'Expenses', 'Daily Summary', 'Lubricants (if enabled)', 'Reports & Audit'],
+    keyResponsibilities: [
+      'Verify operator meter readings, testing litres, and opening meter carryover.',
+      'Approve valid shifts (hard-locking them) or Return for Correction with a mandatory reason.',
+      'Verify bank statement UTRs and move digital collections PENDING → SETTLED.',
+      'Approve tank dips, cash denomination sheets, and expense vouchers.',
+      'Reconcile Expected vs Actual Drawer Cash on Daily Summary and mark day CLOSED.',
+    ],
+    cannotDo: [
+      'Cannot approve their own submitted shifts (separation of duties).',
+      'Cannot reopen CLOSED/VERIFIED days or delete approved records.',
+      'Cannot access Admin/Super Admin configuration, H. Modules, or Reference Loaders.',
+    ],
+    realWorldExample: 'Suresh checks Ramesh’s submitted shift, verifies the Paytm UTR on the bank portal, marks it SETTLED, approves the cash count, and closes 21-12-2026.',
+  },
+  {
+    role: 'owner',
+    label: 'Owner',
+    tagline: 'Station proprietor & financial audit authority',
+    canSeeScreens: ['Dashboard', 'Retail MS & HSD', 'Tank Stock & Dip', 'Collections', 'Credit Ledger', 'Cash Denominations', 'Expenses', 'Daily Summary', 'Lubricants (if enabled)', 'Reports & Audit'],
+    keyResponsibilities: [
+      'Audit Daily Summary and all financial/profitability/credit/stock reports.',
+      'Inspect Audit Completeness Notices and Cash Reconciliation Difference anomalies.',
+      'Mark CLOSED days as VERIFIED for final accounting sign-off.',
+      'Authorize exceptional unlocks, day reopens, stock adjustments, and payment/credit/expense reversals with full audit reason.',
+    ],
+    cannotDo: [
+      'Cannot toggle H. Modules or execute 17-12-2026 Reference Data Loaders.',
+      'Cannot modify Super Admin-only protected configuration fields or escalate roles.',
+    ],
+    realWorldExample: 'Owner reviews the December audit notice, sees a ₹300 short cash variance, verifies the explanation, and marks the closed business day VERIFIED.',
+  },
+  {
+    role: 'admin',
+    label: 'Admin',
+    tagline: 'Operations & staff administrator (governed by Super Admin toggles)',
+    canSeeScreens: ['All Operational Screens', 'Admin Panel (every tab enabled by Super Admin)'],
+    keyResponsibilities: [
+      'Manage the shared Staff Directory (add/edit/deactivate staff and assign roles up to Admin).',
+      'Perform full operational entries, approvals, settlements, daily closings, and verifications.',
+      'View all permitted Admin panel tabs dynamically controlled by Super Admin.',
+      'Review immutable Audit Logs and operational guides.',
+    ],
+    cannotDo: [
+      'Strictly excluded from H. Modules, Report Configuration (16 Reports), System Error Log, and Reference Data Loaders.',
+      'Cannot see any Admin tab disabled by Super Admin (e.g., if Fuel Products or Lubricants Catalog are disabled).',
+      'Cannot grant, edit, or revoke Super Admin privileges or edit Super Admin-only protected fields.',
+    ],
+    realWorldExample: 'Karthik adds a new operator "Arun" in the shared Staff Directory (immediately available on Retail dropdowns), but cannot open H. Modules, Report Config, or Error Log.',
+  },
+  {
+    role: 'super_admin',
+    label: 'Super Admin',
+    tagline: 'Full system governor & master configuration owner',
+    canSeeScreens: ['Every Operational Screen', 'Full Super Admin Console (All 18 Tabs)'],
+    keyResponsibilities: [
+      'Full add/edit/enable/disable/delete control over Station Details, Fuel Products, Lubricants Catalog, Dispensers, Nozzles, Tanks, Fuel Rates, Shifts, Payment Modes, Expense Categories, and General Settings.',
+      'Exclusive control over H. Modules, Admin Tab Visibility toggles, Report Configuration (16 Reports), System Error Log, 17-12-2026 Reference Data Loader, and Super Admin role assignments.',
+      'Exclusive editability on protected rate/config fields across the application.',
+    ],
+    cannotDo: [
+      'Audit Logs and historical 17-12-2026 baseline records remain append-only and cannot be silently erased.',
+    ],
+    realWorldExample: 'Selva Kumar disables Fuel Products & Lubricants Catalog for Admin, configures Report #10 to require CLOSED days, inspects any system error in Error Log, and updates MS/HSD rates.',
+  },
+] as const;
 
 /**
  * Prevents privilege escalation:

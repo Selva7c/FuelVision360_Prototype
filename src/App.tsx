@@ -27,6 +27,7 @@ import {
   fetchMasterData,
   fetchStationOperationalData,
   initializeDefaultStationMasterData,
+  recordSystemError,
   subscribeToStationStaff,
   type StationOperationalBundle,
 } from './services/firestoreService';
@@ -108,7 +109,16 @@ function FuelVisionApp() {
       setMasterData(master);
       setOpsData(ops);
     } catch (err) {
-      setLoadError(parseFriendlyError(err));
+      const friendly = parseFriendlyError(err);
+      setLoadError(friendly);
+      recordSystemError({
+        stationId: userProfile?.stationId || DEFAULT_STATION_ID,
+        screen: 'global',
+        operation: 'load_station_data',
+        message: friendly,
+        actorUid: user.uid,
+        actorName: user.displayName || user.email || 'User',
+      });
     } finally {
       setLoadingData(false);
     }

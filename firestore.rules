@@ -169,12 +169,13 @@ service cloud.firestore {
     function isValidStationConfig(data) {
       return data.keys().hasAll(['stationId', 'modules', 'currency', 'currencySymbol', 'dateFormat', 'updatedAt', 'updatedBy'])
         && data.keys().hasOnly([
-          'stationId', 'modules', 'currency', 'currencySymbol', 'dateFormat',
+          'stationId', 'modules', 'adminTabVisibility', 'currency', 'currencySymbol', 'dateFormat',
           'reportFooterNote', 'allowOperatorEditDrafts', 'requireClosingRemarks',
           'pettyCashFloatAmount', 'defaultMeterCapacity', 'configVersion', 'updatedAt', 'updatedBy'
         ])
         && isValidStationId(data.stationId)
         && data.modules is map
+        && (!('adminTabVisibility' in data) || data.adminTabVisibility is map)
         && data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 10
         && data.currencySymbol is string && data.currencySymbol.size() >= 1 && data.currencySymbol.size() <= 6
         && data.dateFormat is string && data.dateFormat.size() >= 1 && data.dateFormat.size() <= 20
@@ -313,23 +314,27 @@ service cloud.firestore {
         && incoming().stationId == existing().stationId
         && (
           isSuperAdmin() ||
-          // Admin may edit General Settings ONLY — explicitly blocked from modifying `modules` (H. Modules)
-          (isAdminOrAbove() && !incoming().diff(existing()).affectedKeys().hasAny(['modules']) && incoming().modules == existing().modules)
+          // Admin may edit General Settings ONLY — explicitly blocked from modifying `modules` (H. Modules) or `adminTabVisibility`
+          (
+            isAdminOrAbove() &&
+            !incoming().diff(existing()).affectedKeys().hasAny(['modules', 'adminTabVisibility']) &&
+            incoming().modules == existing().modules
+          )
         );
       allow delete: if false;
     }
 
     // -------------------------------------------------------------------------
-    // 4. Report Configuration (16 Reports — Admin & Super Admin)
+    // 4. Report Configuration (16 Reports — SUPER ADMIN ONLY write; Staff read)
     // -------------------------------------------------------------------------
     match /reportConfigurations/{configId} {
       allow get: if isStaff() && isValidId(configId) && (resource == null || matchesStaffStation(existing().stationId));
       allow list: if isStaff() && matchesStaffStation(existing().stationId);
-      allow create: if isAdminOrAbove()
+      allow create: if isSuperAdmin()
         && isValidId(configId)
         && isValidReportConfig(incoming())
         && matchesStaffStation(incoming().stationId);
-      allow update: if isAdminOrAbove()
+      allow update: if isSuperAdmin()
         && isValidId(configId)
         && isValidReportConfig(incoming())
         && matchesStaffStation(existing().stationId)
@@ -932,6 +937,18 @@ service cloud.firestore {
         && isValidAuditLog(incoming())
         && matchesStaffStation(incoming().stationId);
       allow update, delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // 16. System Error Logs (Staff may append telemetry; SUPER ADMIN ONLY reads/manages)
+    // -------------------------------------------------------------------------
+    match /errorLogs/{logId} {
+      allow get, list: if isSuperAdmin();
+      allow create: if isVerified()
+        && isValidId(logId)
+        && isValidStationId(incoming().stationId)
+        && incoming().message is string && incoming().message.size() >= 1 && incoming().message.size() <= 500;
+      allow update, delete: if isSuperAdmin();
     }
   }
 }

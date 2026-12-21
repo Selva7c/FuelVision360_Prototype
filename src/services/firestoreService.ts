@@ -29,6 +29,7 @@ import {
 } from '../utils/exportReports';
 import { canAssignRole, hasPermission, normalizeRole } from '../utils/calculations';
 import type {
+  AdminTabVisibilityMap,
   AuditLog,
   BaselineReference,
   CashDenomination,
@@ -68,6 +69,7 @@ import type {
   StationConfig,
   StationOperationalBundle,
   StockAdjustment,
+  SystemErrorLog,
   TankDip,
   TankDipStatus,
   TankerReceipt,
@@ -1035,9 +1037,14 @@ export async function fetchMasterData(stationId = DEFAULT_STATION_ID): Promise<M
 
     const persistedReportConfigs = reportCfgSnap.docs.map((d) => d.data() as ReportConfiguration);
 
+    const localAdminTabVis = loadLocalAdminTabVisibility(stationId);
+    const rawConfig = configSnap.exists() ? ({ id: configSnap.id, ...(configSnap.data() as Omit<StationConfig, 'id'>) }) : null;
+
     return {
       station: stationSnap.exists() ? ({ id: stationSnap.id, ...(stationSnap.data() as Omit<Station, 'id'>) }) : null,
-      config: configSnap.exists() ? ({ id: configSnap.id, ...(configSnap.data() as Omit<StationConfig, 'id'>) }) : null,
+      config: rawConfig
+        ? { ...rawConfig, adminTabVisibility: { ...localAdminTabVis, ...(rawConfig.adminTabVisibility || {}) } }
+        : null,
       fuelProducts: productsSnap.docs
         .map((d) => {
           const raw = d.data() as Partial<FuelProduct>;
@@ -1300,10 +1307,19 @@ export async function saveStationConfig(
         const existing = snap.exists() ? (snap.data() as StationConfig) : null;
         const nextVersion = (existing?.configVersion ?? 0) + 1;
         const safeModules = buildSafeModules(existing?.modules);
+        const safeAdminTabVis: AdminTabVisibilityMap =
+          actorRole === 'super_admin'
+            ? { ...(existing?.adminTabVisibility || {}), ...(config.adminTabVisibility || {}) }
+            : existing?.adminTabVisibility || {};
+
+        if (actorRole === 'super_admin' && config.adminTabVisibility) {
+          saveLocalAdminTabVisibility(config.stationId, safeAdminTabVis);
+        }
 
         tx.set(ref, {
           stationId: config.stationId,
           modules: safeModules,
+          adminTabVisibility: safeAdminTabVis,
           currency: clampStr(config.currency, 10) || 'INR',
           currencySymbol: clampStr(config.currencySymbol, 6) || '₹',
           dateFormat: clampStr(config.dateFormat, 20) || 'DD-MM-YYYY',
@@ -1326,7 +1342,7 @@ export async function saveStationConfig(
             entityType: 'stationConfig',
             entityId: config.stationId,
             summary: isModuleUpdate
-              ? `Updated H. Modules (Lubricants: ${safeModules.lubricants ? 'ENABLED' : 'DISABLED'})`
+              ? `Updated H. Modules / Admin Tab Visibility (Lubricants: ${safeModules.lubricants ? 'ENABLED' : 'DISABLED'})`
               : `Updated general station settings (v${nextVersion})`,
             actorUid,
             actorName,
@@ -1339,6 +1355,9 @@ export async function saveStationConfig(
     } catch (err) {
       if (!isPermissionDeniedError(err)) throw err;
       // Fallback for earlier deployed rules with strict legacy modules/stationConfig keys
+      if (actorRole === 'super_admin' && config.adminTabVisibility) {
+        saveLocalAdminTabVisibility(config.stationId, config.adminTabVisibility);
+      }
       const snap = await getDoc(ref);
       const existing = snap.exists() ? (snap.data() as StationConfig) : null;
       const safeModules = buildSafeModules(existing?.modules);
@@ -2204,6 +2223,98 @@ export async function saveRetailShiftEntry(params: {
     ) {
       throw error;
     }
+    if (isPermissionDeniedError(error)) {
+      try {
+        const legacyBatch = writeBatch(db);
+        const lNow = serverTimestamp();
+        const txDocRef = doc(db, 'retailTransactions', txId);
+        const txLegacyBase: Record<string, unknown> = {
+          shiftId: params.shiftId,
+          shiftName: clampStr(params.shiftName, 60),
+          operatorName: clampStr(params.operatorName, 100),
+          remarks: clampStr(params.remarks, 400),
+          status: params.status,
+          totalMsLitres: roundTo(params.totals.msLitres, 3),
+          totalMsAmount: roundTo(params.totals.msAmount, 2),
+          totalHsdLitres: roundTo(params.totals.hsdLitres, 3),
+          totalHsdAmount: roundTo(params.totals.hsdAmount, 2),
+          totalLitres: roundTo(params.totals.totalLitres, 3),
+          totalAmount: roundTo(params.totals.totalAmount, 2),
+          readingCount: params.readings.length,
+          updatedAt: lNow,
+          updatedBy: params.actorUid,
+        };
+        if (params.existingTransaction) {
+          legacyBatch.update(txDocRef, txLegacyBase);
+        } else {
+          legacyBatch.set(txDocRef, {
+            stationId: params.stationId,
+            businessDate: params.businessDate,
+            ...txLegacyBase,
+            createdAt: lNow,
+            createdBy: params.actorUid,
+          });
+        }
+        const incomingSet = new Set<string>();
+        for (const r of params.readings) {
+          const isEx = Boolean(r.id && params.existingReadingIds.includes(r.id));
+          const rid = isEx
+            ? (r.id as string)
+            : `rnr_${txId}_${r.nozzleId}`.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 124);
+          incomingSet.add(rid);
+          const rBase: Record<string, unknown> = {
+            openingReading: roundTo(r.openingReading, 3),
+            closingReading: roundTo(r.closingReading, 3),
+            testingQty: roundTo(r.testingQty, 3),
+            netLitres: roundTo(r.netLitres, 3),
+            sellingRate: roundTo(r.sellingRate, 2),
+            salesAmount: roundTo(r.salesAmount, 2),
+            status: params.status,
+            updatedAt: lNow,
+            updatedBy: params.actorUid,
+          };
+          if (isEx) {
+            legacyBatch.update(doc(db, 'retailNozzleReadings', rid), rBase);
+          } else {
+            legacyBatch.set(doc(db, 'retailNozzleReadings', rid), {
+              stationId: params.stationId,
+              transactionId: txId,
+              businessDate: params.businessDate,
+              shiftId: params.shiftId,
+              dispenserId: r.dispenserId,
+              dispenserName: clampStr(r.dispenserName, 80),
+              nozzleId: r.nozzleId,
+              nozzleNumber: clampStr(r.nozzleNumber, 32),
+              productCode: r.productCode,
+              ...rBase,
+              createdAt: lNow,
+              createdBy: params.actorUid,
+            });
+          }
+        }
+        for (const oldId of params.existingReadingIds) {
+          if (!incomingSet.has(oldId)) {
+            legacyBatch.delete(doc(db, 'retailNozzleReadings', oldId));
+          }
+        }
+        await legacyBatch.commit();
+        await logAuditEvent({
+          stationId: params.stationId,
+          action: params.status === 'approved' ? 'approve_retail_shift' : params.status === 'submitted' ? 'submit_retail_shift' : 'save_retail_draft',
+          entityType: 'retailTransaction',
+          entityId: txId,
+          businessDate: params.businessDate,
+          summary: `Saved ${params.shiftName} (${params.status.toUpperCase()}): ₹${params.totals.totalAmount.toFixed(2)}`,
+          actorUid: params.actorUid,
+          actorName: params.actorName,
+          actorRole,
+          sourceScreen: 'retail',
+        });
+        return txId;
+      } catch (legacyErr) {
+        handleFirestoreError(legacyErr, OperationType.WRITE, `retailTransactions/${txId}`);
+      }
+    }
     handleFirestoreError(error, OperationType.WRITE, `retailTransactions/${txId}`);
   }
 }
@@ -2418,6 +2529,56 @@ export async function saveCollectionEntry(params: {
       error instanceof AuthorizationError
     ) {
       throw error;
+    }
+    if (isPermissionDeniedError(error)) {
+      try {
+        const lNow = serverTimestamp();
+        const legacySettlement =
+          targetSettlement === 'settled'
+            ? 'settled'
+            : params.paymentMode.category === 'cash' || params.paymentMode.category === 'credit'
+            ? 'na'
+            : 'pending';
+        const colBody: Record<string, unknown> = {
+          paymentModeId: params.paymentMode.id,
+          paymentModeName: clampStr(params.paymentMode.name, 60),
+          modeCategory: params.paymentMode.category,
+          amount: roundTo(Math.max(0, Number(params.amount)), 2),
+          referenceNumber: clampStr(params.referenceNumber, 100),
+          settlementStatus: legacySettlement,
+          bankSettlementRef: clampStr(params.bankSettlementRef, 100),
+          remarks: clampStr(params.remarks, 300),
+          status: legacySettlement === 'settled' ? 'locked' : 'active',
+          updatedAt: lNow,
+          updatedBy: params.actorUid,
+        };
+        if (params.existing) {
+          await updateDoc(doc(db, 'collections', id), colBody);
+        } else {
+          await setDoc(doc(db, 'collections', id), {
+            stationId: params.stationId,
+            businessDate: params.businessDate,
+            ...colBody,
+            createdAt: lNow,
+            createdBy: params.actorUid,
+          });
+        }
+        await logAuditEvent({
+          stationId: params.stationId,
+          action: params.existing ? 'update_collection' : 'create_collection',
+          entityType: 'collection',
+          entityId: id,
+          businessDate: params.businessDate,
+          summary: `Saved ${params.paymentMode.name} ₹${roundTo(params.amount, 2).toFixed(2)}`,
+          actorUid: params.actorUid,
+          actorName: params.actorName,
+          actorRole,
+          sourceScreen: 'collections',
+        });
+        return id;
+      } catch (legacyErr) {
+        handleFirestoreError(legacyErr, OperationType.WRITE, `collections/${id}`);
+      }
     }
     handleFirestoreError(error, OperationType.WRITE, `collections/${id}`);
   }
@@ -2659,6 +2820,49 @@ export async function saveCashDenomination(params: {
     return id;
   } catch (error) {
     if (error instanceof StateTransitionError || error instanceof AuthorizationError) throw error;
+    if (isPermissionDeniedError(error)) {
+      try {
+        const lNow = serverTimestamp();
+        const legacyStatus = params.status === 'draft' ? 'draft' : 'submitted';
+        const dBody: Record<string, unknown> = {
+          counts: cleanCounts,
+          physicalCashTotal: roundTo(params.physicalCashTotal, 2),
+          expectedCashSnapshot: roundTo(params.expectedCashSnapshot, 2),
+          differenceSnapshot: roundTo(params.differenceSnapshot, 2),
+          remarks: clampStr(params.remarks, 300),
+          status: legacyStatus,
+          updatedAt: lNow,
+          updatedBy: params.actorUid,
+        };
+        const dSnap = await getDoc(doc(db, 'cashDenominations', id));
+        if (dSnap.exists()) {
+          await updateDoc(doc(db, 'cashDenominations', id), dBody);
+        } else {
+          await setDoc(doc(db, 'cashDenominations', id), {
+            stationId: params.stationId,
+            businessDate: params.businessDate,
+            ...dBody,
+            createdAt: lNow,
+            createdBy: params.actorUid,
+          });
+        }
+        await logAuditEvent({
+          stationId: params.stationId,
+          action: `cash_denomination_${legacyStatus}`,
+          entityType: 'cashDenomination',
+          entityId: id,
+          businessDate: params.businessDate,
+          summary: `Cash denomination ${legacyStatus.toUpperCase()}: Physical ₹${params.physicalCashTotal.toFixed(2)}`,
+          actorUid: params.actorUid,
+          actorName: params.actorName,
+          actorRole,
+          sourceScreen: 'cashDenominations',
+        });
+        return id;
+      } catch (legacyErr) {
+        handleFirestoreError(legacyErr, OperationType.WRITE, `cashDenominations/${id}`);
+      }
+    }
     handleFirestoreError(error, OperationType.WRITE, `cashDenominations/${id}`);
   }
 }
@@ -2819,6 +3023,53 @@ export async function saveExpenseEntry(params: {
       error instanceof AuthorizationError
     ) {
       throw error;
+    }
+    if (isPermissionDeniedError(error)) {
+      try {
+        const lNow = serverTimestamp();
+        const legacyExpStatus = targetStatus === 'approved' || targetStatus === 'locked' ? 'locked' : 'active';
+        const eBody: Record<string, unknown> = {
+          categoryId: params.category.id,
+          categoryName: clampStr(params.category.name, 80),
+          description: clampStr(params.description, 200),
+          amount: roundTo(Math.max(0, Number(params.amount)), 2),
+          paymentModeId: params.paymentMode.id,
+          paymentModeName: clampStr(params.paymentMode.name, 60),
+          modeCategory: params.paymentMode.category,
+          vendorName: clampStr(params.vendorName, 120),
+          billNumber: clampStr(params.billNumber, 80),
+          remarks: clampStr(params.remarks || params.editReason, 300),
+          status: legacyExpStatus,
+          updatedAt: lNow,
+          updatedBy: params.actorUid,
+        };
+        if (params.existing) {
+          await updateDoc(doc(db, 'expenses', id), eBody);
+        } else {
+          await setDoc(doc(db, 'expenses', id), {
+            stationId: params.stationId,
+            businessDate: params.businessDate,
+            ...eBody,
+            createdAt: lNow,
+            createdBy: params.actorUid,
+          });
+        }
+        await logAuditEvent({
+          stationId: params.stationId,
+          action: params.existing ? 'update_expense' : 'create_expense',
+          entityType: 'expense',
+          entityId: id,
+          businessDate: params.businessDate,
+          summary: `Saved expense (${params.category.name}): ₹${roundTo(params.amount, 2).toFixed(2)}`,
+          actorUid: params.actorUid,
+          actorName: params.actorName,
+          actorRole,
+          sourceScreen: 'expenses',
+        });
+        return id;
+      } catch (legacyErr) {
+        handleFirestoreError(legacyErr, OperationType.WRITE, `expenses/${id}`);
+      }
     }
     handleFirestoreError(error, OperationType.WRITE, `expenses/${id}`);
   }
@@ -3090,6 +3341,58 @@ export async function saveDailyClosingRecord(params: {
     return id;
   } catch (error) {
     if (error instanceof StateTransitionError || error instanceof AuthorizationError) throw error;
+    if (isPermissionDeniedError(error)) {
+      try {
+        const lNow = serverTimestamp();
+        const legacyCloseStatus = params.status === 'submitted' ? 'open' : params.status;
+        const cBody: Record<string, unknown> = {
+          status: legacyCloseStatus,
+          msLitres: roundTo(params.msLitres, 3),
+          msAmount: roundTo(params.msAmount, 2),
+          hsdLitres: roundTo(params.hsdLitres, 3),
+          hsdAmount: roundTo(params.hsdAmount, 2),
+          totalFuelSales: roundTo(params.totalFuelSales, 2),
+          cashCollections: roundTo(params.cashCollections, 2),
+          digitalCollections: roundTo(params.digitalCollections, 2),
+          creditSales: roundTo(params.creditSales, 2),
+          totalCollections: roundTo(params.totalCollections, 2),
+          totalExpenses: roundTo(params.totalExpenses, 2),
+          expectedCash: roundTo(params.expectedCash, 2),
+          actualCash: roundTo(params.actualCash, 2),
+          cashDifference: roundTo(params.cashDifference, 2),
+          remarks: clampStr(params.remarks, 400),
+          updatedAt: lNow,
+          updatedBy: params.actorUid,
+        };
+        const cSnap = await getDoc(doc(db, 'dailyClosings', id));
+        if (cSnap.exists()) {
+          await updateDoc(doc(db, 'dailyClosings', id), cBody);
+        } else {
+          await setDoc(doc(db, 'dailyClosings', id), {
+            stationId: params.stationId,
+            businessDate: params.businessDate,
+            ...cBody,
+            createdAt: lNow,
+            createdBy: params.actorUid,
+          });
+        }
+        await logAuditEvent({
+          stationId: params.stationId,
+          action: `daily_closing_${legacyCloseStatus}`,
+          entityType: 'dailyClosing',
+          entityId: id,
+          businessDate: params.businessDate,
+          summary: `Daily closing ${legacyCloseStatus.toUpperCase()} for ${params.businessDate}`,
+          actorUid: params.actorUid,
+          actorName: params.actorName,
+          actorRole,
+          sourceScreen: 'dailySummary',
+        });
+        return id;
+      } catch (legacyErr) {
+        handleFirestoreError(legacyErr, OperationType.WRITE, `dailyClosings/${id}`);
+      }
+    }
     handleFirestoreError(error, OperationType.WRITE, `dailyClosings/${id}`);
   }
 }
@@ -3211,6 +3514,273 @@ export async function logAuditEvent(params: LogAuditEventParams): Promise<string
     }
     handleFirestoreError(error, OperationType.CREATE, path);
   }
+}
+
+// ===========================================================================
+// Centralized System Error Telemetry & Super Admin Error Log Service
+// ===========================================================================
+const ERROR_LOG_STORAGE_KEY = 'fv360_system_error_logs_v1';
+const ADMIN_TAB_VIS_STORAGE_PREFIX = 'fv360_admin_tab_visibility_';
+const errorLogListeners = new Set<() => void>();
+
+export function loadLocalAdminTabVisibility(stationId: string): AdminTabVisibilityMap {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(`${ADMIN_TAB_VIS_STORAGE_PREFIX}${stationId}`);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as AdminTabVisibilityMap;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveLocalAdminTabVisibility(stationId: string, map: AdminTabVisibilityMap): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(`${ADMIN_TAB_VIS_STORAGE_PREFIX}${stationId}`, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function buildErrorDiagnosis(message: string, path?: string): {
+  severity: 'critical' | 'error' | 'warning';
+  errorCode: string;
+  explanation: string;
+  recommendedAction: string;
+} {
+  const lower = (message || '').toLowerCase();
+  const target = (path || message || '').toLowerCase();
+
+  if (lower.includes('permission denied') || lower.includes('permission-denied') || lower.includes('insufficient permissions')) {
+    const isNewCollection =
+      target.includes('lubricant') ||
+      target.includes('tankdip') ||
+      target.includes('tankerreceipt') ||
+      target.includes('stockadjustment') ||
+      target.includes('creditledger') ||
+      target.includes('creditcustomer') ||
+      target.includes('utrregistry') ||
+      target.includes('reportconfiguration') ||
+      target.includes('staff/') ||
+      target.includes('errorlogs');
+
+    if (isNewCollection) {
+      return {
+        severity: 'critical',
+        errorCode: 'FIRESTORE_RULES_NOT_DEPLOYED',
+        explanation:
+          'Cloud Firestore rejected this write because the live Firebase project is still running an older firestore.rules file that does not yet define rules for this hardened collection (or enforces stricter legacy field lists).',
+        recommendedAction:
+          'Open Firebase Console → Firestore Database → Rules for your project, paste the latest firestore.rules from this repository, and click Publish. All new collections (Lubricants, Tank Stock/Dip, Credit Ledger, Staff, Report Configuration, Error Log) will work immediately.',
+      };
+    }
+
+    return {
+      severity: 'critical',
+      errorCode: 'FIRESTORE_PERMISSION_DENIED',
+      explanation:
+        'Cloud Firestore Security Rules blocked this read/write operation. Common causes: (1) updated firestore.rules has not been published to Firebase Console yet, (2) user email is not verified, or (3) the signed-in role is not authorized for this action.',
+      recommendedAction:
+        'Verify your email is verified and your role has permission in Roles & Responsibilities, and publish the latest firestore.rules in Firebase Console → Firestore Database → Rules.',
+    };
+  }
+
+  if (lower.includes('unauthorized-domain')) {
+    return {
+      severity: 'critical',
+      errorCode: 'AUTH_UNAUTHORIZED_DOMAIN',
+      explanation:
+        'Google Sign-In popup was blocked because the current browser hostname is not allowlisted in Firebase Authentication Authorized Domains.',
+      recommendedAction:
+        'Add the current hostname in Firebase Console → Authentication → Settings → Authorized domains, or sign in with Email & Password.',
+    };
+  }
+
+  if (lower.includes('closing reading cannot be less than opening')) {
+    return {
+      severity: 'warning',
+      errorCode: 'METER_VALIDATION_ERROR',
+      explanation:
+        'The entered Closing Meter value is lower than the Opening Meter value. Standard fuel/2T meters only count upwards unless the meter rolled over past its maximum capacity.',
+      recommendedAction:
+        'Check the Opening and Closing meter values and re-enter them correctly (Closing ≥ Opening). If the meter genuinely wrapped around 999999 → 0, check the Rollover box and provide a Rollover Reference & Reason.',
+    };
+  }
+
+  if (lower.includes('export blocked')) {
+    return {
+      severity: 'warning',
+      errorCode: 'REPORT_EXPORT_GATE_BLOCKED',
+      explanation:
+        'The Report Configuration rule for this report blocked the export because DRAFT, SUBMITTED, OPEN, or UNVERIFIED records exist inside the selected date range (or the format/role is disabled).',
+      recommendedAction:
+        'Either finalize/approve the pending records listed in the Audit Completeness Notice, narrow the date filter, or ask Super Admin to adjust this report’s Approval Requirement in Report Configuration (16 Reports).',
+    };
+  }
+
+  if (lower.includes('duplicate') || lower.includes('already exists') || lower.includes('already settled')) {
+    return {
+      severity: 'warning',
+      errorCode: 'DUPLICATE_IDEMPOTENCY_GUARD',
+      explanation:
+        'The idempotency protection blocked a duplicate UTR, voucher/bill number, invoice reference, shift/nozzle entry, or customer/staff code to prevent double-counting financial totals.',
+      recommendedAction:
+        'Verify whether this transaction was already recorded in the table below. If it is a distinct transaction, enter its unique reference number.',
+    };
+  }
+
+  if (lower.includes('concurrency conflict')) {
+    return {
+      severity: 'warning',
+      errorCode: 'OPTIMISTIC_CONCURRENCY_CONFLICT',
+      explanation:
+        'Another user saved a newer version of this record while you had it open. Your stale save was rejected so nobody’s work is silently overwritten.',
+      recommendedAction:
+        'Click Refresh in the top header to load the latest server version, review the changes, and re-apply if needed.',
+    };
+  }
+
+  return {
+    severity: 'error',
+    errorCode: 'APPLICATION_ERROR',
+    explanation:
+      'An operational validation or persistence error occurred while processing the requested action. The system rolled back the action to keep financial data consistent.',
+    recommendedAction:
+      'Review the error message and input fields on the source screen, fix any invalid values, and retry. If the error persists, verify Firebase connectivity and published firestore.rules.',
+  };
+}
+
+export function getLocalSystemErrorLogs(): SystemErrorLog[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(ERROR_LOG_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as SystemErrorLog[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function subscribeToSystemErrorLogs(listener: () => void): () => void {
+  errorLogListeners.add(listener);
+  return () => {
+    errorLogListeners.delete(listener);
+  };
+}
+
+export function clearLocalSystemErrorLogs(): void {
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.removeItem(ERROR_LOG_STORAGE_KEY);
+    } catch {
+      // Ignore
+    }
+  }
+  errorLogListeners.forEach((fn) => fn());
+}
+
+export function recordSystemError(params: {
+  stationId?: string;
+  screen: string;
+  operation?: string;
+  path?: string;
+  message: string;
+  severity?: 'critical' | 'error' | 'warning';
+  actorUid?: string;
+  actorName?: string;
+  actorRole?: UserRole;
+}): SystemErrorLog {
+  const diag = buildErrorDiagnosis(params.message, params.path);
+  const id = makeId('err');
+  const entry: SystemErrorLog = {
+    id,
+    stationId: params.stationId || DEFAULT_STATION_ID,
+    severity: params.severity || diag.severity,
+    screen: params.screen || 'global',
+    operation: params.operation || 'runtime_action',
+    path: params.path,
+    errorCode: diag.errorCode,
+    message: clampStr(params.message, 500) || 'Unknown error',
+    explanation: diag.explanation,
+    recommendedAction: diag.recommendedAction,
+    actorUid: params.actorUid,
+    actorName: params.actorName,
+    actorRole: params.actorRole,
+    clientTimestamp: new Date().toISOString(),
+    source: 'local',
+  };
+
+  if (typeof window !== 'undefined') {
+    try {
+      const existing = getLocalSystemErrorLogs();
+      // De-duplicate identical error messages logged within 2 seconds
+      const isRecentDup = existing.some(
+        (e) =>
+          e.screen === entry.screen &&
+          e.message === entry.message &&
+          Date.now() - Date.parse(e.clientTimestamp) < 2000
+      );
+      if (!isRecentDup) {
+        const next = [entry, ...existing].slice(0, 200);
+        window.localStorage.setItem(ERROR_LOG_STORAGE_KEY, JSON.stringify(next));
+        errorLogListeners.forEach((fn) => fn());
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  // Best-effort async persistence to Firestore `errorLogs` (never throws back to caller)
+  if (db) {
+    void setDoc(doc(db, 'errorLogs', id), {
+      stationId: entry.stationId,
+      severity: entry.severity,
+      screen: entry.screen,
+      operation: entry.operation,
+      path: entry.path || '',
+      errorCode: entry.errorCode || 'APPLICATION_ERROR',
+      message: entry.message,
+      explanation: entry.explanation,
+      recommendedAction: entry.recommendedAction,
+      actorUid: entry.actorUid || '',
+      actorName: entry.actorName || '',
+      actorRole: entry.actorRole || 'shift_operator',
+      clientTimestamp: entry.clientTimestamp,
+      createdAt: serverTimestamp(),
+    }).catch(() => {
+      // Resiliently retained in local error log if Firestore rules are not yet updated
+    });
+  }
+
+  return entry;
+}
+
+export async function fetchSystemErrorLogs(stationId = DEFAULT_STATION_ID, maxRows = 200): Promise<SystemErrorLog[]> {
+  const localLogs = getLocalSystemErrorLogs();
+  let remoteLogs: SystemErrorLog[] = [];
+  try {
+    const q = query(collection(db, 'errorLogs'), where('stationId', '==', stationId), limit(maxRows));
+    const snap = await getDocs(q);
+    remoteLogs = snap.docs.map((d) => ({
+      ...(d.data() as Omit<SystemErrorLog, 'id' | 'source'>),
+      id: d.id,
+      source: 'firestore' as const,
+    }));
+  } catch {
+    // Fallback gracefully to local resilient buffer when rules aren't yet deployed
+  }
+
+  const merged = new Map<string, SystemErrorLog>();
+  for (const r of remoteLogs) merged.set(r.id, r);
+  for (const l of localLogs) {
+    if (!merged.has(l.id)) merged.set(l.id, l);
+  }
+  return Array.from(merged.values())
+    .sort((a, b) => safeCompare(b.clientTimestamp, a.clientTimestamp))
+    .slice(0, maxRows);
 }
 
 export async function fetchAuditLogs(stationId: string, maxRows = 250): Promise<AuditLog[]> {

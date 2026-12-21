@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -16,6 +16,8 @@ import {
   LogOut,
   Menu,
   Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
   Receipt,
   RefreshCw,
   Settings,
@@ -25,6 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import { canAccessScreen, ROLE_LABELS } from '../utils/calculations';
+import { recordSystemError } from '../services/firestoreService';
 import type { AppScreenId, ModuleConfig, Station, UserProfile, UserRole } from '../types/models';
 import { formatDateDDMMYYYY } from '../utils/formatting';
 
@@ -49,6 +52,13 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'admin', label: 'Admin Panel', icon: ShieldCheck },
   { id: 'superAdmin', label: 'Super Admin', icon: Settings },
 ];
+
+const SIDEBAR_WIDTH_KEY = 'fv360_sidebar_width';
+const SIDEBAR_COLLAPSED_KEY = 'fv360_sidebar_collapsed';
+const MIN_SIDEBAR_WIDTH = 200;
+const MAX_SIDEBAR_WIDTH = 360;
+const DEFAULT_SIDEBAR_WIDTH = 256;
+const COLLAPSED_SIDEBAR_WIDTH = 72;
 
 interface AppShellProps {
   activeScreen: AppScreenId;
@@ -80,7 +90,60 @@ export const AppShell: React.FC<AppShellProps> = ({
   children,
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return window.localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === 'true';
+  });
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    if (typeof window === 'undefined') return DEFAULT_SIDEBAR_WIDTH;
+    const saved = Number(window.localStorage.getItem(SIDEBAR_WIDTH_KEY));
+    if (Number.isFinite(saved) && saved >= MIN_SIDEBAR_WIDTH && saved <= MAX_SIDEBAR_WIDTH) {
+      return saved;
+    }
+    return DEFAULT_SIDEBAR_WIDTH;
+  });
+  const isResizingRef = useRef(false);
   const { theme, toggleTheme } = useTheme();
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(sidebarCollapsed));
+    }
+  }, [sidebarCollapsed]);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(SIDEBAR_WIDTH_KEY, String(sidebarWidth));
+    }
+  }, [sidebarWidth]);
+
+  useEffect(() => {
+    const handleMouseMove = (e: MouseEvent) => {
+      if (!isResizingRef.current) return;
+      const clamped = Math.min(MAX_SIDEBAR_WIDTH, Math.max(MIN_SIDEBAR_WIDTH, e.clientX));
+      setSidebarCollapsed(false);
+      setSidebarWidth(clamped);
+    };
+    const handleMouseUp = () => {
+      if (!isResizingRef.current) return;
+      isResizingRef.current = false;
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+    };
+  }, []);
+
+  const startResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    isResizingRef.current = true;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+  };
 
   const visibleNav = NAV_ITEMS.filter((item) => {
     if (!canAccessScreen(effectiveRole, item.id)) return false;
@@ -97,22 +160,35 @@ export const AppShell: React.FC<AppShellProps> = ({
     setMobileMenuOpen(false);
   };
 
-  const sidebarContent = (
-    <div className="flex flex-col h-full bg-slate-900 text-slate-200">
-      <div className="px-5 py-5 border-b border-slate-800 flex items-center justify-between">
-        <div className="flex items-center gap-2.5 min-w-0">
+  const renderSidebarContent = (collapsed: boolean) => (
+    <div className="flex flex-col h-full bg-slate-900 text-slate-200 select-none">
+      <div className={`${collapsed ? 'px-3 py-4 justify-center' : 'px-4 py-4 justify-between'} border-b border-slate-800 flex items-center gap-2`}>
+        <div className={`flex items-center gap-2.5 min-w-0 ${collapsed ? 'justify-center' : ''}`}>
           <div className="w-8 h-8 rounded-md bg-amber-500/15 border border-amber-400/30 flex items-center justify-center shrink-0">
             <Fuel className="w-4 h-4 text-amber-400" aria-hidden="true" />
           </div>
-          <div className="min-w-0">
-            <div className="font-display text-sm font-bold text-white tracking-tight truncate">
-              FuelVision 360
+          {!collapsed && (
+            <div className="min-w-0">
+              <div className="font-display text-sm font-bold text-white tracking-tight truncate">
+                FuelVision 360
+              </div>
+              <div className="text-[11px] font-semibold text-amber-300 truncate">
+                {station?.name || 'DURAI ENERGY FUELS'}
+              </div>
             </div>
-            <div className="text-[11px] font-semibold text-amber-300 truncate">
-              {station?.name || 'DURAI ENERGY FUELS'}
-            </div>
-          </div>
+          )}
         </div>
+        {!collapsed && (
+          <button
+            type="button"
+            onClick={() => setSidebarCollapsed(true)}
+            title="Collapse sidebar"
+            aria-label="Collapse navigation sidebar"
+            className="hidden lg:inline-flex p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-md shrink-0"
+          >
+            <PanelLeftClose className="w-4 h-4" />
+          </button>
+        )}
         <button
           type="button"
           onClick={() => setMobileMenuOpen(false)}
@@ -123,7 +199,21 @@ export const AppShell: React.FC<AppShellProps> = ({
         </button>
       </div>
 
-      <nav aria-label="Main navigation" className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
+      {collapsed && (
+        <div className="hidden lg:flex justify-center py-2 border-b border-slate-800">
+          <button
+            type="button"
+            onClick={() => setSidebarCollapsed(false)}
+            title="Expand sidebar"
+            aria-label="Expand navigation sidebar"
+            className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-md"
+          >
+            <PanelLeftOpen className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      <nav aria-label="Main navigation" className={`flex-1 ${collapsed ? 'px-2' : 'px-3'} py-4 space-y-1 overflow-y-auto`}>
         {visibleNav.map((item) => {
           const Icon = item.icon;
           const isActive = item.id === activeScreen;
@@ -132,35 +222,39 @@ export const AppShell: React.FC<AppShellProps> = ({
               key={item.id}
               type="button"
               onClick={() => handleNavClick(item.id)}
+              title={item.label}
               aria-current={isActive ? 'page' : undefined}
-              className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-md text-sm font-medium transition-colors whitespace-nowrap ${
+              className={`w-full flex items-center ${collapsed ? 'justify-center px-2' : 'gap-3 px-3'} py-2.5 rounded-md text-sm font-medium transition-colors whitespace-nowrap ${
                 isActive
                   ? 'bg-slate-800 text-white'
                   : 'text-slate-300 hover:bg-slate-800/60 hover:text-white'
               }`}
             >
               <Icon className={`w-4 h-4 shrink-0 ${isActive ? 'text-amber-400' : 'text-slate-400'}`} />
-              <span className="truncate">{item.label}</span>
+              {!collapsed && <span className="truncate">{item.label}</span>}
             </button>
           );
         })}
       </nav>
 
-      <div className="p-4 border-t border-slate-800 space-y-3">
-        <div className="px-1">
-          <div className="text-sm font-medium text-white truncate">{userProfile.displayName}</div>
-          <div className="text-xs text-amber-300 font-medium truncate">
-            {ROLE_LABELS[effectiveRole]}
+      <div className={`${collapsed ? 'p-2' : 'p-4'} border-t border-slate-800 space-y-3`}>
+        {!collapsed && (
+          <div className="px-1">
+            <div className="text-sm font-medium text-white truncate">{userProfile.displayName}</div>
+            <div className="text-xs text-amber-300 font-medium truncate">
+              {ROLE_LABELS[effectiveRole]}
+            </div>
+            <div className="text-[11px] text-slate-400 truncate">{userProfile.email}</div>
           </div>
-          <div className="text-[11px] text-slate-400 truncate">{userProfile.email}</div>
-        </div>
+        )}
         <button
           type="button"
           onClick={onSignOut}
-          className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-md transition-colors whitespace-nowrap"
+          title="Sign Out"
+          className={`w-full flex items-center justify-center ${collapsed ? 'px-2' : 'gap-2 px-3'} py-2 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-md transition-colors whitespace-nowrap`}
         >
-          <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-          Sign Out
+          <LogOut className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+          {!collapsed && <span>Sign Out</span>}
         </button>
       </div>
     </div>
@@ -168,15 +262,31 @@ export const AppShell: React.FC<AppShellProps> = ({
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex">
-      {/* Desktop Left Sidebar */}
-      <aside className="hidden lg:block w-64 shrink-0 border-r border-slate-800 sticky top-0 h-screen no-print">
-        {sidebarContent}
+      {/* Desktop Left Sidebar (Collapsible & Adjustable Width) */}
+      <aside
+        style={{ width: sidebarCollapsed ? COLLAPSED_SIDEBAR_WIDTH : sidebarWidth }}
+        className="hidden lg:block shrink-0 border-r border-slate-800 sticky top-0 h-screen no-print relative transition-[width] duration-150"
+      >
+        {renderSidebarContent(sidebarCollapsed)}
+        {/* Drag handle to resize sidebar width */}
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize navigation sidebar"
+          title="Drag to resize sidebar (double-click to reset)"
+          onMouseDown={startResize}
+          onDoubleClick={() => {
+            setSidebarCollapsed(false);
+            setSidebarWidth(DEFAULT_SIDEBAR_WIDTH);
+          }}
+          className="absolute top-0 right-0 w-1.5 h-full cursor-col-resize hover:bg-amber-400/50 active:bg-amber-400 transition-colors z-20"
+        />
       </aside>
 
       {/* Mobile Drawer */}
       {mobileMenuOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex no-print">
-          <div className="w-72 max-w-[85vw] h-full shadow-xl">{sidebarContent}</div>
+          <div className="w-72 max-w-[85vw] h-full shadow-xl">{renderSidebarContent(false)}</div>
           <button
             type="button"
             aria-label="Close backdrop"
@@ -386,6 +496,13 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         text,
         createdAt: Date.now(),
       };
+      if (type === 'error') {
+        recordSystemError({
+          screen: scope,
+          operation: 'screen_notification_error',
+          message: text,
+        });
+      }
       setToastsByScope((prev) => ({
         ...prev,
         [scope]: [toast, ...(prev[scope] || [])].slice(0, 3),

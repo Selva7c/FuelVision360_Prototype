@@ -1,39 +1,74 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
   ArrowRight,
+  Banknote,
   BookOpen,
+  Bug,
+  Building2,
+  Calculator,
+  Check,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  ClipboardCheck,
+  Clock,
+  Copy,
   Database,
+  Download,
+  Droplets,
   Edit2,
   FileBarChart2,
+  Fuel,
+  Gauge,
+  GitBranch,
+  HardDriveDownload,
   History,
+  IndianRupee,
+  Info,
+  KeyRound,
+  LayoutDashboard,
   Lock,
   Plus,
+  Receipt,
+  RefreshCw,
   Save,
   Search,
+  Settings,
   Shield,
+  ShieldCheck,
+  Sliders,
+  Sparkles,
   Trash2,
   UserCheck,
+  Users,
   UserX,
+  Wallet,
   X,
 } from 'lucide-react';
 import { ScreenToastBar, useScreenToast } from '../components/AppShell';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { parseFriendlyError } from '../firebase';
 import {
+  ADMIN_TOGGLEABLE_TABS,
   ALL_ROLES,
   canAccessAdminTab,
   canAssignRole,
   canEditProtectedField,
+  DUMMY_TEST_ACCOUNTS,
+  getPermissionMatrixRows,
   ROLE_LABELS,
+  ROLE_RESPONSIBILITY_GUIDE,
 } from '../utils/calculations';
 import {
+  clearLocalSystemErrorLogs,
   DEFAULT_MODULE_CONFIG,
   deleteMasterCatalogItem,
   fetchAuditLogs,
   fetchLoaderHistory,
   fetchStationUsers,
+  fetchSystemErrorLogs,
   initializeDefaultStationMasterData,
   load17Dec2026ReferenceRegister,
   saveDispenser,
@@ -48,12 +83,14 @@ import {
   saveShift,
   saveStationConfig,
   saveStationDetails,
+  subscribeToSystemErrorLogs,
   updateFuelRateWithHistory,
   updateUserRoleAndStatus,
   type DeletableMasterCollection,
 } from '../services/firestoreService';
 import type {
   AdminTabId,
+  AdminTabVisibilityMap,
   AuditLog,
   Dispenser,
   ExpenseCategory,
@@ -68,6 +105,7 @@ import type {
   PaymentMode,
   PaymentModeCategory,
   Shift,
+  SystemErrorLog,
   UserProfile,
   ReportApprovalRequirement,
   ReportBusinessDateScope,
@@ -81,23 +119,30 @@ import { ALL_EXPORT_FORMATS, REPORT_APPROVAL_LABELS } from '../utils/exportRepor
 import { DEFAULT_PETTY_CASH_FLOAT } from '../utils/calculations';
 import { formatDateDDMMYYYY, formatINR, formatTimestampIST, getTodayISO } from '../utils/formatting';
 
-const ALL_ADMIN_TABS: Array<{ id: AdminTabId; label: string; superAdminOnly?: boolean }> = [
-  { id: 'station', label: 'A. Station Details' },
-  { id: 'products', label: 'B. Fuel Products' },
-  { id: 'lubricantsCatalog', label: 'Lubricants Catalog' },
-  { id: 'dispensers', label: 'C. Dispensers & Nozzles' },
-  { id: 'tanks', label: 'Fuel Tanks' },
-  { id: 'rates', label: 'D. Fuel Rates' },
-  { id: 'shifts', label: 'E. Shifts' },
-  { id: 'paymentModes', label: 'F. Payment Modes' },
-  { id: 'expenseCategories', label: 'G. Expense Categories' },
-  { id: 'modules', label: 'H. Modules', superAdminOnly: true },
-  { id: 'general', label: 'I. General Settings' },
-  { id: 'staffAudit', label: 'Staff & Audit Log' },
-  { id: 'reportConfig', label: 'Report Configuration (16 Reports)' },
-  { id: 'productGuide', label: 'Product Guide & Formulas' },
-  { id: 'screenFlow', label: 'Screen Flow & Usage Guide' },
-  { id: 'referenceLoader', label: 'Reference Data Loader (17-12-2026)', superAdminOnly: true },
+const ALL_ADMIN_TABS: Array<{
+  id: AdminTabId;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+  superAdminOnly?: boolean;
+}> = [
+  { id: 'station', label: 'A. Station Details', icon: Building2 },
+  { id: 'products', label: 'B. Fuel Products', icon: Fuel },
+  { id: 'lubricantsCatalog', label: 'Lubricants Catalog', icon: Droplets },
+  { id: 'dispensers', label: 'C. Dispensers & Nozzles', icon: Gauge },
+  { id: 'tanks', label: 'Fuel Tanks', icon: Database },
+  { id: 'rates', label: 'D. Fuel Rates', icon: IndianRupee },
+  { id: 'shifts', label: 'E. Shifts', icon: Clock },
+  { id: 'paymentModes', label: 'F. Payment Modes', icon: Wallet },
+  { id: 'expenseCategories', label: 'G. Expense Categories', icon: Receipt },
+  { id: 'modules', label: 'H. Modules', icon: Sliders, superAdminOnly: true },
+  { id: 'general', label: 'I. General Settings', icon: Settings },
+  { id: 'staffAudit', label: 'Staff & Audit Log', icon: Users },
+  { id: 'rolesPermissions', label: 'Roles & Responsibilities', icon: ShieldCheck },
+  { id: 'reportConfig', label: 'Report Configuration (16 Reports)', icon: FileBarChart2, superAdminOnly: true },
+  { id: 'errorLog', label: 'Error Log', icon: Bug, superAdminOnly: true },
+  { id: 'productGuide', label: 'Product Guide & Formulas', icon: Calculator },
+  { id: 'screenFlow', label: 'Screen Flow & Usage Guide', icon: GitBranch },
+  { id: 'referenceLoader', label: 'Reference Data Loader (17-12-2026)', icon: HardDriveDownload, superAdminOnly: true },
 ];
 
 const MODULE_META: Array<{ key: keyof ModuleConfig; label: string; description: string }> = [
@@ -140,12 +185,16 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
   // Respects user requirement: "Keep the fields editable for only super admin"
   const canEditMasterFields = canEditProtectedField(effectiveRole, 'station_config_fields');
 
-  const visibleTabs = useMemo(
-    () => ALL_ADMIN_TABS.filter((t) => canAccessAdminTab(effectiveRole, t.id)),
-    [effectiveRole]
+  const [adminTabVisibility, setAdminTabVisibility] = useState<AdminTabVisibilityMap>(
+    () => masterData.config?.adminTabVisibility || {}
   );
 
-  const [activeTab, setActiveTab] = useState<AdminTabId>('station');
+  const visibleTabs = useMemo(
+    () => ALL_ADMIN_TABS.filter((t) => canAccessAdminTab(effectiveRole, t.id, adminTabVisibility)),
+    [effectiveRole, adminTabVisibility]
+  );
+
+  const [activeTab, setActiveTab] = useState<AdminTabId>(() => visibleTabs[0]?.id || 'station');
   const [saving, setSaving] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<{
     collectionName: DeletableMasterCollection;
@@ -153,12 +202,46 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
     label: string;
   } | null>(null);
 
-  // Ensure Admin can never land on excluded tabs (`modules` or `referenceLoader`)
+  // System Error Log state (Super Admin only)
+  const [errorLogs, setErrorLogs] = useState<SystemErrorLog[]>([]);
+  const [errSeverityFilter, setErrSeverityFilter] = useState<'all' | 'critical' | 'error' | 'warning'>('all');
+  const [errScreenFilter, setErrScreenFilter] = useState<string>('all');
+  const [errSearch, setErrSearch] = useState('');
+
+  // Roles & Dummy Accounts copy feedback
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  // Interactive Product Guide Calculator state
+  const [calcTab, setCalcTab] = useState<'retail' | 'tank' | 'cash'>('retail');
+  const [calcOpen, setCalcOpen] = useState('10000');
+  const [calcClose, setCalcClose] = useState('10505');
+  const [calcTest, setCalcTest] = useState('5');
+  const [calcRate, setCalcRate] = useState('102.63');
+  const [calcRollover, setCalcRollover] = useState(false);
+  const [calcMeterCap, setCalcMeterCap] = useState('999999.99');
+  const [calcTankOpen, setCalcTankOpen] = useState('10000');
+  const [calcTankReceipt, setCalcTankReceipt] = useState('6000');
+  const [calcTankSales, setCalcTankSales] = useState('4200');
+  const [calcTankAdj, setCalcTankAdj] = useState('0');
+  const [calcTankDip, setCalcTankDip] = useState('11760');
+  const [calcRetailCash, setCalcRetailCash] = useState('85000');
+  const [calcDrawerExp, setCalcDrawerExp] = useState('1200');
+  const [calcPettyExp, setCalcPettyExp] = useState('600');
+  const [calcLubesCash, setCalcLubesCash] = useState('3450');
+  const [calcPhysicalCash, setCalcPhysicalCash] = useState('83500');
+
+  // Interactive Clickable Screen Flow state
+  const [selectedFlowIdx, setSelectedFlowIdx] = useState<number>(0);
+  const [showAllFlowCards, setShowAllFlowCards] = useState<boolean>(false);
+  const flowDetailRef = useRef<HTMLDivElement | null>(null);
+
+  // Ensure Admin can never land on excluded or Super Admin-disabled tabs
   useEffect(() => {
-    if (!canAccessAdminTab(effectiveRole, activeTab)) {
-      setActiveTab('station');
+    if (!canAccessAdminTab(effectiveRole, activeTab, adminTabVisibility)) {
+      const fallback = visibleTabs[0]?.id || 'station';
+      if (fallback !== activeTab) setActiveTab(fallback);
     }
-  }, [activeTab, effectiveRole]);
+  }, [activeTab, effectiveRole, adminTabVisibility, visibleTabs]);
 
   // Station Details
   const [stationName, setStationName] = useState('');
@@ -264,6 +347,7 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
     }
     if (masterData.config) {
       setModules({ ...DEFAULT_MODULE_CONFIG, ...masterData.config.modules });
+      setAdminTabVisibility(masterData.config.adminTabVisibility || {});
       setCurrency(masterData.config.currency || 'INR');
       setCurrencySymbol(masterData.config.currencySymbol || '₹');
       setDateFormat(masterData.config.dateFormat || 'DD-MM-YYYY');
@@ -281,6 +365,16 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
     }
   }, [masterData, nozDispenserId, rateProductId]);
 
+  // Live error log subscription for Super Admin (immediately shows any error thrown on any screen)
+  useEffect(() => {
+    if (!isSuperAdmin) return;
+    const refreshLogs = () => {
+      void fetchSystemErrorLogs(stationId).then(setErrorLogs);
+    };
+    refreshLogs();
+    return subscribeToSystemErrorLogs(refreshLogs);
+  }, [isSuperAdmin, stationId]);
+
   useEffect(() => {
     if (activeTab === 'staffAudit') {
       void Promise.all([fetchStationUsers(stationId), fetchAuditLogs(stationId)])
@@ -291,6 +385,8 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
         .catch((err) => notify('error', parseFriendlyError(err)));
     } else if (activeTab === 'referenceLoader' && isSuperAdmin) {
       void fetchLoaderHistory(stationId).then(setLoaderHistory);
+    } else if (activeTab === 'errorLog' && isSuperAdmin) {
+      void fetchSystemErrorLogs(stationId).then(setErrorLogs);
     }
   }, [activeTab, stationId, isSuperAdmin, notify]);
 
@@ -369,15 +465,20 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
 
       {/* Role Context Banner */}
       <div className="bg-white border border-slate-200 rounded-lg p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
-        <div>
-          <strong className="text-slate-900 font-display text-sm">
-            {isSuperAdmin ? 'Super Admin Console — Full System Authority' : 'Admin Panel — Station Administration'}
-          </strong>
-          <p className="text-slate-500 mt-0.5">
-            {isSuperAdmin
-              ? 'Full access including H. Modules, 17-12-2026 Reference Data Loader, Super Admin role governance, and editable master configuration fields.'
-              : 'Full access to permitted administrative categories & Shared Staff Management. H. Modules, Reference Data Loaders, and Super Admin role assignment are strictly excluded. Protected master fields are editable by Super Admin only.'}
-          </p>
+        <div className="flex items-start gap-3">
+          <div className="w-9 h-9 rounded-lg bg-slate-900 text-amber-400 flex items-center justify-center shrink-0">
+            <ShieldCheck className="w-5 h-5" aria-hidden="true" />
+          </div>
+          <div>
+            <strong className="text-slate-900 font-display text-sm">
+              {isSuperAdmin ? 'Super Admin Console — Full System Authority' : 'Admin Panel — Station Administration'}
+            </strong>
+            <p className="text-slate-500 mt-0.5">
+              {isSuperAdmin
+                ? 'Full access including H. Modules, Report Configuration (16 Reports), System Error Log, Roles & Responsibilities (Admin Visibility Toggles), 17-12-2026 Reference Loader, and full master CRUD.'
+                : 'Access to permitted administrative tabs (dynamically synced with Super Admin visibility toggles) & Shared Staff Management. H. Modules, Report Configuration, Error Log, Reference Loader, and Super Admin role assignment are strictly excluded.'}
+            </p>
+          </div>
         </div>
         {!canEditMasterFields && (
           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-amber-50 border border-amber-200 text-amber-900 rounded font-semibold">
@@ -414,22 +515,32 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
         </div>
       )}
 
-      {/* Horizontal Section Tabs (H. Modules & Reference Loader strictly hidden/blocked for Admin) */}
-      <div className="bg-white border border-slate-200 rounded-lg p-2 flex flex-wrap gap-1">
-        {visibleTabs.map((t) => (
-          <button
-            key={t.id}
-            type="button"
-            onClick={() => setActiveTab(t.id)}
-            className={`px-3 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-              activeTab === t.id
-                ? 'bg-slate-900 text-white'
-                : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-            }`}
-          >
-            {t.label}
-          </button>
-        ))}
+      {/* Horizontal Section Tabs with Icons (Dynamic Admin Visibility + Super Admin Exclusions) */}
+      <div className="bg-white border border-slate-200 rounded-lg p-2 flex flex-wrap gap-1.5">
+        {visibleTabs.map((t) => {
+          const TabIcon = t.icon;
+          const isActive = activeTab === t.id;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setActiveTab(t.id)}
+              className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                isActive
+                  ? 'bg-slate-900 text-white shadow-xs'
+                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+              }`}
+            >
+              <TabIcon className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-amber-400' : 'text-slate-500'}`} aria-hidden="true" />
+              <span>{t.label}</span>
+              {t.id === 'errorLog' && errorLogs.length > 0 && (
+                <span className={`ml-0.5 px-1.5 py-0.5 text-[10px] font-bold rounded-full font-num ${isActive ? 'bg-red-500 text-white' : 'bg-red-100 text-red-700'}`}>
+                  {errorLogs.length}
+                </span>
+              )}
+            </button>
+          );
+        })}
       </div>
 
       {/* A. Station Details */}
@@ -1860,8 +1971,282 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
         </div>
       )}
 
-      {/* Report Configuration (16 Reports) */}
-      {activeTab === 'reportConfig' && (
+      {/* Roles & Responsibilities + Dynamic Admin Visibility Toggles + Dummy Test Accounts */}
+      {activeTab === 'rolesPermissions' && (
+        <div className="space-y-6 text-xs">
+          {/* Header Banner */}
+          <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-2">
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-lg bg-slate-900 text-amber-400 flex items-center justify-center shrink-0">
+                <ShieldCheck className="w-4 h-4" aria-hidden="true" />
+              </div>
+              <div>
+                <h2 className="font-display text-base font-bold text-slate-900">
+                  Roles, Responsibilities &amp; Permission Matrix (5-Role RBAC)
+                </h2>
+                <p className="text-slate-500">
+                  Authoritative role hierarchy enforced across UI screens, Cloud Functions, and Firestore Security Rules.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {/* Super Admin Dynamic Controls: Toggle Which Admin Tabs Admin Can See */}
+          {isSuperAdmin && (
+            <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <Sliders className="w-4 h-4 text-slate-900 mt-0.5 shrink-0" aria-hidden="true" />
+                  <div>
+                    <h3 className="font-display text-sm font-bold text-slate-900">
+                      Admin Panel Module Visibility (Controlled by Super Admin)
+                    </h3>
+                    <p className="text-slate-500 mt-0.5">
+                      Toggle any Admin tab OFF below and Admin immediately stops seeing or accessing it (e.g., disable Fuel Products &amp; Lubricants Catalog and Admin cannot see either). <strong>H. Modules</strong>, <strong>Report Configuration (16 Reports)</strong>, <strong>Error Log</strong>, and <strong>Reference Data Loader</strong> are permanently Super Admin-only.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() =>
+                    void runAction(
+                      () =>
+                        saveStationConfig(
+                          {
+                            stationId,
+                            modules,
+                            adminTabVisibility,
+                            currency,
+                            currencySymbol,
+                            dateFormat,
+                            reportFooterNote,
+                            allowOperatorEditDrafts,
+                            requireClosingRemarks,
+                            pettyCashFloatAmount: Number(pettyCashFloatAmount) || DEFAULT_PETTY_CASH_FLOAT,
+                            defaultMeterCapacity: Number(defaultMeterCapacity) || 999999.99,
+                          },
+                          userProfile.uid,
+                          userProfile.displayName,
+                          effectiveRole,
+                          true
+                        ),
+                      'Admin Panel tab visibility updated and synchronized immediately.'
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 px-4 py-2 font-semibold text-white bg-slate-900 rounded-md hover:bg-slate-800 whitespace-nowrap"
+                >
+                  <Save className="w-3.5 h-3.5" /> Save Admin Visibility
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {ADMIN_TOGGLEABLE_TABS.map((item) => {
+                  const enabledForAdmin = adminTabVisibility[item.id] !== false;
+                  return (
+                    <label
+                      key={item.id}
+                      className={`p-3 rounded-md border flex items-start justify-between gap-3 cursor-pointer transition-colors ${
+                        enabledForAdmin
+                          ? 'bg-emerald-50/40 border-emerald-200'
+                          : 'bg-slate-50 border-slate-200 opacity-80'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="font-semibold text-slate-900">{item.label}</div>
+                        <div className="text-[11px] text-slate-500 mt-0.5">{item.description}</div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0 pt-0.5">
+                        <input
+                          type="checkbox"
+                          checked={enabledForAdmin}
+                          onChange={(e) =>
+                            setAdminTabVisibility((prev) => ({
+                              ...prev,
+                              [item.id]: e.target.checked,
+                            }))
+                          }
+                          className="w-4 h-4 accent-slate-900"
+                        />
+                        <span className={`text-[10px] font-bold w-14 text-right ${enabledForAdmin ? 'text-emerald-700' : 'text-red-700'}`}>
+                          {enabledForAdmin ? 'VISIBLE' : 'HIDDEN'}
+                        </span>
+                      </div>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* 5 Visual Role Cards with Real-World Examples */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {ROLE_RESPONSIBILITY_GUIDE.map((r) => (
+              <div key={r.role} className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
+                <div className="flex items-start justify-between gap-2 border-b border-slate-100 pb-2.5">
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-8 h-8 rounded-md bg-slate-900 text-amber-400 flex items-center justify-center shrink-0">
+                      <Shield className="w-4 h-4" aria-hidden="true" />
+                    </div>
+                    <div>
+                      <h3 className="font-display text-sm font-bold text-slate-900">{r.label}</h3>
+                      <p className="text-[11px] text-slate-500">{r.tagline}</p>
+                    </div>
+                  </div>
+                  <span className="px-2 py-0.5 text-[10px] font-num font-semibold bg-slate-100 text-slate-700 rounded">
+                    {r.role}
+                  </span>
+                </div>
+
+                <div>
+                  <div className="font-semibold text-slate-900 mb-1 flex items-center gap-1">
+                    <LayoutDashboard className="w-3.5 h-3.5 text-sky-600" /> Screens Visible:
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {r.canSeeScreens.map((sc) => (
+                      <span key={sc} className="px-2 py-0.5 bg-sky-50 border border-sky-200 text-sky-900 rounded text-[11px]">
+                        {sc}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="font-semibold text-emerald-800 mb-1 flex items-center gap-1">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" /> Key Responsibilities (What They Can Do):
+                  </div>
+                  <ul className="list-disc list-inside space-y-1 text-slate-700">
+                    {r.keyResponsibilities.map((item) => (
+                      <li key={item}>{item}</li>
+                    ))}
+                  </ul>
+                </div>
+
+                <div>
+                  <div className="font-semibold text-red-800 mb-1 flex items-center gap-1">
+                    <Lock className="w-3.5 h-3.5 text-red-600" /> Restrictions (What They Cannot Do):
+                  </div>
+                  <ul className="list-disc list-inside space-y-1 text-slate-600">
+                    {r.cannotDo.map((item) => (
+                      <li key={item}>{item}</li>
+                    ))}
+                  </ul>
+                </div>
+
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-md text-amber-950">
+                  <div className="font-semibold flex items-center gap-1 mb-0.5">
+                    <Sparkles className="w-3.5 h-3.5 text-amber-600" /> Real-Life Example:
+                  </div>
+                  <p>{r.realWorldExample}</p>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Dummy Test Credentials (All Roles Except Super Admin) */}
+          <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
+            <div className="flex items-start gap-2.5">
+              <KeyRound className="w-4 h-4 text-slate-900 mt-0.5 shrink-0" aria-hidden="true" />
+              <div>
+                <h3 className="font-display text-sm font-bold text-slate-900">
+                  Dummy Test User Accounts (All Roles Except Super Admin)
+                </h3>
+                <p className="text-slate-500 mt-0.5">
+                  Register these demo emails on the Sign In screen (<strong>Register Staff</strong> tab) → verify email → assign their role below in <strong>Staff &amp; Audit Log</strong> to test every role end-to-end. Super Admin credentials are never exposed as dummy accounts.
+                </p>
+              </div>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {DUMMY_TEST_ACCOUNTS.map((acc) => (
+                <div key={acc.role} className="p-4 border border-slate-200 rounded-lg bg-slate-50/70 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-display font-bold text-sm text-slate-900">{acc.roleLabel}</span>
+                    <span className="px-2 py-0.5 text-[10px] font-semibold bg-slate-900 text-amber-300 rounded">
+                      {acc.displayName}
+                    </span>
+                  </div>
+                  <div className="space-y-1 font-num text-[11px]">
+                    <div className="flex items-center justify-between gap-2 bg-white px-2.5 py-1.5 border border-slate-200 rounded">
+                      <span><strong>User ID:</strong> {acc.email}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(acc.email);
+                          setCopiedKey(`${acc.role}_email`);
+                          setTimeout(() => setCopiedKey(null), 1500);
+                        }}
+                        className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900"
+                      >
+                        {copiedKey === `${acc.role}_email` ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                        {copiedKey === `${acc.role}_email` ? 'Copied' : 'Copy'}
+                      </button>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 bg-white px-2.5 py-1.5 border border-slate-200 rounded">
+                      <span><strong>Password:</strong> {acc.password}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(acc.password);
+                          setCopiedKey(`${acc.role}_pwd`);
+                          setTimeout(() => setCopiedKey(null), 1500);
+                        }}
+                        className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900"
+                      >
+                        {copiedKey === `${acc.role}_pwd` ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                        {copiedKey === `${acc.role}_pwd` ? 'Copied' : 'Copy'}
+                      </button>
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-slate-600">{acc.scopeSummary}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Compact Authoritative Permission Matrix Table */}
+          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center gap-2">
+              <Shield className="w-4 h-4 text-slate-700" />
+              <h3 className="font-display text-sm font-bold text-slate-900">
+                Complete Authoritative Permission Matrix ({getPermissionMatrixRows().length} Permissions)
+              </h3>
+            </div>
+            <div className="overflow-x-auto max-h-96 overflow-y-auto">
+              <table className="w-full text-left border-collapse text-[11px]">
+                <thead className="sticky top-0 bg-slate-50 border-b border-slate-200">
+                  <tr className="text-slate-600 font-semibold">
+                    <th className="py-2 px-4">Permission Key</th>
+                    <th className="py-2 px-2 text-center">Shift Operator</th>
+                    <th className="py-2 px-2 text-center">Supervisor</th>
+                    <th className="py-2 px-2 text-center">Owner</th>
+                    <th className="py-2 px-2 text-center">Admin</th>
+                    <th className="py-2 px-2 text-center">Super Admin</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  {getPermissionMatrixRows().map((row) => (
+                    <tr key={row.permission}>
+                      <td className="py-1.5 px-4 font-num text-slate-800">{row.permission}</td>
+                      {([row.shift_operator, row.supervisor_manager, row.owner, row.admin, row.super_admin] as boolean[]).map((ok, i) => (
+                        <td key={i} className="py-1.5 px-2 text-center">
+                          {ok ? (
+                            <span className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-emerald-100 text-emerald-700 font-bold">✓</span>
+                          ) : (
+                            <span className="text-slate-300">—</span>
+                          )}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Report Configuration (16 Reports) — STRICTLY SUPER ADMIN ONLY */}
+      {activeTab === 'reportConfig' && isSuperAdmin && (
         <ReportConfigurationPanel
           configs={masterData.reportConfigurations}
           userProfile={userProfile}
@@ -1871,390 +2256,955 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
         />
       )}
 
-      {/* Product Guide & Formulas */}
-      {activeTab === 'productGuide' && (
-        <div className="space-y-5 text-xs leading-relaxed text-slate-700">
-          <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-2">
-            <div className="flex items-center gap-2">
-              <BookOpen className="w-4 h-4 text-slate-900" aria-hidden="true" />
-              <h2 className="font-display text-base font-bold text-slate-900">
-                Product Guide &amp; Authoritative Financial Formulas — DURAI ENERGY FUELS
-              </h2>
-            </div>
-            <p className="text-slate-600">
-              FuelVision 360 enforces one single-source-of-truth calculation engine across every screen, Daily Summary, and all 16 Reports. No screen invents its own totals, and historical records (including the 17-12-2026 baseline) are never silently altered.
-            </p>
-          </div>
+      {/* System Error Log — STRICTLY SUPER ADMIN ONLY */}
+      {activeTab === 'errorLog' && isSuperAdmin && (() => {
+        const screens = Array.from(new Set(errorLogs.map((e) => e.screen))).sort();
+        const q = errSearch.trim().toLowerCase();
+        const filtered = errorLogs.filter((e) => {
+          if (errSeverityFilter !== 'all' && e.severity !== errSeverityFilter) return false;
+          if (errScreenFilter !== 'all' && e.screen !== errScreenFilter) return false;
+          if (!q) return true;
+          return (
+            e.message.toLowerCase().includes(q) ||
+            e.explanation.toLowerCase().includes(q) ||
+            e.recommendedAction.toLowerCase().includes(q) ||
+            e.screen.toLowerCase().includes(q) ||
+            (e.errorCode || '').toLowerCase().includes(q)
+          );
+        });
+        const criticalCount = errorLogs.filter((e) => e.severity === 'critical').length;
+        const errorCount = errorLogs.filter((e) => e.severity === 'error').length;
+        const warningCount = errorLogs.filter((e) => e.severity === 'warning').length;
 
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-2">
-              <h3 className="font-display text-sm font-bold text-slate-900">1. Retail MS &amp; HSD Nozzle Sales</h3>
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded font-num text-[11px] space-y-1">
-                <div><strong>Net Litres</strong> = Closing Meter − Opening Meter − Testing (L)</div>
-                <div><strong>Sales Amount (₹)</strong> = Net Litres × Applicable Selling Rate (₹/L)</div>
-                <div><strong>Meter Rollover Net Litres</strong> = (Configured Meter Capacity − Opening + Closing) − Testing</div>
+        const handleExportErrorsCsv = () => {
+          const header = ['Timestamp', 'Severity', 'Screen', 'Error Code', 'Message', 'Detailed Explanation', 'Recommended Fix'];
+          const rows = filtered.map((e) => [
+            e.clientTimestamp,
+            e.severity.toUpperCase(),
+            e.screen,
+            e.errorCode || '',
+            e.message,
+            e.explanation,
+            e.recommendedAction,
+          ]);
+          const csv = [header, ...rows]
+            .map((r) => r.map((cell) => `"${String(cell ?? '').replace(/"/g, '""')}"`).join(','))
+            .join('\n');
+          const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `fuelvision360_error_log_${getTodayISO()}.csv`;
+          a.click();
+          URL.revokeObjectURL(url);
+        };
+
+        return (
+          <div className="space-y-5 text-xs">
+            {/* Header & Enterprise Architecture Note */}
+            <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <div className="w-9 h-9 rounded-lg bg-red-600 text-white flex items-center justify-center shrink-0">
+                    <Bug className="w-5 h-5" aria-hidden="true" />
+                  </div>
+                  <div>
+                    <h2 className="font-display text-base font-bold text-slate-900">
+                      System Error Log &amp; Diagnostics (Super Admin Only)
+                    </h2>
+                    <p className="text-slate-500 mt-0.5">
+                      Every error displayed anywhere in FuelVision 360 is automatically captured here with its exact source screen, diagnostic code, plain-English explanation, and recommended resolution.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void fetchSystemErrorLogs(stationId).then(setErrorLogs)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-300 rounded-md hover:bg-slate-50 font-medium"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" /> Refresh
+                  </button>
+                  <button
+                    type="button"
+                    disabled={filtered.length === 0}
+                    onClick={handleExportErrorsCsv}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-300 rounded-md hover:bg-slate-50 font-medium disabled:opacity-40"
+                  >
+                    <Download className="w-3.5 h-3.5" /> Export CSV
+                  </button>
+                  <button
+                    type="button"
+                    disabled={errorLogs.length === 0}
+                    onClick={() => {
+                      clearLocalSystemErrorLogs();
+                      void fetchSystemErrorLogs(stationId).then(setErrorLogs);
+                      notify('success', 'Local session error buffer cleared.');
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-red-200 text-red-700 rounded-md hover:bg-red-50 font-medium disabled:opacity-40"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" /> Clear Local Buffer
+                  </button>
+                </div>
               </div>
-              <ul className="list-disc list-inside space-y-1 text-slate-600">
-                <li><strong>Opening Carryover:</strong> Suggested strictly from the prior <strong>APPROVED</strong> shift&apos;s closing reading (never from DRAFT or SUBMITTED shifts). Overriding requires a mandatory reason.</li>
-                <li><strong>Validation:</strong> Closing ≥ Opening (unless explicit Rollover flag + reference + reason), Testing ≥ 0, Net Litres ≥ 0, Rate &gt; 0.</li>
-                <li><strong>Historical Rate Protection:</strong> Effective-date rate history ensures past dates always use the rate valid on that business date.</li>
-              </ul>
-            </div>
 
-            <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-2">
-              <h3 className="font-display text-sm font-bold text-slate-900">2. Tank Stock, Tanker Receipts &amp; Tank Dips</h3>
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded font-num text-[11px] space-y-1">
-                <div><strong>Closing Book Stock</strong> = Opening Book Stock + Approved Tanker Receipts − Meter Sales ± Approved Stock Adjustments</div>
-                <div><strong>Stock Variance (L)</strong> = Physical Dip Stock − Closing Book Stock</div>
+              <div className="p-3.5 bg-sky-50 border border-sky-200 rounded-md text-sky-950 flex items-start gap-2.5">
+                <Info className="w-4 h-4 text-sky-700 shrink-0 mt-0.5" aria-hidden="true" />
+                <div>
+                  <strong>How Professional Production Apps Log Errors:</strong> FuelVision 360 uses a two-tier telemetry pipeline — (1) every client/Firestore error is persisted immediately to a resilient local ring buffer (so even Firestore permission errors themselves are never lost), and (2) asynchronously written to the Super Admin-only Firestore <code className="font-num">errorLogs</code> collection (in full cloud production, this pairs with Google Cloud Logging / Sentry for alerts).
+                </div>
               </div>
-              <ul className="list-disc list-inside space-y-1 text-slate-600">
-                <li><strong>Dip Independence:</strong> Tank dip variance NEVER automatically changes Book Stock. Only an explicitly authorized Stock Adjustment alters Book Stock.</li>
-                <li><strong>Capacity Guardrail:</strong> Tank capacity (e.g., 20,000 L) blocks abnormal tanker receipts (such as 10,12,000.47 L) or forces mandatory exception review before acceptance.</li>
-                <li><strong>Lifecycle:</strong> Tank Dips enforce DRAFT → SUBMITTED → APPROVED (immutable once approved).</li>
-              </ul>
             </div>
 
-            <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-2">
-              <h3 className="font-display text-sm font-bold text-slate-900">3. Collections, Payment Custody &amp; UTR Settlement</h3>
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded font-num text-[11px] space-y-1">
-                <div><strong>Total Received Collections</strong> = Retail Cash + UPI/Paytm + Card/POS + Other</div>
-                <div><strong>Total Accounted Sales</strong> = Total Received Collections + Credit Sales (Receivables)</div>
-                <div><strong>Sales vs Accounted Diff</strong> = Combined Fuel Sales − Total Accounted Sales</div>
+            {/* Severity Summary KPIs */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="bg-white border border-slate-200 rounded-lg p-4">
+                <div className="text-slate-500 font-medium">Total Logged</div>
+                <div className="mt-1 font-num text-xl font-bold text-slate-900">{errorLogs.length}</div>
               </div>
-              <ul className="list-disc list-inside space-y-1 text-slate-600">
-                <li><strong>Digital Lifecycle:</strong> Digital receipts (UPI / Paytm / Card / POS) always start as <strong>PENDING</strong> → <strong>SUBMITTED</strong> → <strong>SETTLED</strong>. Card/POS is never merged into physical drawer cash.</li>
-                <li><strong>UTR Idempotency:</strong> Normalized UTRs are registered in an atomic `utrRegistry`; concurrent or repeated settlement of the same UTR is blocked. Reversals create an independent reversal record rather than deleting history.</li>
-              </ul>
-            </div>
-
-            <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-2">
-              <h3 className="font-display text-sm font-bold text-slate-900">4. Cash Denominations, Petty Cash &amp; Daily Reconciliation</h3>
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded font-num text-[11px] space-y-1">
-                <div><strong>Physical Cash Total</strong> = Σ (Note/Coin Value × Count) across ₹500 to ₹1</div>
-                <div><strong>Expected Drawer Cash</strong> = Retail Cash Collections − Cash Drawer Expenses</div>
-                <div><strong>Cash Reconciliation Diff</strong> = Actual Physical Cash − Expected Drawer Cash</div>
+              <div className="bg-red-50 border border-red-200 rounded-lg p-4">
+                <div className="text-red-700 font-medium">Critical (Permissions / Rules)</div>
+                <div className="mt-1 font-num text-xl font-bold text-red-900">{criticalCount}</div>
               </div>
-              <ul className="list-disc list-inside space-y-1 text-slate-600">
-                <li><strong>Strict Custody Separation:</strong> The ₹5,000 Petty Cash Float, Lubricants Cash, Digital Collections, Card/POS Collections, and Credit Receivables are tracked in separate custody buckets and never double-counted into Drawer Cash.</li>
-                <li><strong>Short / Excess Cash:</strong> Negative difference displays as <em>Cash Reconciliation Difference (Short Cash)</em>; positive displays as <em>(Excess Cash)</em>. Differences are never auto-posted as expenses or profit.</li>
-              </ul>
-            </div>
-
-            <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-2">
-              <h3 className="font-display text-sm font-bold text-slate-900">5. Credit Ledger &amp; Customer Identity Integrity</h3>
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded font-num text-[11px] space-y-1">
-                <div><strong>Customer Outstanding</strong> = Σ Credit Sales − Σ Credit Collections ± Approved Adjustments</div>
+              <div className="bg-orange-50 border border-orange-200 rounded-lg p-4">
+                <div className="text-orange-700 font-medium">Runtime Errors</div>
+                <div className="mt-1 font-num text-xl font-bold text-orange-900">{errorCount}</div>
               </div>
-              <ul className="list-disc list-inside space-y-1 text-slate-600">
-                <li><strong>Normalized Customers:</strong> Case/whitespace variants (e.g., &ldquo;Balu &amp; co&rdquo; vs &ldquo;Balu &amp; Co&rdquo;) resolve to one canonical customer identity without silently merging distinct parties.</li>
-                <li><strong>Immutable Ledger:</strong> Every balance is computed directly from ledger rows; duplicate receipt references and unauthorized negative balances are blocked, and corrections use explicit reversals.</li>
-              </ul>
-            </div>
-
-            <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-2">
-              <h3 className="font-display text-sm font-bold text-slate-900">6. Lubricants Stock Ledger &amp; 17-12-2026 Baseline</h3>
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded font-num text-[11px] space-y-1">
-                <div><strong>SKU Closing Stock</strong> = Opening Stock + Purchases − Sales − Approved Write-offs ± Approved Adjustments</div>
+              <div className="bg-amber-50 border border-amber-200 rounded-lg p-4">
+                <div className="text-amber-700 font-medium">Validation / Policy Warnings</div>
+                <div className="mt-1 font-num text-xl font-bold text-amber-900">{warningCount}</div>
               </div>
-              <ul className="list-disc list-inside space-y-1 text-slate-600">
-                <li><strong>Separate Lubes Cash:</strong> Daily Lubricants cash is reported separately and never silently merged into Retail Fuel Drawer Cash.</li>
-                <li><strong>Baseline Preservation:</strong> Historical entries (17-12-2026 baseline, HP SKUTEX 800 ML, 2T Machine 1 meter history, and historical Cash Diff anomaly dates 11-12-2026, 20-12-2026, 21-12-2026) remain visible and untouched.</li>
-              </ul>
             </div>
-          </div>
-        </div>
-      )}
 
-      {/* Screen Flow & Usage Guide */}
-      {activeTab === 'screenFlow' && (
-        <div className="space-y-6 text-xs leading-relaxed text-slate-700">
-          {/* Overview Banner */}
-          <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-3">
-            <div className="flex items-center gap-2">
-              <CheckCircle2 className="w-4 h-4 text-emerald-700" aria-hidden="true" />
-              <h2 className="font-display text-base font-bold text-slate-900">
-                Complete Screen Flow &amp; Operational Usage Guide — DURAI ENERGY FUELS
-              </h2>
-            </div>
-            <p className="text-slate-600">
-              This guide explains the exact end-to-end daily petrol pump workflow across every screen in FuelVision 360: <strong>what each screen is</strong>, <strong>why it exists</strong>, <strong>who uses it</strong>, <strong>how to operate it step by step</strong>, and <strong>how data flows from shift opening to final owner verification and statutory reporting</strong>.
-            </p>
-
-            {/* Visual End-to-End Daily Flow Pipeline */}
-            <div className="pt-2">
-              <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 mb-2">
-                End-to-End Daily Business-Date Workflow (Follow in Sequence)
+            {/* Filters */}
+            <div className="bg-white border border-slate-200 rounded-lg p-4 flex flex-wrap items-center gap-3">
+              <div className="relative flex-1 min-w-[200px]">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
+                <input
+                  type="text"
+                  value={errSearch}
+                  onChange={(e) => setErrSearch(e.target.value)}
+                  placeholder="Search error message, code, explanation, or screen..."
+                  className="w-full pl-8 pr-3 py-1.5 border border-slate-300 rounded-md"
+                />
               </div>
-              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                {[
-                  '1. Dashboard (Select Date)',
-                  '2. Retail MS & HSD (Meter Readings)',
-                  '3. Tank Stock & Dip (Receipts & Dip)',
-                  '4. Collections (Cash / UPI / POS / Credit)',
-                  '5. Credit Ledger (Party Slips & Receipts)',
-                  '6. Cash Denominations (Note/Coin Count)',
-                  '7. Expenses (Vouchers & Custody)',
-                  '8. Lubricants (SKU & 2T — Optional)',
-                  '9. Daily Summary (Reconcile & Close)',
-                  '10. Reports & Audit (16 Reports)',
-                  '11. Admin / Super Admin (Governance)',
-                ].map((step, idx, arr) => (
-                  <React.Fragment key={step}>
-                    <span className="px-2.5 py-1.5 bg-slate-900 text-white rounded font-medium">
-                      {step}
-                    </span>
-                    {idx < arr.length - 1 && (
-                      <ArrowRight className="w-3.5 h-3.5 text-slate-400 shrink-0" aria-hidden="true" />
-                    )}
-                  </React.Fragment>
+              <select
+                value={errSeverityFilter}
+                onChange={(e) => setErrSeverityFilter(e.target.value as 'all' | 'critical' | 'error' | 'warning')}
+                className="px-3 py-1.5 border border-slate-300 rounded-md"
+              >
+                <option value="all">All Severities</option>
+                <option value="critical">Critical Only</option>
+                <option value="error">Error Only</option>
+                <option value="warning">Warning Only</option>
+              </select>
+              <select
+                value={errScreenFilter}
+                onChange={(e) => setErrScreenFilter(e.target.value)}
+                className="px-3 py-1.5 border border-slate-300 rounded-md"
+              >
+                <option value="all">All Screens</option>
+                {screens.map((sc) => (
+                  <option key={sc} value={sc}>{sc}</option>
                 ))}
+              </select>
+            </div>
+
+            {/* Error Cards List */}
+            <div className="space-y-3">
+              {filtered.length === 0 ? (
+                <div className="bg-white border border-slate-200 rounded-lg p-8 text-center text-slate-500 space-y-2">
+                  <CheckCircle2 className="w-8 h-8 text-emerald-600 mx-auto" />
+                  <div className="font-semibold text-slate-800">No errors match your current filter.</div>
+                  <p>Whenever any error is displayed on any screen, it will appear here automatically with full diagnostic details.</p>
+                </div>
+              ) : (
+                filtered.map((err) => (
+                  <div key={err.id} className="bg-white border border-slate-200 rounded-lg p-4 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded font-bold uppercase text-[10px] ${
+                            err.severity === 'critical'
+                              ? 'bg-red-100 text-red-800'
+                              : err.severity === 'warning'
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-orange-100 text-orange-800'
+                          }`}
+                        >
+                          <AlertCircle className="w-3 h-3" />
+                          {err.severity}
+                        </span>
+                        <span className="px-2 py-0.5 bg-slate-100 text-slate-800 rounded font-semibold">
+                          Screen: {err.screen}
+                        </span>
+                        {err.errorCode && (
+                          <span className="px-2 py-0.5 bg-slate-900 text-amber-300 rounded font-num text-[10px]">
+                            {err.errorCode}
+                          </span>
+                        )}
+                        <span className="text-[10px] text-slate-400 font-num">({err.source})</span>
+                      </div>
+                      <span className="font-num text-[11px] text-slate-500">
+                        {formatTimestampIST(err.createdAt || err.clientTimestamp)}
+                      </span>
+                    </div>
+
+                    <div className="p-2.5 bg-red-50 border border-red-200 rounded text-red-900 font-medium">
+                      {err.message}
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+                      <div className="p-3 bg-slate-50 border border-slate-200 rounded">
+                        <div className="font-semibold text-slate-900 mb-0.5 flex items-center gap-1">
+                          <Info className="w-3.5 h-3.5 text-sky-600" /> Detailed Explanation (Why It Happened):
+                        </div>
+                        <p className="text-slate-700 leading-relaxed">{err.explanation}</p>
+                      </div>
+                      <div className="p-3 bg-emerald-50 border border-emerald-200 rounded">
+                        <div className="font-semibold text-emerald-900 mb-0.5 flex items-center gap-1">
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" /> Recommended Fix:
+                        </div>
+                        <p className="text-emerald-950 leading-relaxed">{err.recommendedAction}</p>
+                      </div>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Product Guide & Formulas — Interactive Calculator + Worked Examples + Icons */}
+      {activeTab === 'productGuide' && (() => {
+        const o = Number(calcOpen) || 0;
+        const c = Number(calcClose) || 0;
+        const t = Number(calcTest) || 0;
+        const r = Number(calcRate) || 0;
+        const cap = Number(calcMeterCap) || 999999.99;
+        const rawDiff = calcRollover ? cap - o + c : c - o;
+        const calcNetLitres = Math.max(0, Number((rawDiff - t).toFixed(3)));
+        const calcSalesAmt = Number((calcNetLitres * r).toFixed(2));
+
+        const tOpen = Number(calcTankOpen) || 0;
+        const tRec = Number(calcTankReceipt) || 0;
+        const tSale = Number(calcTankSales) || 0;
+        const tAdj = Number(calcTankAdj) || 0;
+        const tDip = Number(calcTankDip) || 0;
+        const tBook = Number((tOpen + tRec - tSale + tAdj).toFixed(2));
+        const tVar = Number((tDip - tBook).toFixed(2));
+        const tCapAlert = tRec > 20000 || tBook > 20000 || tDip > 20000;
+
+        const rCash = Number(calcRetailCash) || 0;
+        const dExp = Number(calcDrawerExp) || 0;
+        const pExp = Number(calcPettyExp) || 0;
+        const lCash = Number(calcLubesCash) || 0;
+        const phys = Number(calcPhysicalCash) || 0;
+        const expDrawer = Number((rCash - dExp).toFixed(2));
+        const cashDiff = Number((phys - expDrawer).toFixed(2));
+        const pettyLeft = Number((5000 - pExp).toFixed(2));
+
+        return (
+          <div className="space-y-6 text-xs leading-relaxed text-slate-700">
+            {/* Hero Intro */}
+            <div className="bg-white border border-slate-200 rounded-lg p-6 flex items-start gap-3">
+              <div className="w-10 h-10 rounded-lg bg-slate-900 text-amber-400 flex items-center justify-center shrink-0">
+                <Calculator className="w-5 h-5" aria-hidden="true" />
+              </div>
+              <div>
+                <h2 className="font-display text-base font-bold text-slate-900">
+                  Interactive Product Guide &amp; Formulas — DURAI ENERGY FUELS
+                </h2>
+                <p className="text-slate-600 mt-1">
+                  Every petrol pump formula explained in plain, student-friendly language with <strong>real numerical examples</strong> and a <strong>live hands-on calculator</strong> below. Try changing any number to see how FuelVision 360 computes totals step by step!
+                </p>
               </div>
             </div>
-          </div>
 
-          {/* 5-Role Handoff & Lifecycle Matrix */}
-          <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-3">
-            <h3 className="font-display text-sm font-bold text-slate-900">
-              Five-Role Operational Handoff &amp; Approval Chain
-            </h3>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
-                    <th className="py-2 px-3">Role</th>
-                    <th className="py-2 px-3">Primary Screens Used</th>
-                    <th className="py-2 px-3">Operational Responsibilities</th>
-                    <th className="py-2 px-3">Explicit Restrictions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200">
-                  <tr>
-                    <td className="py-2.5 px-3 font-semibold text-slate-900 whitespace-nowrap">1. Shift Operator</td>
-                    <td className="py-2.5 px-3">Dashboard, Retail MS &amp; HSD, Tank Stock &amp; Dip, Collections, Credit Ledger, Cash Denominations, Expenses, Lubricants</td>
-                    <td className="py-2.5 px-3">Enter nozzle meter readings, tank dips, daily cash/UPI/card/credit collections, credit slips, note/coin counts, and station vouchers. Save as <strong>DRAFT</strong> and click <strong>Submit for Review</strong>.</td>
-                    <td className="py-2.5 px-3 text-slate-600">Cannot approve own shifts, unlock approved records, settle bank UTRs, close business days, or access Admin/Super Admin.</td>
-                  </tr>
-                  <tr>
-                    <td className="py-2.5 px-3 font-semibold text-slate-900 whitespace-nowrap">2. Supervisor / Manager</td>
-                    <td className="py-2.5 px-3">All Operational Screens, Daily Summary, Reports &amp; Audit</td>
-                    <td className="py-2.5 px-3">Verify submitted shifts &amp; tank dips, approve or return for correction (with mandatory reason), settle digital payments with UTR, approve cash denominations &amp; expenses, and transition Daily Summary to <strong>CLOSED</strong>.</td>
-                    <td className="py-2.5 px-3 text-slate-600">Cannot self-approve own entries, cannot reopen closed days, cannot edit Super Admin config or run Reference Loaders.</td>
-                  </tr>
-                  <tr>
-                    <td className="py-2.5 px-3 font-semibold text-slate-900 whitespace-nowrap">3. Owner</td>
-                    <td className="py-2.5 px-3">Dashboard, Daily Summary, Reports &amp; Audit, Operational Review</td>
-                    <td className="py-2.5 px-3">Audit daily financial reconciliation, mark closed days <strong>VERIFIED</strong>, inspect Cash Diff anomalies &amp; stock variances, authorize exceptional shift unlocks, day reopens, stock adjustments, and payment/expense reversals.</td>
-                    <td className="py-2.5 px-3 text-slate-600">Cannot modify H. Modules or execute 17-12-2026 Reference Data Loaders.</td>
-                  </tr>
-                  <tr>
-                    <td className="py-2.5 px-3 font-semibold text-slate-900 whitespace-nowrap">4. Admin</td>
-                    <td className="py-2.5 px-3">All Operations + Admin Panel (Staff Directory, Reports Config &amp; Master Views)</td>
-                    <td className="py-2.5 px-3">Manage the shared Staff Directory (add/edit/deactivate staff, assign roles up to Admin), review all administrative tabs and Audit Logs.</td>
-                    <td className="py-2.5 px-3 text-slate-600">Strictly excluded from <strong>H. Modules</strong>, <strong>Reference Data Loaders</strong>, <strong>Super Admin role assignment</strong>, and Super Admin-only protected field edits.</td>
-                  </tr>
-                  <tr>
-                    <td className="py-2.5 px-3 font-semibold text-slate-900 whitespace-nowrap">5. Super Admin</td>
-                    <td className="py-2.5 px-3">Full Access to Every Screen &amp; All 16 Super Admin Tabs</td>
-                    <td className="py-2.5 px-3">Full system governance: add/edit/enable/disable/delete master catalogs, update fuel rates, toggle <strong>H. Modules</strong>, configure all <strong>16 Reports</strong>, run <strong>17-12-2026 Reference Register Loader</strong>, and manage Super Admin roles.</td>
-                    <td className="py-2.5 px-3 text-slate-600">Immutable Audit Logs and baseline history cannot be physically erased even by Super Admin.</td>
-                  </tr>
-                </tbody>
-              </table>
+            {/* Interactive Live Formula Playground */}
+            <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-amber-600" aria-hidden="true" />
+                  <h3 className="font-display text-sm font-bold text-slate-900">
+                    Try It Live — Interactive Formula Playground
+                  </h3>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setCalcTab('retail')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md font-medium ${calcTab === 'retail' ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'}`}
+                  >
+                    <Fuel className="w-3.5 h-3.5" /> 1. Nozzle Sales
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCalcTab('tank')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md font-medium ${calcTab === 'tank' ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'}`}
+                  >
+                    <Database className="w-3.5 h-3.5" /> 2. Tank Stock &amp; Dip
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCalcTab('cash')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md font-medium ${calcTab === 'cash' ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'}`}
+                  >
+                    <Banknote className="w-3.5 h-3.5" /> 3. Cash Drawer vs Petty Cash
+                  </button>
+                </div>
+              </div>
+
+              {calcTab === 'retail' && (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-2">
+                  <div className="grid grid-cols-2 gap-3 p-4 bg-slate-50 border border-slate-200 rounded-lg">
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">Opening Meter (L)</label>
+                      <input type="number" value={calcOpen} onChange={(e) => setCalcOpen(e.target.value)} className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded font-num" />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">Closing Meter (L)</label>
+                      <input type="number" value={calcClose} onChange={(e) => setCalcClose(e.target.value)} className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded font-num" />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">Testing / Pump Check (L)</label>
+                      <input type="number" value={calcTest} onChange={(e) => setCalcTest(e.target.value)} className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded font-num" />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">Selling Rate (₹/L)</label>
+                      <input type="number" step="0.01" value={calcRate} onChange={(e) => setCalcRate(e.target.value)} className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded font-num" />
+                    </div>
+                    <div className="col-span-2 flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <label className="inline-flex items-center gap-2 cursor-pointer">
+                        <input type="checkbox" checked={calcRollover} onChange={(e) => setCalcRollover(e.target.checked)} className="w-4 h-4 accent-slate-900" />
+                        <span className="font-medium">Meter Rollover (e.g., 999,999 → 0)</span>
+                      </label>
+                      {calcRollover && (
+                        <input type="number" value={calcMeterCap} onChange={(e) => setCalcMeterCap(e.target.value)} className="w-36 px-2 py-1 bg-white border border-slate-300 rounded font-num" placeholder="Meter Cap" />
+                      )}
+                    </div>
+                  </div>
+                  <div className="p-4 bg-slate-900 text-white rounded-lg space-y-2 font-num">
+                    <div className="text-amber-300 font-sans font-semibold text-xs uppercase tracking-wide">Live Step-by-Step Result</div>
+                    <div>
+                      Step 1 (Meter Diff): {calcRollover ? `(${cap} − ${o} + ${c})` : `(${c} − ${o})`} = <strong>{rawDiff.toFixed(2)} L</strong>
+                    </div>
+                    <div>
+                      Step 2 (Subtract Testing): {rawDiff.toFixed(2)} − {t} = <strong className="text-emerald-300">{calcNetLitres.toFixed(2)} Net Litres</strong>
+                    </div>
+                    <div>
+                      Step 3 (Multiply by Rate): {calcNetLitres.toFixed(2)} L × ₹{r.toFixed(2)} = <strong className="text-amber-300 text-base">{formatINR(calcSalesAmt)}</strong>
+                    </div>
+                    {!calcRollover && c < o && (
+                      <div className="p-2 bg-red-900/60 border border-red-400 rounded text-red-200 font-sans text-[11px]">
+                        ⚠ Blocked! Closing ({c}) is less than Opening ({o}). Tick Rollover only if the meter genuinely wrapped around.
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {calcTab === 'tank' && (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-2">
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 p-4 bg-slate-50 border border-slate-200 rounded-lg">
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">Opening Book (L)</label>
+                      <input type="number" value={calcTankOpen} onChange={(e) => setCalcTankOpen(e.target.value)} className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded font-num" />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">+ Tanker Receipt (L)</label>
+                      <input type="number" value={calcTankReceipt} onChange={(e) => setCalcTankReceipt(e.target.value)} className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded font-num" />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">− Meter Sales (L)</label>
+                      <input type="number" value={calcTankSales} onChange={(e) => setCalcTankSales(e.target.value)} className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded font-num" />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">± Approved Adj (L)</label>
+                      <input type="number" value={calcTankAdj} onChange={(e) => setCalcTankAdj(e.target.value)} className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded font-num" />
+                    </div>
+                    <div className="col-span-2">
+                      <label className="block font-medium text-slate-700 mb-1">Physical Dip Reading (L) [20,000 L Tank]</label>
+                      <input type="number" value={calcTankDip} onChange={(e) => setCalcTankDip(e.target.value)} className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded font-num" />
+                    </div>
+                  </div>
+                  <div className="p-4 bg-slate-900 text-white rounded-lg space-y-2 font-num">
+                    <div className="text-amber-300 font-sans font-semibold text-xs uppercase tracking-wide">Live Tank Reconciliation (20,000 L Cap)</div>
+                    <div>
+                      Closing Book Stock = {tOpen} + {tRec} − {tSale} + ({tAdj}) = <strong className="text-emerald-300">{tBook.toLocaleString('en-IN')} L</strong>
+                    </div>
+                    <div>
+                      Stock Variance = Dip ({tDip}) − Book ({tBook}) ={' '}
+                      <strong className={tVar < 0 ? 'text-red-300' : 'text-amber-300'}>
+                        {tVar > 0 ? `+${tVar}` : tVar} L ({tVar < 0 ? 'Shortage / Evaporation' : tVar > 0 ? 'Excess' : 'Exact Match'})
+                      </strong>
+                    </div>
+                    <div className="text-[11px] text-slate-300 font-sans">
+                      Note: Dip Variance NEVER automatically alters Closing Book Stock.
+                    </div>
+                    {tCapAlert && (
+                      <div className="p-2 bg-red-900/60 border border-red-400 rounded text-red-200 font-sans text-[11px]">
+                        ⚠ Capacity Anomaly! Quantity exceeds the 20,000 L tank capacity — blocked/flagged for exception review.
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {calcTab === 'cash' && (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-2">
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 p-4 bg-slate-50 border border-slate-200 rounded-lg">
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">Retail Cash Collected (₹)</label>
+                      <input type="number" value={calcRetailCash} onChange={(e) => setCalcRetailCash(e.target.value)} className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded font-num" />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">− Cash Drawer Exp (₹)</label>
+                      <input type="number" value={calcDrawerExp} onChange={(e) => setCalcDrawerExp(e.target.value)} className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded font-num" />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">Physical Note Count (₹)</label>
+                      <input type="number" value={calcPhysicalCash} onChange={(e) => setCalcPhysicalCash(e.target.value)} className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded font-num" />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">Petty Cash Exp (Separate)</label>
+                      <input type="number" value={calcPettyExp} onChange={(e) => setCalcPettyExp(e.target.value)} className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded font-num" />
+                    </div>
+                    <div className="col-span-2">
+                      <label className="block font-medium text-slate-700 mb-1">Lubricants Cash (Separate Box)</label>
+                      <input type="number" value={calcLubesCash} onChange={(e) => setCalcLubesCash(e.target.value)} className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded font-num" />
+                    </div>
+                  </div>
+                  <div className="p-4 bg-slate-900 text-white rounded-lg space-y-2 font-num">
+                    <div className="text-amber-300 font-sans font-semibold text-xs uppercase tracking-wide">Live Separate Custody Calculation</div>
+                    <div>
+                      Expected Drawer Cash = {formatINR(rCash)} − {formatINR(dExp)} = <strong className="text-emerald-300">{formatINR(expDrawer)}</strong>
+                    </div>
+                    <div>
+                      Cash Diff = Actual ({formatINR(phys)}) − Expected ({formatINR(expDrawer)}) ={' '}
+                      <strong className={cashDiff < 0 ? 'text-red-300' : cashDiff > 0 ? 'text-amber-300' : 'text-emerald-300'}>
+                        {formatINR(cashDiff)} ({cashDiff < 0 ? 'Short Cash' : cashDiff > 0 ? 'Excess Cash' : 'Matched'})
+                      </strong>
+                    </div>
+                    <div className="text-[11px] text-sky-300">
+                      Separate Petty Cash Remaining = ₹5,000 − {formatINR(pExp)} = <strong>{formatINR(pettyLeft)}</strong> (NOT in drawer!)
+                    </div>
+                    <div className="text-[11px] text-amber-200">
+                      Separate Lubricants Cash Box = <strong>{formatINR(lCash)}</strong> (NEVER mixed with Retail Drawer!)
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
-          </div>
 
-          {/* Detailed Screen-by-Screen Playbook */}
-          <div className="space-y-4">
-            <h3 className="font-display text-sm font-bold text-slate-900">
-              Detailed Screen-by-Screen Reference (What · Why · Who · How to Use · Controls · Flow)
-            </h3>
+            {/* 6 Illustrated Formula Cards with Worked Examples */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               {[
                 {
-                  title: '1. Dashboard',
-                  badge: 'Daily Command Center',
-                  what: 'Real-time executive overview of the selected Business Date showing MS & HSD sales, combined fuel revenue, expenses, cash/UPI/POS/credit breakdown, Fuel Stock Book Position, Total Outstanding Customer Credit, and 10-day sales trend charts.',
-                  why: 'Lets operators, supervisors, and owners spot missing shifts, pending digital settlements, cash variance, low tank stock, or high credit receivables in one glance before closing the day.',
-                  who: 'All 5 roles (read-only KPI summary with quick navigation shortcuts).',
-                  how: [
-                    'Pick the target Business Date in the top bar (all KPIs strictly filter by Business Date).',
-                    'Check Reconciliation status (Matched / Variance / Pending Cash Count) and Shifts Saved count.',
-                    'Click quick-action buttons (Enter Nozzle Readings, Collections, Tank Stock & Dip, Credit Ledger, Daily Summary) to jump straight into pending tasks.',
-                  ],
-                  flow: 'Aggregates live data from Retail MS & HSD, Tank Stock, Collections, Credit Ledger, Cash Denominations, Expenses, and Daily Closings.',
+                  icon: Fuel,
+                  title: '1. Retail MS & HSD Nozzle Sales',
+                  formula: 'Net Litres = Closing Meter − Opening Meter − Testing (L)\nSales Amount (₹) = Net Litres × Applicable Selling Rate',
+                  example: 'Suppose Nozzle N1 (MS) starts at 10,000 L and ends at 10,505 L. 5 L were pumped into the calibration jar for testing (poured back into tank). Net Litres = 10,505 − 10,000 − 5 = 500 L. At ₹102.63/L, Sales Amount = 500 × 102.63 = ₹51,315.00.',
+                  why: 'Testing fuel is returned to the underground tank and never sold, so subtracting Testing ensures operators are only accountable for fuel actually sold to customers.',
                 },
                 {
-                  title: '2. Retail MS & HSD',
-                  badge: 'DRAFT → SUBMITTED → APPROVED (Hard Lock)',
-                  what: 'Shift-wise combined MS (Petrol) & HSD (Diesel) dispenser nozzle meter reading register.',
-                  why: 'Establishes the authoritative daily fuel volume dispensed and expected revenue per shift, preventing meter manipulation, duplicate shift entries, or unauthorized post-approval edits.',
-                  who: 'Shift Operator enters & submits; Supervisor/Manager or Owner approves/returns; Owner or Super Admin performs exceptional audited unlocks.',
-                  how: [
-                    'Select the Shift and assigned Staff Operator (pulled live from the shared Staff Directory).',
-                    'Review auto-suggested Opening Meter readings carried forward from the prior APPROVED shift (if overriding, enter the mandatory override reason).',
-                    'Enter Closing Meter and Testing (L) for each nozzle. Net Litres and Sales Amount calculate automatically using the effective rate for the Business Date.',
-                    'For genuine mechanical/digital meter wrap-around, tick Rollover and provide Rollover Reference & Reason.',
-                    'Click Save Draft while shift is running, then Submit for Review at shift handover. Once APPROVED, all inputs hard-lock.',
-                  ],
-                  flow: 'Feeds Net Litres into Tank Stock Book deductions, and feeds MS/HSD Revenue into Daily Summary and Reports (Reports 1–6 & 10–11).',
+                  icon: Database,
+                  title: '2. Underground Tank Stock & Dip Variance',
+                  formula: 'Closing Book Stock = Opening Stock + Approved Tanker Receipts − Meter Sales ± Approved Adjustments\nStock Variance = Physical Dip Stock − Closing Book Stock',
+                  example: 'MS Tank 1 (capacity 20,000 L) opens with 10,000 L. An HPCL tanker delivers 6,000 L and nozzles sell 4,200 L. Book Stock = 10,000 + 6,000 − 4,200 = 11,800 L. If the dip stick measures 11,760 L, Variance = 11,760 − 11,800 = −40 L (40 L shortage). If someone mistypes a tanker receipt as 10,12,000.47 L, the 20,000 L capacity guard immediately blocks it!',
+                  why: 'Separating physical dip from book stock catches underground leaks, short tanker deliveries, and evaporation without silently corrupting accounting stock.',
                 },
                 {
-                  title: '3. Tank Stock & Dip',
-                  badge: 'Book Stock vs Physical Dip Control',
-                  what: 'Separate operational hub for Underground Tanker Receipts (HPCL loads), Daily Physical Tank Dip readings, and Authorized Stock Adjustments.',
-                  why: 'Keeps physical tank custody separate from retail nozzle meters, detects underground leakage/evaporation/short deliveries, and blocks impossible quantities (e.g., 10,12,000.47 L on a 20,000 L tank).',
-                  who: 'Operator logs receipts & dips; Supervisor approves; Owner/Super Admin authorizes abnormal exceptions & stock adjustments.',
-                  how: [
-                    'When a tanker arrives, enter Tank, Invoice Number (duplicate invoices blocked), Quantity (L), and Supplier/Vehicle details. Quantities exceeding tank capacity trigger an automatic block/exception workflow.',
-                    'Measure physical dip stick reading and save as DRAFT → SUBMITTED → APPROVED.',
-                    'Compare Physical Dip vs Closing Book Stock variance. Dip variance never alters Book Stock automatically.',
-                    'Only if a verified calibration/shrinkage adjustment is approved, record an explicit Stock Adjustment with reason.',
-                  ],
-                  flow: 'Reads Meter Sales from Retail MS & HSD; feeds Tank Stock & Dip Reconciliation and Tanker Receipt Register reports (Reports 12–13).',
+                  icon: Wallet,
+                  title: '3. Collections, Payment Custody & UTR Settlement',
+                  formula: 'Total Accounted = Retail Cash + UPI/Paytm + Card/POS + Credit Sales\nSales vs Accounted Diff = Total Fuel Sales − Total Accounted',
+                  example: 'Total fuel sales are ₹1,00,000. Customers paid ₹60,000 Cash, ₹25,000 Paytm/UPI, ₹10,000 Card/POS, and ₹5,000 Credit. UPI & Card start as PENDING until Supervisor checks the bank statement, enters UTR "UTR419283746", and marks SETTLED. If someone tries settling "UTR419283746" again, the UTR registry blocks it.',
+                  why: 'Prevents digital screenshots from being counted as settled money before bank credit arrives, and stops double-counting the same UTR.',
                 },
                 {
-                  title: '4. Collections',
-                  badge: 'PENDING → SUBMITTED → SETTLED (UTR Guard)',
-                  what: 'Records all customer payments received against fuel sales separated cleanly by Cash, Paytm/UPI, Card/POS, Credit, and Other modes.',
-                  why: 'Ensures digital payments are never treated as settled cash merely upon entry, prevents double-counting the same UTR/reference twice, and separates POS terminal swipes from drawer cash.',
-                  who: 'Shift Operator records receipts; Supervisor/Manager submits & settles with bank UTR; Owner/Super Admin executes reversals.',
-                  how: [
-                    'Select Payment Mode, enter Amount, Reference/UTR (when required), Customer/Remarks, and save.',
-                    'Cash entries count toward Retail Cash custody; UPI/Paytm/Card entries start in PENDING state.',
-                    'Once bank credit is confirmed, Supervisor enters normalized UTR & Bank Settlement Reference and clicks Settle (atomic UTR registry blocks duplicate UTRs).',
-                    'If an entry was made in error, use Reverse with mandatory reason — never physically delete settled payments.',
-                  ],
-                  flow: 'Feeds Retail Cash into Cash Denominations & Daily Summary; feeds Payment Mode Collections report (Report 7).',
+                  icon: Banknote,
+                  title: '4. Cash Denominations & ₹5,000 Petty Cash Separation',
+                  formula: 'Physical Cash = Σ (Denomination × Count)\nExpected Drawer Cash = Retail Cash Collections − Cash Drawer Expenses\nCash Reconciliation Diff = Actual Physical Cash − Expected Drawer Cash',
+                  example: 'Operator collected ₹60,000 Retail Cash and paid ₹1,000 for yard cleaning from the Cash Drawer (plus ₹400 tea from the separate ₹5,000 Petty Cash box). Expected Drawer Cash = 60,000 − 1,000 = ₹59,000 (the ₹400 Petty Cash does NOT reduce drawer cash!). If the note count totals ₹58,700, Cash Diff = 58,700 − 59,000 = −₹300 (Short Cash).',
+                  why: 'Keeps the ₹5,000 Petty Cash float and Lubricants cash box strictly separate so cash counts never look artificially high or short.',
                 },
                 {
-                  title: '5. Credit Ledger',
-                  badge: 'Normalized Customers · Immutable Ledger',
-                  what: 'Customer master and immutable running ledger of Fleet/Party Credit Sales, Credit Collections (recoveries), and Reversals.',
-                  why: 'Eliminates duplicate customer accounts caused by spelling/casing differences (e.g., "Balu & co" vs "Balu & Co"), prevents duplicate credit slips or over-collection, and computes balances strictly from ledger rows.',
-                  who: 'Operator records credit slips; Supervisor records & settles recoveries; Owner/Super Admin manages reversals & adjustments.',
-                  how: [
-                    'Create or select a Customer (normalized name prevents accidental case/space duplicates).',
-                    'Record a Credit Sale with unique Slip/Receipt Reference, Vehicle/Notes, and Amount.',
-                    'When the customer pays later, record a Credit Collection with Receipt Ref and UTR (if bank/UPI).',
-                    'Inspect live customer outstanding balance derived directly from the ledger; use Reversal for any correction.',
-                  ],
-                  flow: 'Updates Outstanding Credit on Dashboard, Credit Collections Today on Daily Summary, and Credit Ledger Statement (Report 14).',
+                  icon: BookOpen,
+                  title: '5. Credit Ledger & Normalized Customer Balances',
+                  formula: 'Customer Outstanding = Σ Credit Sales − Σ Credit Collections ± Approved Adjustments',
+                  example: 'Fleet customer "Balu & Co" takes ₹25,000 diesel on Monday (Slip CR-101) and ₹15,000 on Wednesday (Slip CR-102), then pays ₹30,000 via NEFT on Friday (Receipt RC-55). Even if a clerk types "Balu & co", normalization matches the same customer. Live Balance = 25,000 + 15,000 − 30,000 = ₹10,000 due.',
+                  why: 'Eliminates split duplicate customer accounts and guarantees balances always match the immutable ledger rows.',
                 },
                 {
-                  title: '6. Cash Denominations',
-                  badge: 'DRAFT → SUBMITTED → APPROVED · ₹5,000 Float Separate',
-                  what: 'Physical cash drawer count sheet covering every Indian currency note and coin denomination (₹500, ₹200, ₹100, ₹50, ₹20, ₹10, ₹5, ₹2, ₹1).',
-                  why: 'Provides verifiable physical proof of drawer cash at shift/day end while strictly keeping the ₹5,000 Petty Cash Float separate so float cash is never double-counted as sales cash.',
-                  who: 'Shift Operator counts & saves DRAFT/SUBMITTED; Supervisor/Manager reviews & locks APPROVED.',
-                  how: [
-                    'Count physical notes and coins in the Retail Cash Drawer (excluding the ₹5,000 Petty Cash Float box and separate Lubricants cash box).',
-                    'Enter counts for each denomination — Total Physical Cash computes live.',
-                    'Compare Physical Cash against Expected Drawer Cash shown on screen.',
-                    'Submit for Review and have Supervisor approve to lock the count sheet.',
-                  ],
-                  flow: 'Feeds Actual Physical Cash into Daily Summary Cash Reconciliation and Cash Denomination Report (Report 8).',
+                  icon: Droplets,
+                  title: '6. Lubricants Stock Ledger & 17-12-2026 Baseline',
+                  formula: 'SKU Closing Stock = Opening Stock + Purchases − Sales − Write-Offs ± Adjustments',
+                  example: 'HP Koolgard Coolant (MRP ₹295) has Opening Stock = 9 bottles. Station buys 12 bottles and sells 4 bottles for cash (4 × ₹295 = ₹1,180). Closing Stock = 9 + 12 − 4 = 17 bottles. The ₹1,180 stays in "Lubes Cash (Separate)" and is NOT added to Retail Fuel Cash.',
+                  why: 'Tracks every lubricant bottle independently and preserves historical 17-12-2026 baseline stock figures intact.',
                 },
-                {
-                  title: '7. Expenses',
-                  badge: 'Custody-Separated · Duplicate Voucher Guard',
-                  what: 'Daily station expenditure register capturing Category, Description, Amount, Voucher/Bill Number, and Custody Source (Cash Drawer / Petty Cash Float / Bank / Digital).',
-                  why: 'Prevents duplicate bill reimbursement, stops Petty Cash expenses from distorting Retail Cash Drawer reconciliation, and protects closed business days from casual tampering.',
-                  who: 'Operator creates draft vouchers; Supervisor approves; Owner/Super Admin handles reversals & closed-day adjustments.',
-                  how: [
-                    'Select Expense Category (from G. Expense Categories), Custody Source, Amount, Voucher/Bill No. (normalized duplicate check), and Description.',
-                    'Save as DRAFT or Submit for approval. Cash Drawer expenses automatically deduct from Expected Drawer Cash; Petty Cash expenses deduct only from the ₹5,000 Petty Cash ledger.',
-                    'Any edit requires a mandatory reason; approved expenses cannot be deleted — use Reverse instead.',
-                  ],
-                  flow: 'Feeds Cash Drawer vs Petty Cash deductions into Daily Summary and Expense Register (Report 9).',
-                },
-                {
-                  title: '8. Daily Summary',
-                  badge: 'OPEN → SUBMITTED → CLOSED → VERIFIED',
-                  what: 'Single-source-of-truth daily financial closing statement uniting Fuel Sales, Separate Custody Balances, Collections, Expenses, Lubricants Cash (separate), Physical Cash Tally, and Short/Excess Cash Reconciliation.',
-                  why: 'Guarantees that every daily total across Dashboard, Daily Summary, and Reports matches to the exact rupee, and freezes finalized days so historical books stay audit-clean.',
-                  who: 'Supervisor/Manager submits & closes (CLOSED); Owner audits & verifies (VERIFIED) or performs audited Reopen with reason.',
-                  how: [
-                    'Select Business Date and verify all shifts are APPROVED, digital payments are SETTLED, and Cash Denominations are APPROVED.',
-                    'Review Separate Custody Cards (Cash Drawer, ₹5,000 Petty Cash Float, Lubricants Cash, Digital/UPI, Card/POS, Credit Receivables).',
-                    'Inspect Cash Reconciliation Difference (Short Cash if negative, Excess Cash if positive).',
-                    'Add closing remarks and transition OPEN → SUBMITTED → CLOSED → VERIFIED. Once CLOSED/VERIFIED, day records lock.',
-                  ],
-                  flow: 'Controls day lock status across Retail/Expenses and drives Daily Closing Reconciliation & Monthly Summary reports (Reports 10–11).',
-                },
-                {
-                  title: '9. Lubricants (Optional Module)',
-                  badge: 'Independent SKU Stock & 2T Machine 1 Ledger',
-                  what: 'Dedicated lubricants inventory & daily sales module tracking packed SKUs (e.g., HP SKUTEX 800 ML, HP Koolgard, HP Racer 4T) and loose 2T Machine 1 meter readings.',
-                  why: 'Maintains an independent SKU stock ledger and prevents Lubes cash from leaking into Retail Fuel cash custody, while strictly preserving the 17-12-2026 baseline.',
-                  who: 'Enabled/disabled exclusively by Super Admin under H. Modules. Operators log sales/purchases; Supervisors approve & lock.',
-                  how: [
-                    'Record SKU Sales, Purchases, Write-offs, or Approved Adjustments — selecting a SKU always loads its exact stored MRP & stock (never stale form defaults).',
-                    'Record 2T Machine 1 opening/closing meter readings with DRAFT → SUBMITTED → APPROVED locking.',
-                    'Review closing stock per SKU and separate Lubricants Cash total.',
-                  ],
-                  flow: 'Feeds Lubricants Stock & Sales Report (Report 15) and separate Lubricants Cash line on Daily Summary.',
-                },
-                {
-                  title: '10. Reports & Audit (16 Reports)',
-                  badge: 'RBAC · Format · Approval & Watermark Enforced',
-                  what: 'Centralized reporting suite hosting all 16 official petrol pump operational, financial, stock, credit, lubricants, and audit exception reports with Excel, PDF, CSV, and Print-to-White-Paper output.',
-                  why: 'Eliminates manual spreadsheet compilation, highlights missing/incomplete operating days and historical Cash Diff anomalies (11-12-2026, 20-12-2026, 21-12-2026), and enforces Report Configuration rules on every export.',
-                  who: 'Visible reports and export formats depend on the signed-in user role and each report\'s configuration in Report Configuration (16 Reports).',
-                  how: [
-                    'Choose Period Mode (Daily / Monthly / Custom Range) and select one of the 16 Reports.',
-                    'Inspect the Audit Completeness Notice to see missing operating days, unapproved shifts, unsettled UTRs, or Cash Diff anomalies.',
-                    'Export via enabled Excel, PDF, CSV, or Print buttons. Exports automatically enforce approval requirements, embed audit metadata, apply DRAFT watermarks when configured, and log an audit event.',
-                  ],
-                  flow: 'Reads directly from all operational collections and honors every rule persisted in Report Configuration (16 Reports).',
-                },
-                {
-                  title: '11. Admin & Super Admin Console',
-                  badge: 'Centralized Master Data, Staff, Reports & Governance',
-                  what: 'Complete configuration console covering Station Details, Fuel Products, Lubricants Catalog, Dispensers & Nozzles, Fuel Tanks, Fuel Rates, Shifts, Payment Modes, Expense Categories, H. Modules, General Settings, Shared Staff & Audit Log, Report Configuration (16 Reports), Guides, and 17-12-2026 Reference Loader.',
-                  why: 'Centralizes station governance so dropdowns, rates, tank capacities, report rules, and staff identities stay synchronized in real time across the entire application.',
-                  who: 'Super Admin has full edit/add/enable/disable/delete authority including H. Modules, Reference Data Loader, and Super Admin role governance. Admin has permitted administrative visibility & Shared Staff management (up to Admin role) without H. Modules, Reference Loader, or Super Admin escalation.',
-                  how: [
-                    'Configure Station Details (Tab A), Fuel Products (Tab B), Dispensers/Nozzles (Tab C), Tanks, Rates (Tab D), Shifts (Tab E), Payment Modes (Tab F), and Expense Categories (Tab G) using Add / Edit / Enable / Disable / Delete controls.',
-                    'Manage Staff Names & Auth Roles in Staff & Audit Log (changes sync live across Admin, Super Admin, and all shift dropdowns).',
-                    'Configure each of the 16 Reports (roles, export formats, approval gate, watermarks) under Report Configuration (16 Reports).',
-                    'Super Admin toggles modules in H. Modules and manages the non-destructive 17-12-2026 Reference Loader.',
-                  ],
-                  flow: 'Drives every dropdown, rate lookup, tank capacity check, RBAC guard, module visibility toggle, and export gate across FuelVision 360.',
-                },
-              ].map((scr) => (
-                <div key={scr.title} className="bg-white border border-slate-200 rounded-lg p-5 space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
-                    <h4 className="font-display text-sm font-bold text-slate-900">{scr.title}</h4>
-                    <span className="px-2 py-0.5 text-[10px] font-semibold bg-slate-100 text-slate-700 rounded">
-                      {scr.badge}
-                    </span>
+              ].map((card) => {
+                const Icon = card.icon;
+                return (
+                  <div key={card.title} className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-8 h-8 rounded-md bg-slate-900 text-amber-400 flex items-center justify-center shrink-0">
+                        <Icon className="w-4 h-4" aria-hidden="true" />
+                      </div>
+                      <h3 className="font-display text-sm font-bold text-slate-900">{card.title}</h3>
+                    </div>
+                    <pre className="p-3 bg-slate-50 border border-slate-200 rounded font-num text-[11px] whitespace-pre-wrap text-slate-900">
+                      {card.formula}
+                    </pre>
+                    <div className="p-3 bg-emerald-50 border border-emerald-200 rounded text-emerald-950">
+                      <strong className="flex items-center gap-1 mb-0.5">
+                        <Sparkles className="w-3.5 h-3.5 text-emerald-700" /> Worked Example:
+                      </strong>
+                      {card.example}
+                    </div>
+                    <div className="text-slate-600">
+                      <strong className="text-slate-900">Why this matters:</strong> {card.why}
+                    </div>
                   </div>
-                  <div>
-                    <strong className="text-slate-900">What it is:</strong> {scr.what}
-                  </div>
-                  <div>
-                    <strong className="text-slate-900">Why it exists:</strong> {scr.why}
-                  </div>
-                  <div>
-                    <strong className="text-slate-900">Who uses it:</strong> {scr.who}
-                  </div>
-                  <div>
-                    <strong className="text-slate-900">How to use (Step by Step):</strong>
-                    <ol className="list-decimal list-inside mt-1 space-y-1 text-slate-600">
-                      {scr.how.map((step) => (
-                        <li key={step}>{step}</li>
-                      ))}
-                    </ol>
-                  </div>
-                  <div className="pt-1.5 border-t border-slate-100 text-[11px] text-slate-600">
-                    <strong className="text-slate-900">Data Flow &amp; Downstream Impact:</strong> {scr.flow}
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
+
+      {/* Screen Flow & Usage Guide — Clickable Interactive Flow Diagram + Icons + Worked Examples */}
+      {activeTab === 'screenFlow' && (() => {
+        const FLOW_SCREENS: Array<{
+          step: number;
+          shortName: string;
+          title: string;
+          icon: React.ComponentType<{ className?: string }>;
+          roleBadge: string;
+          lifecycleBadge: string;
+          what: string;
+          why: string;
+          who: string;
+          example: string;
+          how: string[];
+          flow: string;
+        }> = [
+          {
+            step: 1,
+            shortName: 'Dashboard',
+            title: '1. Dashboard — Daily Command Center',
+            icon: LayoutDashboard,
+            roleBadge: 'All 5 Roles',
+            lifecycleBadge: 'Live Read-Only Overview',
+            what: 'A single-glance control panel showing today’s Petrol (MS) & Diesel (HSD) sales, total expenses, cash/UPI/card/credit collections, underground Fuel Stock Book Position, Total Outstanding Customer Credit, and a 10-day sales chart.',
+            why: 'Think of it like a car’s speedometer — in 5 seconds, anyone can see if today’s shifts are saved, whether cash matches, if UPI settlements are pending, or if tank stock is running low.',
+            who: 'Shift Operator, Supervisor/Manager, Owner, Admin, and Super Admin.',
+            example: 'On 21-12-2026 at 6:00 PM, Owner opens Dashboard and sees: MS Sales ₹1,45,000, HSD Sales ₹2,10,000, Cash Collections ₹1,95,000, Pending UPI Settlement ₹42,000, and clicks "Collections" to verify the pending UTRs.',
+            how: [
+              'Pick the Business Date at the top right (every number on screen updates for that exact date).',
+              'Check Reconciliation status (Matched / Variance / Pending Cash Count) and Shifts Saved count.',
+              'Click any quick-action button (Enter Nozzle Readings, Collections, Tank Stock & Dip, Credit Ledger, Daily Summary) to jump directly to work.',
+            ],
+            flow: 'Reads live totals from Retail MS & HSD, Tank Stock, Collections, Credit Ledger, Cash Denominations, Expenses, and Daily Closings.',
+          },
+          {
+            step: 2,
+            shortName: 'Retail MS & HSD',
+            title: '2. Retail MS & HSD — Shift Nozzle Meter Register',
+            icon: Fuel,
+            roleBadge: 'Operator → Supervisor → Owner',
+            lifecycleBadge: 'DRAFT → SUBMITTED → APPROVED (Hard Lock)',
+            what: 'Where pump shift meter readings for Petrol (MS) and Diesel (HSD) nozzles are entered to calculate exact litres sold and revenue earned per shift.',
+            why: 'Prevents manual calculator mistakes, ensures every new shift starts exactly where the previous approved shift ended, and hard-locks approved numbers so nobody can silently alter past sales.',
+            who: 'Shift Operator enters & submits; Supervisor/Owner approves or returns for correction; Owner/Super Admin performs audited unlocks.',
+            example: 'Morning shift opens Nozzle N1 (MS) at 50,000 L (carried forward from last night’s APPROVED shift). At 2 PM, Closing is 50,805 L with 5 L testing. System computes 800 Net Litres × ₹102.63 = ₹82,104.00. Operator clicks Submit; Supervisor approves and hard-locks it.',
+            how: [
+              'Choose Shift (Morning/Evening/Night) and Operator Name from the shared Staff Directory.',
+              'Verify auto-suggested Opening Meters (from prior APPROVED shift). If you must override, enter a reason.',
+              'Type Closing Meter and Testing (L) for each nozzle — Net Litres & Sales Amount update instantly.',
+              'If a meter wrapped around 999999 → 0, tick Rollover and provide Rollover Reference & Reason.',
+              'Click Save Draft while working, then Submit for Review at shift handover. Supervisor clicks Approve to hard-lock.',
+            ],
+            flow: 'Sends Net Litres to Tank Stock & Dip (deducts from Book Stock) and sends MS/HSD Sales Amount to Daily Summary and Reports 1–6.',
+          },
+          {
+            step: 3,
+            shortName: 'Tank Stock & Dip',
+            title: '3. Tank Stock & Dip — Underground Fuel Custody',
+            icon: Database,
+            roleBadge: 'Operator → Supervisor → Owner',
+            lifecycleBadge: '20,000 L Cap Guard · Dip Lifecycle',
+            what: 'Tracks underground fuel tank inventory using three separate registers: Tanker Receipts (HPCL loads), Physical Tank Dips (dip stick readings), and Authorized Stock Adjustments.',
+            why: 'Catches short tanker deliveries, underground tank leaks, or mistyped quantities (like 10,12,000.47 L on a 20,000 L tank) before they corrupt inventory.',
+            who: 'Operator logs receipts & dips; Supervisor approves; Owner/Super Admin approves exceptions & stock adjustments.',
+            example: 'MS Tank 1 opens with 10,000 L. HPCL tanker unloads 6,000 L (Invoice INV-8821) and nozzles sell 4,200 L → Closing Book Stock = 11,800 L. Evening dip stick reads 11,770 L → Variance = −30 L (logged clearly without auto-changing book stock).',
+            how: [
+              'Log Tanker Receipts with Tank, unique Invoice No., Quantity (L), and Vehicle details.',
+              'Record Physical Tank Dip reading and submit (DRAFT → SUBMITTED → APPROVED).',
+              'Review Physical Dip vs Closing Book Stock variance.',
+              'Only record a Stock Adjustment when explicitly authorized with a mandatory reason.',
+            ],
+            flow: 'Uses Meter Sales from Retail MS & HSD; powers Tank Stock & Dip Reconciliation and Tanker Receipt Register (Reports 12–13).',
+          },
+          {
+            step: 4,
+            shortName: 'Collections',
+            title: '4. Collections — Cash, UPI, Card/POS & UTR Settlement',
+            icon: Wallet,
+            roleBadge: 'Operator → Supervisor (UTR Settle)',
+            lifecycleBadge: 'PENDING → SUBMITTED → SETTLED',
+            what: 'Records every rupee collected from customers separated cleanly into Cash, Paytm/UPI, Card/POS, and Credit Receivables.',
+            why: 'Keeps digital payments honest: a Paytm/Card payment starts as PENDING and only becomes SETTLED once the bank UTR is verified — and duplicate UTRs are automatically blocked.',
+            who: 'Operator records receipts; Supervisor verifies bank credit & settles UTR; Owner/Super Admin executes audited reversals.',
+            example: 'Customer pays ₹4,500 via Paytm QR. Operator saves it as PENDING. Next morning, Supervisor sees ₹4,500 credited in bank with UTR "435198201122", enters the UTR, and clicks Settle. Re-entering that same UTR is blocked.',
+            how: [
+              'Pick Payment Mode (Cash, Paytm, UPI, Card/POS, Credit), enter Amount and Ref/UTR.',
+              'Save the collection — Cash updates Retail Cash custody immediately; Digital starts as PENDING.',
+              'Supervisor verifies bank credit, enters normalized UTR + Bank Ref, and clicks Settle.',
+              'For mistakes, click Reverse with a mandatory reason (original record stays for audit).',
+            ],
+            flow: 'Feeds Retail Cash into Cash Denominations & Daily Summary; feeds Payment-Mode Collection Report (Report 7).',
+          },
+          {
+            step: 5,
+            shortName: 'Credit Ledger',
+            title: '5. Credit Ledger — Fleet & Party Receivables',
+            icon: BookOpen,
+            roleBadge: 'Operator → Supervisor → Owner',
+            lifecycleBadge: 'Normalized Customers · Immutable Ledger',
+            what: 'Manages regular credit customers (trucks, fleets, businesses) with an immutable ledger of Credit Sales (fuel given on credit) and Credit Collections (payments received later).',
+            why: 'Prevents duplicate accounts like "Balu & co" vs "Balu & Co", blocks duplicate slip numbers, and calculates every customer’s exact due balance directly from ledger history.',
+            who: 'Operator logs credit slips; Supervisor records payments; Owner/Super Admin performs reversals.',
+            example: 'Balu & Co fills ₹18,000 diesel on credit (Slip SL-401) and pays ₹10,000 by bank transfer (Ref PAY-22). Ledger immediately shows Opening ₹0 + Sales ₹18,000 − Paid ₹10,000 = ₹8,000 Outstanding.',
+            how: [
+              'Add or pick a customer (normalized name automatically prevents case/space duplicates).',
+              'Record a Credit Sale with unique Slip/Receipt Reference and Amount.',
+              'When customer pays, record a Credit Collection with Receipt Ref and UTR.',
+              'Use Reverse with reason if a correction is ever needed — never delete ledger history.',
+            ],
+            flow: 'Updates Total Outstanding Customer Credit on Dashboard, Credit Receipts Today on Daily Summary, and Credit Ledger Statement (Report 14).',
+          },
+          {
+            step: 6,
+            shortName: 'Cash Denominations',
+            title: '6. Cash Denominations — Physical Note & Coin Tally',
+            icon: Banknote,
+            roleBadge: 'Operator → Supervisor',
+            lifecycleBadge: 'DRAFT → SUBMITTED → APPROVED · ₹5,000 Float Separate',
+            what: 'A digital cash counting sheet for ₹500, ₹200, ₹100, ₹50, ₹20, ₹10 notes and ₹5, ₹2, ₹1 coins in the Retail Cash Drawer.',
+            why: 'Proves exactly how much physical cash is in the drawer at closing while keeping the ₹5,000 Petty Cash Float separate so nobody double-counts float money as fuel sales.',
+            who: 'Operator counts & submits; Supervisor verifies & approves (locks sheet).',
+            example: 'Cashier counts 100 × ₹500 (₹50,000) + 50 × ₹200 (₹10,000) + 25 × ₹100 (₹2,500) = ₹62,500 Physical Cash. Expected Drawer Cash is ₹62,500 → Diff ₹0.00 (Matched!). The separate ₹5,000 Petty Cash box is NOT included.',
+            how: [
+              'Count notes and coins in the Retail Cash Drawer only (keep ₹5,000 Petty Cash & Lubes cash separate).',
+              'Enter the count next to each denomination — Total Physical Cash adds up automatically.',
+              'Check Difference vs Expected Cash shown on screen.',
+              'Click Submit for Review, then Supervisor approves to lock.',
+            ],
+            flow: 'Supplies Actual Physical Cash to Daily Summary Cash Reconciliation and Cash Denomination Report (Report 8).',
+          },
+          {
+            step: 7,
+            shortName: 'Expenses',
+            title: '7. Expenses — Vouchers & Custody Source Control',
+            icon: Receipt,
+            roleBadge: 'Operator → Supervisor → Owner',
+            lifecycleBadge: 'Duplicate Voucher Guard · Custody Separated',
+            what: 'Logs daily station expenses (tea/refreshments, generator diesel, repairs, stationery) tagged with Voucher/Bill Number and Custody Source (Cash Drawer, Petty Cash Float, Bank, or Digital).',
+            why: 'Stops duplicate bill claims, prevents Petty Cash tea bills from messing up Cash Drawer reconciliation, and protects closed days from casual editing.',
+            who: 'Operator records draft expenses; Supervisor approves; Owner/Admin/Super Admin handles reversals & closed-day adjustments.',
+            example: 'Station buys ₹350 cleaning supplies from the Cash Drawer (Bill VCH-21-E1) and ₹150 staff tea from Petty Cash (Bill VCH-21-E2). Only ₹350 deducts from Expected Drawer Cash; ₹150 deducts from the ₹5,000 Petty Cash float (leaving ₹4,850).',
+            how: [
+              'Choose Expense Category, Custody Source (Cash Drawer vs Petty Cash vs Bank/Digital), Amount, and Voucher/Bill No.',
+              'Add Description and save. Duplicate bill numbers on the same date are blocked automatically.',
+              'Editing requires a Mandatory Reason; approved expenses use Cancel/Reverse instead of deletion.',
+            ],
+            flow: 'Feeds Cash Drawer vs Petty Cash expense deductions to Daily Summary and Expense Register (Report 9).',
+          },
+          {
+            step: 8,
+            shortName: 'Lubricants',
+            title: '8. Lubricants — Independent SKU Stock & 2T Machine 1',
+            icon: Droplets,
+            roleBadge: 'Optional Module (Super Admin Toggle)',
+            lifecycleBadge: 'Separate Lubes Cash · 17-12-2026 Baseline Protected',
+            what: 'Tracks packed lubricant bottles/cans (HP SKUTEX 800 ML, HP Koolgard, HP Racer 4T, HP Milcy Turbo) and loose 2T Machine 1 dispenser readings.',
+            why: 'Maintains an independent bottle-by-bottle stock ledger and keeps Lubricants cash completely separate from Retail Fuel cash.',
+            who: 'Enabled/disabled only by Super Admin under H. Modules. Operators enter sales/purchases; Supervisors approve.',
+            example: 'Operator selects HP Koolgard Coolant (auto-loads exact MRP ₹295, no stale defaults!), enters Qty 2 Daily Sale → ₹590 recorded in "Lubes Cash (Separate)", and Closing Stock drops from 9 to 7.',
+            how: [
+              'Pick a Lubricant SKU — its stored MRP and stock load automatically.',
+              'Select Entry Type (Daily Sale / Purchase / Write-Off / Adjustment), enter Quantity, Payment Mode, and Submit.',
+              'For loose 2T oil, enter 2T Machine 1 Opening Meter, Closing Meter (must be ≥ Opening), Testing, and Rate.',
+            ],
+            flow: 'Feeds separate Lubricants Cash line on Daily Summary and Lubricants Stock & Sales Report (Report 15).',
+          },
+          {
+            step: 9,
+            shortName: 'Daily Summary',
+            title: '9. Daily Summary — Authoritative Day Reconciliation & Closure',
+            icon: ClipboardCheck,
+            roleBadge: 'Supervisor (Close) → Owner (Verify)',
+            lifecycleBadge: 'OPEN → SUBMITTED → CLOSED → VERIFIED',
+            what: 'The master daily closing sheet combining Fuel Sales, Separate Custody Balances, Collections, Expenses, Physical Cash Tally, and Short/Excess Cash Reconciliation.',
+            why: 'Guarantees Dashboard, Daily Summary, and Reports all show identical rupee figures, and locks finalized days so historical books stay audit-proof.',
+            who: 'Supervisor submits & marks CLOSED; Owner reviews & marks VERIFIED (or performs audited Reopen with reason).',
+            example: 'At 10:30 PM, Supervisor opens Daily Summary for 21-12-2026: Fuel Sales ₹3,55,000, Expected Drawer Cash ₹1,94,650, Actual Physical Cash ₹1,94,650 → Matched! Supervisor clicks Mark CLOSED; next morning Owner marks VERIFIED.',
+            how: [
+              'Verify all shifts are APPROVED, digital UTRs are SETTLED, and Cash Denominations are APPROVED.',
+              'Review Separate Custody Cards (Drawer Cash, ₹5,000 Petty Cash, Lubes Cash, UPI, Card/POS, Credit).',
+              'Inspect Short/Excess Cash difference, enter closing remarks, and transition OPEN → SUBMITTED → CLOSED → VERIFIED.',
+            ],
+            flow: 'Locks the business day across Retail/Expenses and generates Daily Closing & Monthly Summary reports (Reports 10–11).',
+          },
+          {
+            step: 10,
+            shortName: 'Reports & Audit',
+            title: '10. Reports & Audit — 16 Configurable Statutory Reports',
+            icon: FileBarChart2,
+            roleBadge: 'Role-Gated · Format-Gated',
+            lifecycleBadge: 'Excel · PDF · CSV · Print-to-White-Paper',
+            what: 'Generates all 16 official petrol pump reports (Daily/Monthly Sales, Nozzle Register, Collections, Denominations, Expenses, Daily Closing, Tank Stock, Tanker Receipts, Credit Ledger, Lubricants, Audit Trail) with Excel, PDF, CSV, and Print exports.',
+            why: 'Replaces error-prone spreadsheets, flags incomplete operating days and Cash Diff anomalies (11-12-2026, 20-12-2026, 21-12-2026), and applies DRAFT watermarks whenever unapproved data is exported.',
+            who: 'Every role sees only the reports and export formats enabled for their role in Report Configuration (16 Reports).',
+            example: 'Owner selects "1. Daily Sales Report" for December 2026, reviews the Audit Completeness Notice (22 of 31 operating days complete), and clicks PDF — the downloaded PDF prints cleanly on white paper with a DRAFT watermark on unapproved days and an Audit Reference ID.',
+            how: [
+              'Pick a Report from the 16-report dropdown and choose Daily, Month & Year, or Custom Date Range.',
+              'Review the Audit Completeness Notice & Cash Reconciliation Anomaly panel.',
+              'Click Excel, PDF, CSV, or Print (enabled buttons follow Super Admin’s Report Configuration).',
+            ],
+            flow: 'Reads all operational ledgers and writes an export audit event to Audit Logs on every export.',
+          },
+          {
+            step: 11,
+            shortName: 'Admin / Super Admin',
+            title: '11. Admin & Super Admin — Station Governance Console',
+            icon: Settings,
+            roleBadge: 'Admin (Dynamic) · Super Admin (Full)',
+            lifecycleBadge: 'Master Catalogs · Roles · Reports · Error Log',
+            what: 'The central control room for Station Details, Fuel Products, Lubricants Catalog, Dispensers/Nozzles, Tanks, Fuel Rates, Shifts, Payment Modes, Expense Categories, H. Modules, General Settings, Shared Staff, Roles & Responsibilities, Report Config (16 Reports), Error Log, Guides, and 17-12-2026 Reference Loader.',
+            why: 'Keeps every dropdown, rate, tank limit, staff member, and security permission consistent in one authoritative place — with full visibility into system errors.',
+            who: 'Super Admin controls everything (including toggling which tabs Admin can see, H. Modules, Report Configuration, Error Log, and Reference Loader). Admin manages Shared Staff and enabled tabs.',
+            example: 'Super Admin updates MS rate to ₹103.10 effective tomorrow in D. Fuel Rates, disables Fuel Products & Lubricants Catalog for Admin in Roles & Responsibilities, and checks Error Log to diagnose any permission issue.',
+            how: [
+              'Use Add / Edit / Enable / Disable / Delete controls in Tabs A–G and I to maintain station masters.',
+              'Use Staff & Audit Log to manage the shared Staff Directory and inspect immutable audit history.',
+              'Use Roles & Responsibilities to review permissions, copy dummy test accounts, and toggle Admin tab visibility.',
+              'Super Admin uses H. Modules, Report Configuration (16 Reports), Error Log, and Reference Loader.',
+            ],
+            flow: 'Feeds live configuration into every operational screen, dropdown, calculation engine, and security rule across FuelVision 360.',
+          },
+        ];
+
+        const activeFlow = FLOW_SCREENS[selectedFlowIdx] || FLOW_SCREENS[0];
+        const ActiveFlowIcon = activeFlow.icon;
+
+        const handleSelectFlowNode = (idx: number) => {
+          setSelectedFlowIdx(idx);
+          setShowAllFlowCards(false);
+          setTimeout(() => {
+            flowDetailRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          }, 50);
+        };
+
+        return (
+          <div className="space-y-6 text-xs leading-relaxed text-slate-700">
+            {/* Interactive Clickable Screen Flow Diagram */}
+            <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <div className="w-9 h-9 rounded-lg bg-slate-900 text-amber-400 flex items-center justify-center shrink-0">
+                    <GitBranch className="w-5 h-5" aria-hidden="true" />
+                  </div>
+                  <div>
+                    <h2 className="font-display text-base font-bold text-slate-900">
+                      Interactive Screen Flow &amp; Daily Usage Guide — DURAI ENERGY FUELS
+                    </h2>
+                    <p className="text-slate-600 mt-0.5">
+                      <strong>Click any screen step in the flow diagram below</strong> to jump straight to its plain-English explanation, real-world numerical example, and step-by-step instructions.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowAllFlowCards((v) => !v)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-300 rounded-md font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                >
+                  <BookOpen className="w-3.5 h-3.5" />
+                  {showAllFlowCards ? 'Interactive Single View' : 'Expand All 11 Screens'}
+                </button>
+              </div>
+
+              {/* Clickable Node Diagram */}
+              <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 mb-3 flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5 text-amber-600" />
+                  Click Any Step to Inspect Its Explanation &amp; Example:
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {FLOW_SCREENS.map((node, idx) => {
+                    const NodeIcon = node.icon;
+                    const isSelected = !showAllFlowCards && selectedFlowIdx === idx;
+                    return (
+                      <React.Fragment key={node.step}>
+                        <button
+                          type="button"
+                          onClick={() => handleSelectFlowNode(idx)}
+                          className={`inline-flex items-center gap-2 px-3 py-2 rounded-lg border text-left transition-all ${
+                            isSelected
+                              ? 'bg-slate-900 text-white border-slate-900 shadow-sm scale-[1.02]'
+                              : 'bg-white text-slate-800 border-slate-300 hover:border-slate-900 hover:bg-slate-100'
+                          }`}
+                        >
+                          <span
+                            className={`w-5 h-5 rounded-full text-[10px] font-bold flex items-center justify-center shrink-0 font-num ${
+                              isSelected ? 'bg-amber-400 text-slate-950' : 'bg-slate-200 text-slate-700'
+                            }`}
+                          >
+                            {node.step}
+                          </span>
+                          <NodeIcon className={`w-3.5 h-3.5 shrink-0 ${isSelected ? 'text-amber-400' : 'text-slate-600'}`} />
+                          <span className="font-semibold text-[11px] whitespace-nowrap">{node.shortName}</span>
+                        </button>
+                        {idx < FLOW_SCREENS.length - 1 && (
+                          <ArrowRight className="w-3.5 h-3.5 text-slate-400 shrink-0" aria-hidden="true" />
+                        )}
+                      </React.Fragment>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            {/* Interactive Focused Screen Deep-Dive Card (or Expanded All-11 View) */}
+            <div ref={flowDetailRef}>
+              {!showAllFlowCards ? (
+                <div className="bg-white border-2 border-slate-900 rounded-lg p-6 space-y-4 shadow-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
+                    <div className="flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-lg bg-slate-900 text-amber-400 flex items-center justify-center shrink-0">
+                        <ActiveFlowIcon className="w-5 h-5" aria-hidden="true" />
+                      </div>
+                      <div>
+                        <h3 className="font-display text-base font-bold text-slate-900">{activeFlow.title}</h3>
+                        <div className="flex flex-wrap items-center gap-2 mt-0.5">
+                          <span className="px-2 py-0.5 text-[10px] font-semibold bg-sky-100 text-sky-900 rounded">
+                            {activeFlow.roleBadge}
+                          </span>
+                          <span className="px-2 py-0.5 text-[10px] font-semibold bg-amber-100 text-amber-900 rounded">
+                            {activeFlow.lifecycleBadge}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={selectedFlowIdx === 0}
+                        onClick={() => setSelectedFlowIdx((i) => Math.max(0, i - 1))}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 border border-slate-300 rounded-md font-medium hover:bg-slate-50 disabled:opacity-40"
+                      >
+                        <ChevronLeft className="w-3.5 h-3.5" /> Prev
+                      </button>
+                      <span className="font-num font-semibold text-slate-500">
+                        {selectedFlowIdx + 1} / {FLOW_SCREENS.length}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={selectedFlowIdx === FLOW_SCREENS.length - 1}
+                        onClick={() => setSelectedFlowIdx((i) => Math.min(FLOW_SCREENS.length - 1, i + 1))}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 bg-slate-900 text-white rounded-md font-medium hover:bg-slate-800 disabled:opacity-40"
+                      >
+                        Next <ChevronRight className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+                      <div className="font-semibold text-slate-900 flex items-center gap-1.5">
+                        <Info className="w-4 h-4 text-sky-600" /> What It Is:
+                      </div>
+                      <p className="text-slate-700">{activeFlow.what}</p>
+                      <div className="font-semibold text-slate-900 flex items-center gap-1.5 pt-2">
+                        <ShieldCheck className="w-4 h-4 text-emerald-600" /> Why It Exists:
+                      </div>
+                      <p className="text-slate-700">{activeFlow.why}</p>
+                      <div className="font-semibold text-slate-900 flex items-center gap-1.5 pt-2">
+                        <Users className="w-4 h-4 text-slate-700" /> Who Uses It:
+                      </div>
+                      <p className="text-slate-700">{activeFlow.who}</p>
+                    </div>
+
+                    <div className="space-y-3">
+                      <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-lg text-emerald-950">
+                        <div className="font-semibold flex items-center gap-1.5 mb-1">
+                          <Sparkles className="w-4 h-4 text-emerald-700" /> Simple Real-Life Example:
+                        </div>
+                        <p>{activeFlow.example}</p>
+                      </div>
+                      <div className="p-4 bg-white border border-slate-200 rounded-lg">
+                        <div className="font-semibold text-slate-900 flex items-center gap-1.5 mb-1.5">
+                          <CheckCircle2 className="w-4 h-4 text-slate-900" /> How to Use (Step by Step):
+                        </div>
+                        <ol className="list-decimal list-inside space-y-1 text-slate-700">
+                          {activeFlow.how.map((step) => (
+                            <li key={step}>{step}</li>
+                          ))}
+                        </ol>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="p-3 bg-amber-50 border border-amber-200 rounded-md text-amber-950 flex items-start gap-2">
+                    <ArrowRight className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                    <div>
+                      <strong>Where the Data Flows Next:</strong> {activeFlow.flow}
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  {FLOW_SCREENS.map((scr) => {
+                    const CardIcon = scr.icon;
+                    return (
+                      <div key={scr.title} className="bg-white border border-slate-200 rounded-lg p-5 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
+                          <div className="flex items-center gap-2">
+                            <div className="w-7 h-7 rounded-md bg-slate-900 text-amber-400 flex items-center justify-center shrink-0">
+                              <CardIcon className="w-3.5 h-3.5" />
+                            </div>
+                            <h4 className="font-display text-sm font-bold text-slate-900">{scr.title}</h4>
+                          </div>
+                          <span className="px-2 py-0.5 text-[10px] font-semibold bg-slate-100 text-slate-700 rounded">
+                            {scr.lifecycleBadge}
+                          </span>
+                        </div>
+                        <div><strong className="text-slate-900">What it is:</strong> {scr.what}</div>
+                        <div><strong className="text-slate-900">Why it exists:</strong> {scr.why}</div>
+                        <div><strong className="text-slate-900">Who uses it:</strong> {scr.who}</div>
+                        <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded text-emerald-950">
+                          <strong>Example:</strong> {scr.example}
+                        </div>
+                        <div>
+                          <strong className="text-slate-900">How to use:</strong>
+                          <ol className="list-decimal list-inside mt-1 space-y-1 text-slate-600">
+                            {scr.how.map((step) => <li key={step}>{step}</li>)}
+                          </ol>
+                        </div>
+                        <div className="pt-1.5 border-t border-slate-100 text-[11px] text-slate-600">
+                          <strong className="text-slate-900">Data Flow:</strong> {scr.flow}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Reference Data Loader (17-12-2026 Baseline) — STRICTLY SUPER ADMIN ONLY */}
       {activeTab === 'referenceLoader' && isSuperAdmin && (

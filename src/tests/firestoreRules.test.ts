@@ -174,6 +174,72 @@ test('Firestore Rules: Admin can update General Settings but CANNOT modify H. Mo
     })
   );
 
+  // Admin attempting to toggle Admin tab visibility (`adminTabVisibility`) -> DENIED!
+  await assertFails(
+    updateDoc(doc(adminDb, 'stationConfig', STATION_ID), {
+      adminTabVisibility: { products: false },
+      updatedAt: serverTimestamp(),
+      updatedBy: 'adm_uid',
+    })
+  );
+
+  // Super Admin toggling Admin tab visibility -> ALLOWED!
+  await assertSucceeds(
+    updateDoc(doc(saDb, 'stationConfig', STATION_ID), {
+      adminTabVisibility: { products: false, lubricantsCatalog: false },
+      updatedAt: serverTimestamp(),
+      updatedBy: 'sa_uid',
+    })
+  );
+
+  // Admin attempting to edit Report Configuration -> DENIED! (Super Admin only)
+  const validReportConfig = {
+    reportId: 'daily_sales',
+    stationId: STATION_ID,
+    reportName: '1. Daily Sales Report',
+    category: 'Sales',
+    enabled: true,
+    visible: true,
+    allowedRoles: ['super_admin', 'admin', 'owner', 'supervisor_manager'],
+    defaultExportFormat: 'excel',
+    availableExportFormats: ['excel', 'pdf', 'csv', 'print'],
+    requiredApprovalState: 'none',
+    configVersion: 1,
+    updatedAt: serverTimestamp(),
+  };
+  await assertFails(
+    setDoc(doc(adminDb, 'reportConfigurations', `${STATION_ID}_daily_sales`), {
+      ...validReportConfig,
+      updatedBy: 'adm_uid',
+    })
+  );
+
+  // Super Admin editing Report Configuration -> ALLOWED!
+  await assertSucceeds(
+    setDoc(doc(saDb, 'reportConfigurations', `${STATION_ID}_daily_sales`), {
+      ...validReportConfig,
+      updatedBy: 'sa_uid',
+    })
+  );
+
+  // Staff can append to errorLogs, but ONLY Super Admin can read or delete errorLogs!
+  const opDb = authedDb('op_uid', 'op@durai.in');
+  await assertSucceeds(
+    setDoc(doc(opDb, 'errorLogs', 'err_1'), {
+      id: 'err_1',
+      stationId: STATION_ID,
+      screen: 'expenses',
+      severity: 'error',
+      message: 'Test error',
+      actorUid: 'op_uid',
+      createdAt: serverTimestamp(),
+    })
+  );
+  await assertFails(getDoc(doc(adminDb, 'errorLogs', 'err_1')));
+  await assertFails(deleteDoc(doc(adminDb, 'errorLogs', 'err_1')));
+  await assertSucceeds(getDoc(doc(saDb, 'errorLogs', 'err_1')));
+  await assertSucceeds(deleteDoc(doc(saDb, 'errorLogs', 'err_1')));
+
   // Admin attempting to write Reference Loader history or Baseline Reference -> DENIED!
   await assertFails(
     setDoc(doc(adminDb, 'loaderExecutionHistory', 'ldr_1'), {

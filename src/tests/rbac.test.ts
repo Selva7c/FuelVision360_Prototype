@@ -56,11 +56,11 @@ test('RBAC: Owner has financial, audit, unlock, and reopen permissions without a
   assert.equal(hasPermission('owner', 'referenceLoader.execute'), false);
 });
 
-test('RBAC: Admin accesses all permitted administrative categories EXCEPT H. Modules, Reference Loaders, and Super Admin role', () => {
+test('RBAC: Admin accesses all permitted administrative categories EXCEPT H. Modules, Report Configuration, Error Log, Reference Loaders, Super Admin role, and tabs disabled by Super Admin', () => {
   assert.equal(canAccessScreen('admin', 'admin'), true);
   assert.equal(canAccessScreen('admin', 'superAdmin'), false);
 
-  // Permitted categories
+  // Permitted categories by default
   const permittedTabs = [
     'station',
     'products',
@@ -73,7 +73,7 @@ test('RBAC: Admin accesses all permitted administrative categories EXCEPT H. Mod
     'expenseCategories',
     'general',
     'staffAudit',
-    'reportConfig',
+    'rolesPermissions',
     'productGuide',
     'screenFlow',
   ] as const;
@@ -81,10 +81,22 @@ test('RBAC: Admin accesses all permitted administrative categories EXCEPT H. Mod
     assert.equal(canAccessAdminTab('admin', tab), true, `Admin should access ${tab}`);
   }
 
-  // Strict exclusions
+  // Dynamic Super Admin toggle: disabling Fuel Products & Lubricants Catalog hides them from Admin immediately
+  const customVisibility = { products: false, lubricantsCatalog: false };
+  assert.equal(canAccessAdminTab('admin', 'products', customVisibility), false);
+  assert.equal(canAccessAdminTab('admin', 'lubricantsCatalog', customVisibility), false);
+  assert.equal(canAccessAdminTab('admin', 'station', customVisibility), true);
+  assert.equal(canAccessAdminTab('super_admin', 'products', customVisibility), true);
+  assert.equal(canAccessAdminTab('super_admin', 'lubricantsCatalog', customVisibility), true);
+
+  // Strict permanent exclusions for Admin
   assert.equal(canAccessAdminTab('admin', 'modules'), false);
+  assert.equal(canAccessAdminTab('admin', 'reportConfig'), false);
+  assert.equal(canAccessAdminTab('admin', 'errorLog'), false);
   assert.equal(canAccessAdminTab('admin', 'referenceLoader'), false);
   assert.equal(hasPermission('admin', 'config.modules'), false);
+  assert.equal(hasPermission('admin', 'config.reportConfiguration'), false);
+  assert.equal(hasPermission('admin', 'system.errorLog'), false);
   assert.equal(hasPermission('admin', 'referenceLoader.access'), false);
   assert.equal(hasPermission('admin', 'referenceLoader.execute'), false);
   assert.equal(hasPermission('admin', 'staff.assignSuperAdmin'), false);
@@ -105,6 +117,8 @@ test('RBAC: Admin accesses all permitted administrative categories EXCEPT H. Mod
 test('RBAC: Super Admin has full access and exclusive editability on protected fields', () => {
   assert.equal(canAccessScreen('super_admin', 'superAdmin'), true);
   assert.equal(canAccessAdminTab('super_admin', 'modules'), true);
+  assert.equal(canAccessAdminTab('super_admin', 'reportConfig'), true);
+  assert.equal(canAccessAdminTab('super_admin', 'errorLog'), true);
   assert.equal(canAccessAdminTab('super_admin', 'referenceLoader'), true);
   assert.equal(canAssignRole('super_admin', 'super_admin'), true);
   assert.equal(hasPermission('super_admin', 'referenceLoader.execute'), true);

@@ -270,7 +270,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           <div className="mb-6 flex items-start justify-between gap-3">
             <div>
               <h2 className="font-display text-xl font-bold text-slate-900">
-                {mode === 'signin' ? 'Staff Sign In' : 'Create Staff Account'}
+                {mode === 'signin' ? 'Sign In' : 'Create Account'}
               </h2>
               <p className="mt-1 text-sm text-slate-600">
                 Sign in with Firebase Authentication to access station operations.
@@ -357,7 +357,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Register Staff
+              Create Account
             </button>
           </div>
 

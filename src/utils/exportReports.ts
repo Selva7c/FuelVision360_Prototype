@@ -285,7 +285,7 @@ export const DEFAULT_REPORT_CONFIGURATIONS: ReadonlyArray<Omit<ReportConfigurati
     defaultExportFormat: 'pdf',
     availableExportFormats: ['excel', 'pdf', 'csv', 'print'],
     requiredDataCompleteness: 'any',
-    requiredApprovalState: 'submitted_allowed',
+    requiredApprovalState: 'none',
     watermarkEnabled: true,
     draftWatermarkText: 'DRAFT — UNAPPROVED OPERATIONAL DATA',
     headerText: 'DURAI ENERGY FUELS — DAILY SALES REPORT',

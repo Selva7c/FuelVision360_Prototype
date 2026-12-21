@@ -50,10 +50,33 @@ export type AdminTabId =
   | 'modules'
   | 'general'
   | 'staffAudit'
+  | 'rolesPermissions'
   | 'reportConfig'
+  | 'errorLog'
   | 'productGuide'
   | 'screenFlow'
   | 'referenceLoader';
+
+export type AdminTabVisibilityMap = Partial<Record<AdminTabId, boolean>>;
+
+export interface SystemErrorLog {
+  id: string;
+  stationId: string;
+  severity: 'critical' | 'error' | 'warning';
+  screen: string;
+  operation: string;
+  path?: string;
+  errorCode?: string;
+  message: string;
+  explanation: string;
+  recommendedAction: string;
+  actorUid?: string;
+  actorName?: string;
+  actorRole?: UserRole;
+  createdAt?: unknown;
+  clientTimestamp: string;
+  source: 'firestore' | 'local';
+}
 
 export interface ModuleConfig {
   dashboard: boolean;
@@ -131,6 +154,7 @@ export interface StationConfig {
   id?: string;
   stationId: string;
   modules: ModuleConfig;
+  adminTabVisibility?: AdminTabVisibilityMap;
   currency: string;
   currencySymbol: string;
   dateFormat: string;
