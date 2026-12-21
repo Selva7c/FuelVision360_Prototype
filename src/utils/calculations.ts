@@ -1,15 +1,32 @@
 import type {
   CashDenomination,
   CollectionEntry,
+  CreditCustomer,
+  CreditLedgerEntry,
+  CustodyPaymentChannel,
   DailyClosing,
   DenominationCounts,
   ExpenseEntry,
   FuelProductCode,
   FuelRateHistory,
+  FuelTank,
+  Lubricant2TMeterReading,
+  LubricantProduct,
+  LubricantTransaction,
   RetailNozzleReading,
   RetailTransaction,
+  StockAdjustment,
+  TankDip,
+  TankerReceipt,
 } from '../types/models';
 import { enumerateDatesInRange, roundTo } from './formatting';
+
+export const DEFAULT_PETTY_CASH_FLOAT = 5000;
+export const HISTORICAL_CASH_DIFF_ANOMALY_DATES = [
+  '2026-12-11',
+  '2026-12-20',
+  '2026-12-21',
+] as const;
 
 export const DENOMINATION_SPEC = [
   { key: 'd500', label: '₹500', value: 500 },
@@ -35,17 +52,63 @@ export const EMPTY_DENOMINATION_COUNTS: DenominationCounts = {
   d1: 0,
 };
 
+// ---------------------------------------------------------------------------
+// Deterministic Normalization & Idempotency Helpers
+// ---------------------------------------------------------------------------
+export function normalizeIdentifier(raw?: string | null): string {
+  if (!raw) return '';
+  return raw.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+export function normalizeUtr(raw?: string | null): string {
+  if (!raw) return '';
+  return raw.trim().replace(/\s+/g, '').toUpperCase();
+}
+
+export function normalizeVoucherNumber(raw?: string | null): string {
+  if (!raw) return '';
+  return raw.trim().replace(/\s+/g, '').toUpperCase();
+}
+
+export function buildIdempotencyKey(...parts: Array<string | number | undefined | null>): string {
+  return parts
+    .map((p) =>
+      String(p ?? '')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]/g, '_')
+    )
+    .filter(Boolean)
+    .join('__');
+}
+
+/**
+ * Derives authoritative lock status from persisted server state — never temporary UI state.
+ */
+export function isRecordHardLocked(record: { status?: string; locked?: boolean } | null | undefined): boolean {
+  if (!record) return false;
+  const st = (record.status || '').toLowerCase();
+  return record.locked === true || st === 'approved' || st === 'locked' || st === 'closed' || st === 'verified';
+}
+
+// ---------------------------------------------------------------------------
+// 1. Retail MS & HSD Nozzle Meter Calculations (including Rollover)
+// ---------------------------------------------------------------------------
 export interface NozzleCalculationInput {
   openingReading: number;
   closingReading: number;
   testingQty: number;
   sellingRate: number;
+  isRollover?: boolean;
+  meterCapacity?: number;
+  requirePositiveRate?: boolean;
 }
 
 export interface NozzleCalculationResult {
   meterDiff: number;
   netLitres: number;
   salesAmount: number;
+  isRolloverApplied: boolean;
   errors: string[];
 }
 
@@ -55,6 +118,8 @@ export function calculateNozzleReading(input: NozzleCalculationInput): NozzleCal
   const closing = Number(input.closingReading);
   const testing = Number(input.testingQty);
   const rate = Number(input.sellingRate);
+  const isRollover = Boolean(input.isRollover);
+  const meterCapacity = Number(input.meterCapacity ?? 0);
 
   if (!Number.isFinite(opening) || opening < 0) {
     errors.push('Opening meter reading must be 0 or greater.');
@@ -65,28 +130,51 @@ export function calculateNozzleReading(input: NozzleCalculationInput): NozzleCal
   if (!Number.isFinite(testing) || testing < 0) {
     errors.push('Testing quantity cannot be negative.');
   }
-  if (!Number.isFinite(rate) || rate < 0) {
+  if (input.requirePositiveRate) {
+    if (!Number.isFinite(rate) || rate <= 0) {
+      errors.push('Selling rate must be greater than 0.');
+    }
+  } else if (!Number.isFinite(rate) || rate < 0) {
     errors.push('Selling rate cannot be negative.');
   }
 
-  const meterDiff = Number.isFinite(closing) && Number.isFinite(opening)
-    ? roundTo(closing - opening, 3)
-    : 0;
+  let meterDiff = 0;
+  let isRolloverApplied = false;
 
-  if (Number.isFinite(closing) && Number.isFinite(opening) && closing < opening) {
-    errors.push('Closing reading cannot be less than opening reading.');
+  if (Number.isFinite(opening) && Number.isFinite(closing)) {
+    if (isRollover) {
+      if (!Number.isFinite(meterCapacity) || meterCapacity <= opening) {
+        errors.push('Meter rollover requires a configured meter capacity strictly greater than the opening reading.');
+      } else if (closing >= opening) {
+        errors.push('Rollover flag is enabled, but closing reading is greater than or equal to opening reading.');
+      } else {
+        meterDiff = roundTo(meterCapacity - opening + closing, 3);
+        isRolloverApplied = true;
+      }
+    } else {
+      meterDiff = roundTo(closing - opening, 3);
+      if (closing < opening) {
+        errors.push('Closing reading cannot be less than opening reading unless an authorized meter rollover is recorded.');
+      }
+    }
   }
+
   if (Number.isFinite(testing) && meterDiff >= 0 && testing > meterDiff) {
     errors.push('Testing quantity cannot exceed meter difference.');
   }
 
   const netLitres = errors.length === 0 ? roundTo(meterDiff - testing, 3) : 0;
+  if (netLitres < 0) {
+    errors.push('Net litres cannot be negative.');
+  }
+
   const salesAmount = errors.length === 0 ? roundTo(netLitres * rate, 2) : 0;
 
   return {
     meterDiff: Math.max(0, meterDiff),
     netLitres: Math.max(0, netLitres),
     salesAmount: Math.max(0, salesAmount),
+    isRolloverApplied,
     errors,
   };
 }
@@ -137,6 +225,46 @@ export function aggregateRetailReadings(
   };
 }
 
+/**
+ * Finds the prior FINALIZED (APPROVED) shift reading for opening meter carryover.
+ * Strictly ignores DRAFT and unapproved shifts per Section 5.4.
+ */
+export function findPriorApprovedOpeningReading(params: {
+  nozzleId: string;
+  businessDate: string;
+  readings: RetailNozzleReading[];
+  transactions: RetailTransaction[];
+}): { suggestedOpening: number; sourceShiftId?: string; sourceShiftName?: string; sourceDate?: string } {
+  const approvedTxMap = new Map<string, RetailTransaction>();
+  for (const tx of params.transactions) {
+    if (tx.status === 'approved' || tx.locked === true) {
+      approvedTxMap.set(tx.id, tx);
+    }
+  }
+
+  const eligible = params.readings
+    .filter((r) => {
+      if (r.nozzleId !== params.nozzleId) return false;
+      if (r.businessDate > params.businessDate) return false;
+      const parentApproved = approvedTxMap.has(r.transactionId);
+      return parentApproved || r.status === 'approved' || r.locked === true;
+    })
+    .sort((a, b) => b.businessDate.localeCompare(a.businessDate) || b.closingReading - a.closingReading);
+
+  if (eligible.length === 0) {
+    return { suggestedOpening: 0 };
+  }
+
+  const latest = eligible[0];
+  const tx = approvedTxMap.get(latest.transactionId);
+  return {
+    suggestedOpening: roundTo(latest.closingReading, 3),
+    sourceShiftId: latest.transactionId,
+    sourceShiftName: tx?.shiftName || latest.shiftId,
+    sourceDate: latest.businessDate,
+  };
+}
+
 export function resolveEffectiveRate(
   productCode: FuelProductCode,
   businessDate: string,
@@ -152,26 +280,266 @@ export function resolveEffectiveRate(
   return roundTo(fallbackCurrentRate, 2);
 }
 
+// ---------------------------------------------------------------------------
+// 2. Fuel Stock, Tank Dip & Tanker Receipt Authoritative Calculations
+// ---------------------------------------------------------------------------
+export interface TankStockCalculationResult {
+  tankId: string;
+  tankName: string;
+  productCode: FuelProductCode;
+  tankCapacityLitres: number;
+  openingBookStock: number;
+  tankerReceiptsLitres: number;
+  meterSalesLitres: number;
+  approvedAdjustmentsLitres: number;
+  closingBookStock: number;
+  physicalDipLitres: number | null;
+  stockVarianceLitres: number | null; // physicalDipLitres - closingBookStock
+  abnormalVariance: boolean;
+  capacityExceeded: boolean;
+}
+
+/**
+ * Authoritative Stock Formula (Section 6.1):
+ * Closing Book Stock = Opening Book Stock + Tanker Receipts − Meter Sales ± Approved Adjustments
+ * Stock Variance = Physical Dip Stock − Closing Book Stock
+ * Note: Tank dip variance NEVER automatically alters book stock; only approved StockAdjustments do.
+ */
+export function calculateTankBookAndVariance(params: {
+  tank: FuelTank;
+  businessDate: string;
+  tankerReceipts: TankerReceipt[];
+  readings: RetailNozzleReading[];
+  stockAdjustments: StockAdjustment[];
+  tankDips: TankDip[];
+  totalTanksForProduct?: number;
+}): TankStockCalculationResult {
+  const { tank, businessDate } = params;
+
+  // Approved receipts up to and including businessDate for this tank
+  const receiptsUpToDate = params.tankerReceipts.filter(
+    (r) =>
+      r.tankId === tank.id &&
+      r.businessDate <= businessDate &&
+      r.status === 'approved'
+  );
+  const receiptsOnDate = receiptsUpToDate.filter((r) => r.businessDate === businessDate);
+  const priorReceipts = receiptsUpToDate.filter((r) => r.businessDate < businessDate);
+
+  // Meter sales for this product (split across tanks of same product only if multiple tanks exist)
+  const productCount = Math.max(1, params.totalTanksForProduct ?? 1);
+  const salesUpToDate = params.readings.filter(
+    (r) => r.productCode === tank.productCode && r.businessDate <= businessDate
+  );
+  const priorSalesLitres = roundTo(
+    salesUpToDate
+      .filter((r) => r.businessDate < businessDate)
+      .reduce((acc, r) => acc + (Number.isFinite(r.netLitres) ? r.netLitres : 0), 0) / productCount,
+    3
+  );
+  const daySalesLitres = roundTo(
+    salesUpToDate
+      .filter((r) => r.businessDate === businessDate)
+      .reduce((acc, r) => acc + (Number.isFinite(r.netLitres) ? r.netLitres : 0), 0) / productCount,
+    3
+  );
+
+  // Only APPROVED stock adjustments alter book stock
+  const approvedAdjUpToDate = params.stockAdjustments.filter(
+    (a) => a.tankId === tank.id && a.businessDate <= businessDate && a.status === 'approved'
+  );
+  const priorAdjLitres = roundTo(
+    approvedAdjUpToDate
+      .filter((a) => a.businessDate < businessDate)
+      .reduce((acc, a) => acc + (Number.isFinite(a.adjustmentLitres) ? a.adjustmentLitres : 0), 0),
+    3
+  );
+  const dayAdjLitres = roundTo(
+    approvedAdjUpToDate
+      .filter((a) => a.businessDate === businessDate)
+      .reduce((acc, a) => acc + (Number.isFinite(a.adjustmentLitres) ? a.adjustmentLitres : 0), 0),
+    3
+  );
+
+  const priorReceiptsLitres = roundTo(
+    priorReceipts.reduce((acc, r) => acc + (Number.isFinite(r.quantityLitres) ? r.quantityLitres : 0), 0),
+    3
+  );
+  const dayReceiptsLitres = roundTo(
+    receiptsOnDate.reduce((acc, r) => acc + (Number.isFinite(r.quantityLitres) ? r.quantityLitres : 0), 0),
+    3
+  );
+
+  const openingBookStock = roundTo(
+    tank.openingBookStock + priorReceiptsLitres - priorSalesLitres + priorAdjLitres,
+    3
+  );
+  const closingBookStock = roundTo(
+    openingBookStock + dayReceiptsLitres - daySalesLitres + dayAdjLitres,
+    3
+  );
+
+  const dayDip = params.tankDips.find((d) => d.tankId === tank.id && d.businessDate === businessDate) ?? null;
+  const physicalDipLitres = dayDip ? roundTo(dayDip.physicalDipLitres, 3) : null;
+  const stockVarianceLitres =
+    physicalDipLitres !== null ? roundTo(physicalDipLitres - closingBookStock, 3) : null;
+
+  // Abnormal variance threshold: > 0.75% of tank capacity or > 150 litres
+  const varianceThreshold = Math.max(150, roundTo(tank.capacityLitres * 0.0075, 2));
+  const abnormalVariance =
+    stockVarianceLitres !== null && Math.abs(stockVarianceLitres) > varianceThreshold;
+  const capacityExceeded =
+    (physicalDipLitres !== null && physicalDipLitres > tank.capacityLitres) ||
+    closingBookStock > tank.capacityLitres;
+
+  return {
+    tankId: tank.id,
+    tankName: tank.name,
+    productCode: tank.productCode,
+    tankCapacityLitres: tank.capacityLitres,
+    openingBookStock,
+    tankerReceiptsLitres: dayReceiptsLitres,
+    meterSalesLitres: daySalesLitres,
+    approvedAdjustmentsLitres: dayAdjLitres,
+    closingBookStock,
+    physicalDipLitres,
+    stockVarianceLitres,
+    abnormalVariance,
+    capacityExceeded,
+  };
+}
+
+export interface TankerReceiptValidationResult {
+  valid: boolean;
+  requiresExceptionReview: boolean;
+  blocked: boolean;
+  enteredQuantity: number;
+  tankCapacity: number;
+  existingStock: number;
+  expectedStock: number;
+  excessOverCapacity: number;
+  errors: string[];
+  warnings: string[];
+}
+
+export function validateTankerReceiptQuantity(params: {
+  quantityLitres: number;
+  tankCapacityLitres: number;
+  existingStockLitres: number;
+  businessDate: string;
+  invoiceNumber: string;
+  existingReceipts: TankerReceipt[];
+  editingReceiptId?: string;
+}): TankerReceiptValidationResult {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const qty = roundTo(Number(params.quantityLitres), 3);
+  const cap = roundTo(Number(params.tankCapacityLitres), 3);
+  const existing = roundTo(Number(params.existingStockLitres), 3);
+  const expectedStock = roundTo(existing + (Number.isFinite(qty) ? qty : 0), 3);
+  const excessOverCapacity = roundTo(Math.max(0, expectedStock - cap), 3);
+
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(params.businessDate)) {
+    errors.push('Invalid business date. Expected YYYY-MM-DD.');
+  }
+  if (!Number.isFinite(qty) || qty <= 0) {
+    errors.push('Tanker receipt quantity must be greater than 0 litres.');
+  }
+  if (!Number.isFinite(cap) || cap <= 0) {
+    errors.push('Tank capacity must be configured and greater than 0 litres.');
+  }
+  const normInv = normalizeVoucherNumber(params.invoiceNumber);
+  if (!normInv) {
+    errors.push('Tanker invoice / delivery challan reference is required.');
+  } else {
+    const duplicate = params.existingReceipts.find(
+      (r) =>
+        r.id !== params.editingReceiptId &&
+        r.status !== 'rejected' &&
+        normalizeVoucherNumber(r.invoiceNumber) === normInv
+    );
+    if (duplicate) {
+      errors.push(`Duplicate tanker receipt reference "${params.invoiceNumber}" already recorded on ${duplicate.businessDate}.`);
+    }
+  }
+
+  let blocked = errors.length > 0;
+  let requiresExceptionReview = false;
+
+  // Hard block impossible/extreme quantities (e.g., 10,12,000.47 L into a 20,000 L tank)
+  if (Number.isFinite(qty) && Number.isFinite(cap) && cap > 0) {
+    if (qty > cap) {
+      blocked = true;
+      requiresExceptionReview = true;
+      errors.push(
+        `Entered receipt (${qty.toLocaleString('en-IN')} L) exceeds configured tank capacity (${cap.toLocaleString('en-IN')} L) by ${roundTo(qty - cap, 2).toLocaleString('en-IN')} L. Automatic acceptance blocked.`
+      );
+    } else if (expectedStock > cap) {
+      requiresExceptionReview = true;
+      warnings.push(
+        `Expected stock after receipt (${expectedStock.toLocaleString('en-IN')} L) exceeds tank capacity (${cap.toLocaleString('en-IN')} L) by ${excessOverCapacity.toLocaleString('en-IN')} L. Requires explicit exceptional review and authorization.`
+      );
+    }
+  }
+
+  return {
+    valid: errors.length === 0 && !requiresExceptionReview,
+    requiresExceptionReview,
+    blocked,
+    enteredQuantity: Number.isFinite(qty) ? qty : 0,
+    tankCapacity: Number.isFinite(cap) ? cap : 0,
+    existingStock: Number.isFinite(existing) ? existing : 0,
+    expectedStock: Number.isFinite(expectedStock) ? expectedStock : 0,
+    excessOverCapacity,
+    errors,
+    warnings,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 3. Collections & Payment Custody Separation (Cash, UPI, Card/POS, Credit, Other)
+// ---------------------------------------------------------------------------
+export function resolvePaymentChannel(
+  entry: Pick<CollectionEntry, 'modeCategory' | 'paymentModeName' | 'paymentChannel'>
+): CustodyPaymentChannel {
+  if (entry.paymentChannel) return entry.paymentChannel;
+  if (entry.modeCategory === 'cash') return 'cash';
+  if (entry.modeCategory === 'credit') return 'credit';
+  const lower = (entry.paymentModeName || '').toLowerCase();
+  if (lower.includes('card') || lower.includes('pos') || lower.includes('swipe')) {
+    return 'card_pos';
+  }
+  if (lower.includes('upi') || lower.includes('paytm') || lower.includes('phonepe') || lower.includes('gpay') || lower.includes('qr')) {
+    return 'upi';
+  }
+  return entry.modeCategory === 'digital' ? 'upi' : 'other';
+}
+
 export interface CollectionModeSummary {
   paymentModeId: string;
   paymentModeName: string;
   modeCategory: 'cash' | 'digital' | 'credit';
+  channel: CustodyPaymentChannel;
   totalAmount: number;
   count: number;
   settledAmount: number;
   pendingSettlementAmount: number;
+  submittedSettlementAmount: number;
 }
 
 export interface CollectionsBreakdown {
   cashTotal: number;
-  digitalTotal: number;
+  digitalTotal: number; // upi + card_pos (kept separately below)
   paytmUpiTotal: number;
   cardTotal: number;
+  otherTotal: number;
   creditReceivablesTotal: number;
-  receivedCollectionsTotal: number; // cash + digital (excludes credit receivables)
-  overallRecordedTotal: number; // cash + digital + credit
+  receivedCollectionsTotal: number; // cash + digital + other (excludes credit receivables)
+  overallRecordedTotal: number; // cash + digital + other + credit
   pendingBankSettlementTotal: number;
+  submittedBankSettlementTotal: number;
   settledBankTotal: number;
+  reversedCount: number;
   byMode: CollectionModeSummary[];
 }
 
@@ -180,34 +548,45 @@ export function aggregateCollections(entries: CollectionEntry[]): CollectionsBre
   let digitalTotal = 0;
   let paytmUpiTotal = 0;
   let cardTotal = 0;
+  let otherTotal = 0;
   let creditReceivablesTotal = 0;
   let pendingBankSettlementTotal = 0;
+  let submittedBankSettlementTotal = 0;
   let settledBankTotal = 0;
+  let reversedCount = 0;
 
   const modeMap = new Map<string, CollectionModeSummary>();
 
   for (const e of entries) {
+    // Reversed or rejected payments are retained for audit but never counted in active totals
+    if (e.status === 'reversed' || e.settlementStatus === 'reversed' || e.settlementStatus === 'rejected') {
+      reversedCount += 1;
+      continue;
+    }
+
     const amt = Number.isFinite(e.amount) ? roundTo(e.amount, 2) : 0;
+    const channel = resolvePaymentChannel(e);
     const key = e.paymentModeId || e.paymentModeName;
     const existing = modeMap.get(key) ?? {
       paymentModeId: e.paymentModeId,
       paymentModeName: e.paymentModeName,
       modeCategory: e.modeCategory,
+      channel,
       totalAmount: 0,
       count: 0,
       settledAmount: 0,
       pendingSettlementAmount: 0,
+      submittedSettlementAmount: 0,
     };
 
     existing.totalAmount = roundTo(existing.totalAmount + amt, 2);
     existing.count += 1;
 
-    if (e.modeCategory === 'cash') {
+    if (channel === 'cash') {
       cashTotal += amt;
-    } else if (e.modeCategory === 'digital') {
+    } else if (channel === 'upi' || channel === 'card_pos') {
       digitalTotal += amt;
-      const lowerName = e.paymentModeName.toLowerCase();
-      if (lowerName.includes('card') || lowerName.includes('pos')) {
+      if (channel === 'card_pos') {
         cardTotal += amt;
       } else {
         paytmUpiTotal += amt;
@@ -215,12 +594,17 @@ export function aggregateCollections(entries: CollectionEntry[]): CollectionsBre
       if (e.settlementStatus === 'settled') {
         settledBankTotal += amt;
         existing.settledAmount = roundTo(existing.settledAmount + amt, 2);
+      } else if (e.settlementStatus === 'submitted') {
+        submittedBankSettlementTotal += amt;
+        existing.submittedSettlementAmount = roundTo(existing.submittedSettlementAmount + amt, 2);
       } else if (e.settlementStatus === 'pending') {
         pendingBankSettlementTotal += amt;
         existing.pendingSettlementAmount = roundTo(existing.pendingSettlementAmount + amt, 2);
       }
-    } else if (e.modeCategory === 'credit') {
+    } else if (channel === 'credit') {
       creditReceivablesTotal += amt;
+    } else {
+      otherTotal += amt;
     }
 
     modeMap.set(key, existing);
@@ -228,6 +612,7 @@ export function aggregateCollections(entries: CollectionEntry[]): CollectionsBre
 
   const rCash = roundTo(cashTotal, 2);
   const rDigital = roundTo(digitalTotal, 2);
+  const rOther = roundTo(otherTotal, 2);
   const rCredit = roundTo(creditReceivablesTotal, 2);
 
   return {
@@ -235,15 +620,98 @@ export function aggregateCollections(entries: CollectionEntry[]): CollectionsBre
     digitalTotal: rDigital,
     paytmUpiTotal: roundTo(paytmUpiTotal, 2),
     cardTotal: roundTo(cardTotal, 2),
+    otherTotal: rOther,
     creditReceivablesTotal: rCredit,
-    receivedCollectionsTotal: roundTo(rCash + rDigital, 2),
-    overallRecordedTotal: roundTo(rCash + rDigital + rCredit, 2),
+    receivedCollectionsTotal: roundTo(rCash + rDigital + rOther, 2),
+    overallRecordedTotal: roundTo(rCash + rDigital + rOther + rCredit, 2),
     pendingBankSettlementTotal: roundTo(pendingBankSettlementTotal, 2),
+    submittedBankSettlementTotal: roundTo(submittedBankSettlementTotal, 2),
     settledBankTotal: roundTo(settledBankTotal, 2),
+    reversedCount,
     byMode: Array.from(modeMap.values()).sort((a, b) => b.totalAmount - a.totalAmount),
   };
 }
 
+// ---------------------------------------------------------------------------
+// 4. Credit Ledger & Customer Balance Computation (Derived Strictly From Ledger)
+// ---------------------------------------------------------------------------
+export interface CustomerLedgerSummary {
+  customerId: string;
+  displayName: string;
+  normalizedName: string;
+  phone?: string;
+  isActive: boolean;
+  totalCreditSales: number;
+  totalCreditCollections: number;
+  totalAdjustments: number;
+  outstandingBalance: number;
+  entryCount: number;
+  lastActivityDate?: string;
+}
+
+export function calculateCustomerBalancesFromLedger(
+  customers: CreditCustomer[],
+  ledgerEntries: CreditLedgerEntry[],
+  asOfBusinessDate?: string
+): CustomerLedgerSummary[] {
+  const filteredEntries = asOfBusinessDate
+    ? ledgerEntries.filter((e) => e.businessDate <= asOfBusinessDate)
+    : ledgerEntries;
+
+  const map = new Map<string, CustomerLedgerSummary>();
+  for (const c of customers) {
+    map.set(c.customerId, {
+      customerId: c.customerId,
+      displayName: c.displayName,
+      normalizedName: c.normalizedName || normalizeIdentifier(c.displayName),
+      phone: c.phone,
+      isActive: c.isActive,
+      totalCreditSales: 0,
+      totalCreditCollections: 0,
+      totalAdjustments: 0,
+      outstandingBalance: 0,
+      entryCount: 0,
+    });
+  }
+
+  for (const entry of filteredEntries) {
+    if (entry.status === 'reversed') continue;
+    const summary = map.get(entry.customerId) ?? {
+      customerId: entry.customerId,
+      displayName: entry.customerName,
+      normalizedName: normalizeIdentifier(entry.customerName),
+      isActive: true,
+      totalCreditSales: 0,
+      totalCreditCollections: 0,
+      totalAdjustments: 0,
+      outstandingBalance: 0,
+      entryCount: 0,
+    };
+
+    const amt = Number.isFinite(entry.amount) ? roundTo(entry.amount, 2) : 0;
+    if (entry.entryType === 'credit_sale') {
+      summary.totalCreditSales = roundTo(summary.totalCreditSales + amt, 2);
+      summary.outstandingBalance = roundTo(summary.outstandingBalance + amt, 2);
+    } else if (entry.entryType === 'credit_collection') {
+      summary.totalCreditCollections = roundTo(summary.totalCreditCollections + amt, 2);
+      summary.outstandingBalance = roundTo(summary.outstandingBalance - amt, 2);
+    } else if (entry.entryType === 'adjustment') {
+      summary.totalAdjustments = roundTo(summary.totalAdjustments + amt, 2);
+      summary.outstandingBalance = roundTo(summary.outstandingBalance + amt, 2);
+    }
+    summary.entryCount += 1;
+    if (!summary.lastActivityDate || entry.businessDate > summary.lastActivityDate) {
+      summary.lastActivityDate = entry.businessDate;
+    }
+    map.set(entry.customerId, summary);
+  }
+
+  return Array.from(map.values()).sort((a, b) => b.outstandingBalance - a.outstandingBalance);
+}
+
+// ---------------------------------------------------------------------------
+// 5. Cash Denominations & Custody Balances (₹5,000 Petty Cash Strictly Separated)
+// ---------------------------------------------------------------------------
 export interface DenominationLineResult {
   key: keyof DenominationCounts;
   label: string;
@@ -257,13 +725,19 @@ export interface DenominationSummary {
   totalNotesAndCoins: number;
   physicalCashTotal: number;
   expectedCash: number;
+  pettyCashFloat: number;
   difference: number; // physicalCashTotal - expectedCash
   statusLabel: 'Matched' | 'Excess Cash' | 'Short Cash';
+  reconciliationDisplayLabel:
+    | 'Matched'
+    | 'Cash Reconciliation Difference (Excess Cash)'
+    | 'Cash Reconciliation Difference (Short Cash)';
 }
 
 export function calculateCashDenominations(
   counts: DenominationCounts,
-  expectedCash: number
+  expectedCash: number,
+  pettyCashFloat = DEFAULT_PETTY_CASH_FLOAT
 ): DenominationSummary {
   let physicalCashTotal = 0;
   let totalNotesAndCoins = 0;
@@ -288,40 +762,74 @@ export function calculateCashDenominations(
   const difference = roundTo(roundedPhysical - roundedExpected, 2);
 
   let statusLabel: 'Matched' | 'Excess Cash' | 'Short Cash' = 'Matched';
-  if (difference > 0.009) statusLabel = 'Excess Cash';
-  else if (difference < -0.009) statusLabel = 'Short Cash';
+  let reconciliationDisplayLabel: DenominationSummary['reconciliationDisplayLabel'] = 'Matched';
+  if (difference > 0.009) {
+    statusLabel = 'Excess Cash';
+    reconciliationDisplayLabel = 'Cash Reconciliation Difference (Excess Cash)';
+  } else if (difference < -0.009) {
+    statusLabel = 'Short Cash';
+    reconciliationDisplayLabel = 'Cash Reconciliation Difference (Short Cash)';
+  }
 
   return {
     lines,
     totalNotesAndCoins,
     physicalCashTotal: roundedPhysical,
     expectedCash: roundedExpected,
+    pettyCashFloat: roundTo(Math.max(0, pettyCashFloat), 2),
     difference,
     statusLabel,
+    reconciliationDisplayLabel,
   };
 }
 
+// ---------------------------------------------------------------------------
+// 6. Expenses Aggregation with Custody Source Separation
+// ---------------------------------------------------------------------------
 export interface ExpensesBreakdown {
   totalExpenses: number;
-  cashExpenses: number;
+  cashExpenses: number; // Cash Drawer deductions ONLY (excludes Petty Cash float deductions!)
+  pettyCashExpenses: number;
+  bankExpenses: number;
   digitalExpenses: number;
   creditExpenses: number;
+  reversedCount: number;
   byCategory: Array<{ categoryName: string; amount: number; count: number }>;
 }
 
 export function aggregateExpenses(expenses: ExpenseEntry[]): ExpensesBreakdown {
   let totalExpenses = 0;
   let cashExpenses = 0;
+  let pettyCashExpenses = 0;
+  let bankExpenses = 0;
   let digitalExpenses = 0;
   let creditExpenses = 0;
+  let reversedCount = 0;
   const catMap = new Map<string, { categoryName: string; amount: number; count: number }>();
 
   for (const e of expenses) {
+    if (e.status === 'reversed' || e.status === 'cancelled') {
+      reversedCount += 1;
+      continue;
+    }
+
     const amt = Number.isFinite(e.amount) ? roundTo(e.amount, 2) : 0;
     totalExpenses += amt;
-    if (e.modeCategory === 'cash') cashExpenses += amt;
-    else if (e.modeCategory === 'digital') digitalExpenses += amt;
-    else creditExpenses += amt;
+
+    if (e.custodySource === 'petty_cash') {
+      pettyCashExpenses += amt;
+    } else if (e.custodySource === 'bank') {
+      bankExpenses += amt;
+    } else if (e.custodySource === 'digital') {
+      digitalExpenses += amt;
+    } else if (e.custodySource === 'cash_drawer') {
+      cashExpenses += amt;
+    } else {
+      // Backward compatibility for historical expenses without explicit custodySource
+      if (e.modeCategory === 'cash') cashExpenses += amt;
+      else if (e.modeCategory === 'digital') digitalExpenses += amt;
+      else creditExpenses += amt;
+    }
 
     const existing = catMap.get(e.categoryName) ?? { categoryName: e.categoryName, amount: 0, count: 0 };
     existing.amount = roundTo(existing.amount + amt, 2);
@@ -332,10 +840,164 @@ export function aggregateExpenses(expenses: ExpenseEntry[]): ExpensesBreakdown {
   return {
     totalExpenses: roundTo(totalExpenses, 2),
     cashExpenses: roundTo(cashExpenses, 2),
+    pettyCashExpenses: roundTo(pettyCashExpenses, 2),
+    bankExpenses: roundTo(bankExpenses, 2),
     digitalExpenses: roundTo(digitalExpenses, 2),
     creditExpenses: roundTo(creditExpenses, 2),
+    reversedCount,
     byCategory: Array.from(catMap.values()).sort((a, b) => b.amount - a.amount),
   };
+}
+
+// ---------------------------------------------------------------------------
+// 7. Lubricants Independent Stock Ledger & Separated Cash Calculations
+// ---------------------------------------------------------------------------
+export interface LubricantSkuLedger {
+  productId: string;
+  skuCode: string;
+  productName: string;
+  packSize: string;
+  mrp: number;
+  openingStock: number;
+  purchasesQty: number;
+  salesQty: number;
+  approvedWriteOffsQty: number;
+  approvedAdjustmentsQty: number;
+  closingStock: number;
+  salesAmount: number;
+  cashSalesAmount: number;
+  nonCashSalesAmount: number;
+}
+
+export interface LubricantsDaySummary {
+  totalSalesAmount: number;
+  lubesCashAmount: number; // Strictly separated from Retail cash custody
+  lubesDigitalAmount: number;
+  lubesCreditAmount: number;
+  twoTMachineSalesAmount: number;
+  twoTMachineCashAmount: number;
+  skuLedgers: LubricantSkuLedger[];
+}
+
+/**
+ * Authoritative Lubricants Formula (Section 12.2):
+ * Closing Stock = Opening Stock + Purchases − Sales − Approved Write-offs ± Approved Adjustments
+ */
+export function calculateLubricantsSummary(params: {
+  products: LubricantProduct[];
+  transactions: LubricantTransaction[];
+  twoTReadings: Lubricant2TMeterReading[];
+  businessDate?: string;
+}): LubricantsDaySummary {
+  const targetDate = params.businessDate;
+  const relevantTx = targetDate
+    ? params.transactions.filter((t) => t.businessDate <= targetDate)
+    : params.transactions;
+  const dayTx = targetDate
+    ? params.transactions.filter((t) => t.businessDate === targetDate)
+    : params.transactions;
+  const day2T = targetDate
+    ? params.twoTReadings.filter((r) => r.businessDate === targetDate)
+    : params.twoTReadings;
+
+  const skuLedgers: LubricantSkuLedger[] = params.products.map((prod) => {
+    const pTx = relevantTx.filter((t) => t.productId === prod.id);
+    const pDayTx = dayTx.filter((t) => t.productId === prod.id);
+    let purchasesQty = 0;
+    let salesQty = 0;
+    let approvedWriteOffsQty = 0;
+    let approvedAdjustmentsQty = 0;
+
+    for (const tx of pTx) {
+      const q = Number.isFinite(tx.quantity) ? tx.quantity : 0;
+      if (tx.entryType === 'purchase') purchasesQty += q;
+      else if (tx.entryType === 'sale') salesQty += q;
+      else if (tx.entryType === 'write_off' && tx.status === 'approved') approvedWriteOffsQty += q;
+      else if (tx.entryType === 'adjustment' && tx.status === 'approved') approvedAdjustmentsQty += q;
+    }
+
+    let salesAmount = 0;
+    let cashSalesAmount = 0;
+    let nonCashSalesAmount = 0;
+    for (const tx of pDayTx) {
+      if (tx.entryType !== 'sale') continue;
+      const amt = roundTo(tx.totalAmount, 2);
+      salesAmount += amt;
+      if (tx.paymentChannel === 'cash') cashSalesAmount += amt;
+      else nonCashSalesAmount += amt;
+    }
+
+    const closingStock = roundTo(
+      prod.openingStock + purchasesQty - salesQty - approvedWriteOffsQty + approvedAdjustmentsQty,
+      3
+    );
+
+    return {
+      productId: prod.id,
+      skuCode: prod.skuCode,
+      productName: prod.name,
+      packSize: prod.packSize,
+      mrp: prod.mrp,
+      openingStock: prod.openingStock,
+      purchasesQty: roundTo(purchasesQty, 3),
+      salesQty: roundTo(salesQty, 3),
+      approvedWriteOffsQty: roundTo(approvedWriteOffsQty, 3),
+      approvedAdjustmentsQty: roundTo(approvedAdjustmentsQty, 3),
+      closingStock,
+      salesAmount: roundTo(salesAmount, 2),
+      cashSalesAmount: roundTo(cashSalesAmount, 2),
+      nonCashSalesAmount: roundTo(nonCashSalesAmount, 2),
+    };
+  });
+
+  let lubesCash = 0;
+  let lubesDigital = 0;
+  let lubesCredit = 0;
+  for (const tx of dayTx) {
+    if (tx.entryType !== 'sale') continue;
+    const amt = roundTo(tx.totalAmount, 2);
+    if (tx.paymentChannel === 'cash') lubesCash += amt;
+    else if (tx.paymentChannel === 'credit') lubesCredit += amt;
+    else if (tx.paymentChannel === 'upi' || tx.paymentChannel === 'card_pos') lubesDigital += amt;
+  }
+
+  let twoTSales = 0;
+  let twoTCash = 0;
+  for (const r of day2T) {
+    const amt = roundTo(r.salesAmount, 2);
+    twoTSales += amt;
+    if (r.paymentChannel === 'cash') twoTCash += amt;
+    else if (r.paymentChannel === 'credit') lubesCredit += amt;
+    else lubesDigital += amt;
+  }
+
+  const totalLubesCash = roundTo(lubesCash + twoTCash, 2);
+  const totalSales = roundTo(totalLubesCash + lubesDigital + lubesCredit, 2);
+
+  return {
+    totalSalesAmount: totalSales,
+    lubesCashAmount: totalLubesCash,
+    lubesDigitalAmount: roundTo(lubesDigital, 2),
+    lubesCreditAmount: roundTo(lubesCredit, 2),
+    twoTMachineSalesAmount: roundTo(twoTSales, 2),
+    twoTMachineCashAmount: roundTo(twoTCash, 2),
+    skuLedgers,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 8. Authoritative Daily Financial Reconciliation Service (Section 11)
+// ---------------------------------------------------------------------------
+export interface CustodyBalances {
+  cashDrawerExpected: number; // Retail Cash Collections - Cash Drawer Expenses (excludes Petty Cash & Lubes Cash)
+  pettyCashFloatOpening: number;
+  pettyCashExpenses: number;
+  pettyCashFloatRemaining: number; // pettyCashFloatOpening - pettyCashExpenses
+  lubricantsCashSeparate: number; // Strictly separate from Retail cash drawer
+  digitalUpiCollections: number;
+  cardPosCollections: number;
+  creditSalesIssued: number;
+  creditCollectionsReceived: number;
 }
 
 export interface ConsolidatedDailySummary {
@@ -343,14 +1005,26 @@ export interface ConsolidatedDailySummary {
   retail: RetailTotals;
   collections: CollectionsBreakdown;
   expenses: ExpensesBreakdown;
-  expectedCashInHand: number; // cashCollections - cashExpenses
+  lubricantsCash: number;
+  lubricantsSales: number;
+  creditCollectionsReceived: number;
+  custody: CustodyBalances;
+  expectedCashInHand: number; // Cash Drawer Expected = retailCash - cashDrawerExpenses
   actualPhysicalCash: number;
   hasDenominationRecord: boolean;
   cashDifference: number; // actualPhysicalCash - expectedCashInHand
+  cashDifferenceLabel:
+    | 'Matched'
+    | 'Cash Reconciliation Difference (Short Cash)'
+    | 'Cash Reconciliation Difference (Excess Cash)'
+    | 'Pending Cash Count';
   salesVsAccountedDifference: number; // totalFuelSales - (cash + digital + credit)
   reconciliationLabel: 'Matched' | 'Variance' | 'Pending Cash Count' | 'No Records';
-  closingStatus: 'open' | 'closed' | 'verified';
+  closingStatus: 'open' | 'submitted' | 'closed' | 'verified';
   shiftCount: number;
+  unapprovedShiftCount: number;
+  unsettledDigitalCount: number;
+  isHistoricalAnomalyDate: boolean;
 }
 
 export function buildDailySummary(params: {
@@ -361,12 +1035,40 @@ export function buildDailySummary(params: {
   expenses: ExpenseEntry[];
   denomination: CashDenomination | null;
   closing: DailyClosing | null;
+  creditLedger?: CreditLedgerEntry[];
+  lubricantTransactions?: LubricantTransaction[];
+  lubricant2TReadings?: Lubricant2TMeterReading[];
+  pettyCashFloat?: number;
 }): ConsolidatedDailySummary {
   const retail = aggregateRetailReadings(params.readings);
   const collections = aggregateCollections(params.collections);
   const expenses = aggregateExpenses(params.expenses);
 
-  // Expected physical cash at station = Cash Collections received minus Cash Expenses paid from drawer
+  const pettyCashOpening = roundTo(params.pettyCashFloat ?? DEFAULT_PETTY_CASH_FLOAT, 2);
+  const pettyCashRemaining = roundTo(pettyCashOpening - expenses.pettyCashExpenses, 2);
+
+  // Separate Lubricants cash calculation (never merged silently into Retail cash custody)
+  const lubesSummary = calculateLubricantsSummary({
+    products: [],
+    transactions: params.lubricantTransactions || [],
+    twoTReadings: params.lubricant2TReadings || [],
+    businessDate: params.businessDate,
+  });
+
+  const creditCollectionsReceived = roundTo(
+    (params.creditLedger || [])
+      .filter(
+        (e) =>
+          e.businessDate === params.businessDate &&
+          e.entryType === 'credit_collection' &&
+          e.status !== 'reversed'
+      )
+      .reduce((acc, e) => acc + (Number.isFinite(e.amount) ? e.amount : 0), 0),
+    2
+  );
+
+  // Expected Retail Cash Drawer = Retail Cash Collections minus Cash Drawer Expenses
+  // Petty Cash Float (₹5,000) and Lubricants Cash are displayed & tracked separately!
   const expectedCashInHand = roundTo(collections.cashTotal - expenses.cashExpenses, 2);
   const hasDenominationRecord = params.denomination !== null;
   const actualPhysicalCash = params.denomination ? roundTo(params.denomination.physicalCashTotal, 2) : 0;
@@ -374,6 +1076,17 @@ export function buildDailySummary(params: {
     ? roundTo(actualPhysicalCash - expectedCashInHand, 2)
     : 0;
   const salesVsAccountedDifference = roundTo(retail.totalAmount - collections.overallRecordedTotal, 2);
+
+  let cashDifferenceLabel: ConsolidatedDailySummary['cashDifferenceLabel'] = 'Pending Cash Count';
+  if (hasDenominationRecord) {
+    if (cashDifference < -0.009) {
+      cashDifferenceLabel = 'Cash Reconciliation Difference (Short Cash)';
+    } else if (cashDifference > 0.009) {
+      cashDifferenceLabel = 'Cash Reconciliation Difference (Excess Cash)';
+    } else {
+      cashDifferenceLabel = 'Matched';
+    }
+  }
 
   const hasAnyRecords =
     params.readings.length > 0 ||
@@ -392,20 +1105,67 @@ export function buildDailySummary(params: {
     }
   }
 
+  const unapprovedShiftCount = params.transactions.filter((t) => t.status !== 'approved').length;
+  const unsettledDigitalCount = params.collections.filter(
+    (c) =>
+      c.modeCategory === 'digital' &&
+      c.status !== 'reversed' &&
+      c.settlementStatus !== 'settled' &&
+      c.settlementStatus !== 'rejected' &&
+      c.settlementStatus !== 'reversed'
+  ).length;
+
+  const isHistoricalAnomalyDate = (HISTORICAL_CASH_DIFF_ANOMALY_DATES as readonly string[]).includes(
+    params.businessDate
+  );
+
   return {
     businessDate: params.businessDate,
     retail,
     collections,
     expenses,
+    lubricantsCash: lubesSummary.lubesCashAmount,
+    lubricantsSales: lubesSummary.totalSalesAmount,
+    creditCollectionsReceived,
+    custody: {
+      cashDrawerExpected: expectedCashInHand,
+      pettyCashFloatOpening: pettyCashOpening,
+      pettyCashExpenses: expenses.pettyCashExpenses,
+      pettyCashFloatRemaining: pettyCashRemaining,
+      lubricantsCashSeparate: lubesSummary.lubesCashAmount,
+      digitalUpiCollections: collections.paytmUpiTotal,
+      cardPosCollections: collections.cardTotal,
+      creditSalesIssued: collections.creditReceivablesTotal,
+      creditCollectionsReceived,
+    },
     expectedCashInHand,
     actualPhysicalCash,
     hasDenominationRecord,
     cashDifference,
+    cashDifferenceLabel,
     salesVsAccountedDifference,
     reconciliationLabel,
     closingStatus: params.closing?.status ?? 'open',
     shiftCount: params.transactions.length,
+    unapprovedShiftCount,
+    unsettledDigitalCount,
+    isHistoricalAnomalyDate,
   };
+}
+
+// ---------------------------------------------------------------------------
+// 9. Period Audit Report with Operating-Day Completeness & Cash Diff Anomalies
+// ---------------------------------------------------------------------------
+export interface CashDiffAnomalyItem {
+  businessDate: string;
+  expectedCash: number;
+  actualCash: number;
+  cashDifference: number;
+  differenceType: 'Short Cash' | 'Excess Cash';
+  classification: 'historical_flagged' | 'new_operational';
+  cashCollections: number;
+  cashExpenses: number;
+  sourceDetails: string;
 }
 
 export interface DayWiseReportRow {
@@ -418,15 +1178,22 @@ export interface DayWiseReportRow {
   totalSales: number;
   cashCollections: number;
   digitalCollections: number;
+  upiCollections: number;
+  cardPosCollections: number;
   creditSales: number;
   totalCollections: number;
   totalExpenses: number;
+  lubricantsCash: number;
   expectedCash: number;
   actualCash: number;
   cashDifference: number;
-  closingStatus: 'open' | 'closed' | 'verified';
+  closingStatus: 'open' | 'submitted' | 'closed' | 'verified';
   completeness: 'complete' | 'incomplete' | 'missing';
   missingNotes: string[];
+  hasDraftRecords: boolean;
+  hasUnapprovedRecords: boolean;
+  hasUnsettledCollections: boolean;
+  hasStockVariance: boolean;
 }
 
 export interface PeriodAuditReport {
@@ -434,9 +1201,17 @@ export interface PeriodAuditReport {
   endDate: string;
   totalCalendarDays: number;
   operatingDays: number;
+  completeOperatingDays: number;
   missingDates: string[];
   incompleteDates: string[];
+  incompleteReasonsByDate: Record<string, string[]>;
+  cashDiffAnomalies: CashDiffAnomalyItem[];
   dayRows: DayWiseReportRow[];
+  hasDraftRecords: boolean;
+  hasSubmittedUnapprovedRecords: boolean;
+  hasOpenUnclosedDays: boolean;
+  hasUnverifiedDays: boolean;
+  hasUnresolvedVariances: boolean;
   totals: {
     msLitres: number;
     msAmount: number;
@@ -446,9 +1221,12 @@ export interface PeriodAuditReport {
     totalSales: number;
     cashCollections: number;
     digitalCollections: number;
+    upiCollections: number;
+    cardPosCollections: number;
     creditSales: number;
     totalCollections: number;
     totalExpenses: number;
+    lubricantsCash: number;
     expectedCash: number;
     actualCash: number;
     netCashDifference: number;
@@ -472,11 +1250,16 @@ export function buildPeriodAuditReport(params: {
   expenses: ExpenseEntry[];
   denominations: CashDenomination[];
   closings: DailyClosing[];
+  tankDips?: TankDip[];
+  lubricantTransactions?: LubricantTransaction[];
+  lubricant2TReadings?: Lubricant2TMeterReading[];
 }): PeriodAuditReport {
   const allDates = enumerateDatesInRange(params.startDate, params.endDate);
   const dayRows: DayWiseReportRow[] = [];
   const missingDates: string[] = [];
   const incompleteDates: string[] = [];
+  const incompleteReasonsByDate: Record<string, string[]> = {};
+  const cashDiffAnomalies: CashDiffAnomalyItem[] = [];
 
   const totals = {
     msLitres: 0,
@@ -487,15 +1270,24 @@ export function buildPeriodAuditReport(params: {
     totalSales: 0,
     cashCollections: 0,
     digitalCollections: 0,
+    upiCollections: 0,
+    cardPosCollections: 0,
     creditSales: 0,
     totalCollections: 0,
     totalExpenses: 0,
+    lubricantsCash: 0,
     expectedCash: 0,
     actualCash: 0,
     netCashDifference: 0,
   };
 
   let operatingDays = 0;
+  let completeOperatingDays = 0;
+  let hasDraftRecords = false;
+  let hasSubmittedUnapprovedRecords = false;
+  let hasOpenUnclosedDays = false;
+  let hasUnverifiedDays = false;
+  let hasUnresolvedVariances = false;
 
   for (const date of allDates) {
     const dayTx = params.transactions.filter((t) => t.businessDate === date);
@@ -504,6 +1296,7 @@ export function buildPeriodAuditReport(params: {
     const dayExpenses = params.expenses.filter((e) => e.businessDate === date);
     const dayDenom = params.denominations.find((d) => d.businessDate === date) ?? null;
     const dayClosing = params.closings.find((c) => c.businessDate === date) ?? null;
+    const dayDips = (params.tankDips || []).filter((d) => d.businessDate === date);
 
     const summary = buildDailySummary({
       businessDate: date,
@@ -513,13 +1306,31 @@ export function buildPeriodAuditReport(params: {
       expenses: dayExpenses,
       denomination: dayDenom,
       closing: dayClosing,
+      lubricantTransactions: params.lubricantTransactions,
+      lubricant2TReadings: params.lubricant2TReadings,
     });
 
     const hasAnyActivity =
+      dayTx.length > 0 ||
       dayReadings.length > 0 ||
       dayCollections.length > 0 ||
       dayExpenses.length > 0 ||
-      dayDenom !== null;
+      dayDenom !== null ||
+      dayDips.length > 0;
+
+    const dayHasDraft =
+      dayTx.some((t) => t.status === 'draft') ||
+      dayDenom?.status === 'draft' ||
+      dayDips.some((d) => d.status === 'draft') ||
+      dayExpenses.some((e) => e.status === 'draft');
+
+    const dayHasUnapproved =
+      dayTx.some((t) => t.status !== 'approved') ||
+      (dayDenom !== null && dayDenom.status !== 'approved') ||
+      dayDips.some((d) => d.status !== 'approved');
+
+    const dayHasUnsettled = summary.unsettledDigitalCount > 0;
+    const dayHasStockVariance = dayDips.some((d) => Math.abs(d.stockVarianceLitres) > 0.01);
 
     const missingNotes: string[] = [];
     let completeness: 'complete' | 'incomplete' | 'missing' = 'complete';
@@ -527,16 +1338,64 @@ export function buildPeriodAuditReport(params: {
     if (!hasAnyActivity) {
       completeness = 'missing';
       missingDates.push(date);
-      missingNotes.push('No daily records saved');
+      missingNotes.push('No operating records saved');
     } else {
       operatingDays += 1;
-      if (dayReadings.length === 0) missingNotes.push('Missing retail readings');
+      if (dayHasDraft) hasDraftRecords = true;
+      if (dayHasUnapproved) hasSubmittedUnapprovedRecords = true;
+      if (!dayClosing || dayClosing.status === 'open' || dayClosing.status === 'submitted') {
+        hasOpenUnclosedDays = true;
+      }
+      if (!dayClosing || dayClosing.status !== 'verified') {
+        hasUnverifiedDays = true;
+      }
+
+      if (dayReadings.length === 0) missingNotes.push('Missing retail nozzle readings');
+      if (dayTx.some((t) => t.status === 'draft')) missingNotes.push('Unfinished DRAFT shift(s)');
+      if (dayTx.some((t) => t.status === 'submitted')) missingNotes.push('Unapproved SUBMITTED shift(s)');
       if (dayCollections.length === 0) missingNotes.push('Missing payment collections');
-      if (!dayDenom) missingNotes.push('Missing cash denomination');
-      if (!dayClosing || dayClosing.status === 'open') missingNotes.push('Daily closing still open');
+      if (dayHasUnsettled) missingNotes.push(`${summary.unsettledDigitalCount} unsettled digital collection(s)`);
+      if (!dayDenom) missingNotes.push('Missing physical cash denomination tally');
+      if (!dayClosing || dayClosing.status === 'open' || dayClosing.status === 'submitted') {
+        missingNotes.push(`Daily closing not finalized (${dayClosing?.status || 'open'})`);
+      } else if (dayClosing.status === 'closed') {
+        missingNotes.push('Closed day pending audit verification');
+      }
+      if (dayHasStockVariance) missingNotes.push('Unresolved tank-dip stock variance');
+
       if (missingNotes.length > 0) {
         completeness = 'incomplete';
         incompleteDates.push(date);
+        incompleteReasonsByDate[date] = missingNotes;
+      } else {
+        completeOperatingDays += 1;
+      }
+
+      if (Math.abs(summary.cashDifference) >= 0.01 || dayHasStockVariance) {
+        hasUnresolvedVariances = true;
+      }
+
+      // Highlight Cash Diff anomalies (especially 11-12-2026, 20-12-2026, 21-12-2026) without altering data
+      if (
+        (summary.hasDenominationRecord && Math.abs(summary.cashDifference) >= 0.01) ||
+        summary.isHistoricalAnomalyDate
+      ) {
+        if (Math.abs(summary.cashDifference) >= 0.01 || (dayClosing && Math.abs(dayClosing.cashDifference) >= 0.01)) {
+          const diffVal = summary.hasDenominationRecord
+            ? summary.cashDifference
+            : (dayClosing?.cashDifference ?? 0);
+          cashDiffAnomalies.push({
+            businessDate: date,
+            expectedCash: summary.expectedCashInHand,
+            actualCash: summary.hasDenominationRecord ? summary.actualPhysicalCash : (dayClosing?.actualCash ?? 0),
+            cashDifference: diffVal,
+            differenceType: diffVal < 0 ? 'Short Cash' : 'Excess Cash',
+            classification: summary.isHistoricalAnomalyDate ? 'historical_flagged' : 'new_operational',
+            cashCollections: summary.collections.cashTotal,
+            cashExpenses: summary.expenses.cashExpenses,
+            sourceDetails: `Cash Collections ${summary.collections.cashTotal.toFixed(2)} − Cash Drawer Expenses ${summary.expenses.cashExpenses.toFixed(2)} = Expected ${summary.expectedCashInHand.toFixed(2)}; Physical Count ${(summary.hasDenominationRecord ? summary.actualPhysicalCash : (dayClosing?.actualCash ?? 0)).toFixed(2)}`,
+          });
+        }
       }
     }
 
@@ -550,15 +1409,22 @@ export function buildPeriodAuditReport(params: {
       totalSales: summary.retail.totalAmount,
       cashCollections: summary.collections.cashTotal,
       digitalCollections: summary.collections.digitalTotal,
+      upiCollections: summary.collections.paytmUpiTotal,
+      cardPosCollections: summary.collections.cardTotal,
       creditSales: summary.collections.creditReceivablesTotal,
       totalCollections: summary.collections.overallRecordedTotal,
       totalExpenses: summary.expenses.totalExpenses,
+      lubricantsCash: summary.lubricantsCash,
       expectedCash: summary.expectedCashInHand,
       actualCash: summary.actualPhysicalCash,
       cashDifference: summary.cashDifference,
       closingStatus: summary.closingStatus,
       completeness,
       missingNotes,
+      hasDraftRecords: dayHasDraft,
+      hasUnapprovedRecords: dayHasUnapproved,
+      hasUnsettledCollections: dayHasUnsettled,
+      hasStockVariance: dayHasStockVariance,
     };
 
     dayRows.push(row);
@@ -571,9 +1437,12 @@ export function buildPeriodAuditReport(params: {
     totals.totalSales = roundTo(totals.totalSales + row.totalSales, 2);
     totals.cashCollections = roundTo(totals.cashCollections + row.cashCollections, 2);
     totals.digitalCollections = roundTo(totals.digitalCollections + row.digitalCollections, 2);
+    totals.upiCollections = roundTo(totals.upiCollections + row.upiCollections, 2);
+    totals.cardPosCollections = roundTo(totals.cardPosCollections + row.cardPosCollections, 2);
     totals.creditSales = roundTo(totals.creditSales + row.creditSales, 2);
     totals.totalCollections = roundTo(totals.totalCollections + row.totalCollections, 2);
     totals.totalExpenses = roundTo(totals.totalExpenses + row.totalExpenses, 2);
+    totals.lubricantsCash = roundTo(totals.lubricantsCash + row.lubricantsCash, 2);
     totals.expectedCash = roundTo(totals.expectedCash + row.expectedCash, 2);
     totals.actualCash = roundTo(totals.actualCash + row.actualCash, 2);
     totals.netCashDifference = roundTo(totals.netCashDifference + row.cashDifference, 2);
@@ -592,9 +1461,17 @@ export function buildPeriodAuditReport(params: {
     endDate: params.endDate,
     totalCalendarDays: allDates.length,
     operatingDays,
+    completeOperatingDays,
     missingDates,
     incompleteDates,
+    incompleteReasonsByDate,
+    cashDiffAnomalies,
     dayRows,
+    hasDraftRecords,
+    hasSubmittedUnapprovedRecords,
+    hasOpenUnclosedDays,
+    hasUnverifiedDays,
+    hasUnresolvedVariances,
     totals,
     averages: {
       dailyMsLitres: operatingDays > 0 ? roundTo(totals.msLitres / denom, 2) : 0,

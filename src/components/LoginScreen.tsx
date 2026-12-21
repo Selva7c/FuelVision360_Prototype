@@ -206,15 +206,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             <div className="w-9 h-9 rounded-md bg-amber-500/15 border border-amber-400/30 flex items-center justify-center">
               <Fuel className="w-5 h-5 text-amber-400" aria-hidden="true" />
             </div>
-            <span className="font-display text-lg font-bold tracking-tight">FuelVision 360</span>
+            <span className="font-display text-lg font-bold tracking-tight">FuelVision 360 — DURAI ENERGY FUELS</span>
           </div>
 
           <div className="lg:mt-12 max-w-md">
             <h1 className="font-display text-2xl lg:text-3xl font-bold tracking-[-0.01em] text-white leading-snug [text-wrap:balance]">
-              Daily petrol pump operations, cash control, and monthly audit reporting.
+              Daily petrol pump operations, cash control, and audit-grade financial reporting.
             </h1>
             <p className="mt-4 text-sm text-slate-300 leading-relaxed">
-              Built to replace manual spreadsheets for MS and HSD nozzle meter readings, payment collections, denomination tallies, expenses, and period-end closing statements.
+              Built for DURAI ENERGY FUELS — MS &amp; HSD nozzle meter readings, tank dips, UTR-verified collections, credit ledger, denomination tallies, expenses, lubricants, and 16 configurable audit reports.
             </p>
           </div>
 
@@ -222,27 +222,27 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             <div className="flex items-start gap-3">
               <CheckCircle2 className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
               <p className="text-slate-300">
-                <strong className="text-white font-medium">Live Cloud Firestore Persistence</strong> — Every shift, reading, collection, and expense is saved with audit timestamps.
+                <strong className="text-white font-medium">Transactional Cloud Firestore Persistence</strong> — Optimistic concurrency, idempotent UTR settlement, hard-locked approvals, and immutable audit logs.
               </p>
             </div>
             <div className="flex items-start gap-3">
               <ShieldCheck className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
               <p className="text-slate-300">
-                <strong className="text-white font-medium">Role-Enforced Security</strong> — Super Admin controls station master setup and fuel rates; Operators handle daily shift entries.
+                <strong className="text-white font-medium">Five-Role RBAC Enforcement</strong> — Shift Operator, Supervisor/Manager, Owner, Admin, and Super Admin enforced across UI, Cloud Functions, and Firestore Security Rules.
               </p>
             </div>
             <div className="flex items-start gap-3">
               <KeyRound className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
               <p className="text-slate-300">
                 <strong className="text-white font-medium">Initial Super Admin Setup</strong> — First sign-in with{' '}
-                <span className="font-num text-xs text-amber-300">{BOOTSTRAPPED_SUPER_ADMIN_EMAIL}</span> automatically grants Super Admin access to initialize station master data and assign Operator roles.
+                <span className="font-num text-xs text-amber-300">{BOOTSTRAPPED_SUPER_ADMIN_EMAIL}</span> automatically grants Super Admin access to initialize station master data and manage staff roles.
               </p>
             </div>
           </div>
         </div>
 
         <div className="mt-8 lg:mt-10 pt-6 border-t border-slate-800 text-xs text-slate-400 flex items-center justify-between gap-4">
-          <span>Single-Station Client Prototype</span>
+          <span>DURAI ENERGY FUELS · FuelVision 360</span>
           <span>INR (₹) · DD-MM-YYYY</span>
         </div>
       </div>

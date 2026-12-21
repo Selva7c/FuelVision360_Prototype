@@ -1,26 +1,66 @@
 export type FuelProductCode = 'MS' | 'HSD';
-export type UserRole = 'super_admin' | 'operator';
+
+export type UserRole =
+  | 'shift_operator'
+  | 'supervisor_manager'
+  | 'owner'
+  | 'admin'
+  | 'super_admin';
+
+/** Legacy role alias kept for non-destructive backward compatibility with existing Firestore documents */
+export type StoredUserRole = UserRole | 'operator';
+
 export type PaymentModeCategory = 'cash' | 'digital' | 'credit';
-export type SettlementStatus = 'na' | 'pending' | 'settled';
+export type CustodyPaymentChannel = 'cash' | 'upi' | 'card_pos' | 'credit' | 'other';
+export type ExpenseCustodySource = 'cash_drawer' | 'petty_cash' | 'bank' | 'digital';
+
+export type SettlementStatus = 'na' | 'pending' | 'submitted' | 'settled' | 'rejected' | 'reversed';
 export type RetailStatus = 'draft' | 'submitted' | 'approved';
-export type RecordLockStatus = 'active' | 'locked';
-export type DenominationStatus = 'draft' | 'submitted';
-export type DailyClosingStatus = 'open' | 'closed' | 'verified';
+export type TankDipStatus = 'draft' | 'submitted' | 'approved';
+export type DenominationStatus = 'draft' | 'submitted' | 'approved';
+export type ExpenseStatus = 'draft' | 'submitted' | 'approved' | 'reversed' | 'cancelled' | 'active' | 'locked';
+export type RecordLockStatus = 'active' | 'locked' | 'reversed';
+export type DailyClosingStatus = 'open' | 'submitted' | 'closed' | 'verified';
+export type LubricantEntryStatus = 'draft' | 'submitted' | 'approved';
 
 export type AppScreenId =
   | 'dashboard'
   | 'retail'
+  | 'tankStock'
   | 'collections'
+  | 'creditLedger'
   | 'cashDenominations'
   | 'expenses'
   | 'dailySummary'
+  | 'lubricants'
   | 'reports'
+  | 'admin'
   | 'superAdmin';
+
+export type AdminTabId =
+  | 'station'
+  | 'products'
+  | 'lubricantsCatalog'
+  | 'dispensers'
+  | 'tanks'
+  | 'rates'
+  | 'shifts'
+  | 'paymentModes'
+  | 'expenseCategories'
+  | 'modules'
+  | 'general'
+  | 'staffAudit'
+  | 'reportConfig'
+  | 'productGuide'
+  | 'screenFlow'
+  | 'referenceLoader';
 
 export interface ModuleConfig {
   dashboard: boolean;
   retail: boolean;
+  tankStock?: boolean;
   collections: boolean;
+  creditLedger?: boolean;
   cashDenominations: boolean;
   expenses: boolean;
   dailySummary: boolean;
@@ -38,6 +78,7 @@ export interface Station {
   businessDetails: string;
   oilCompany: string;
   dealerCode: string;
+  pettyCashFloatDefault?: number;
   updatedAt?: unknown;
   updatedBy?: string;
 }
@@ -49,8 +90,41 @@ export interface UserProfile {
   email: string;
   role: UserRole;
   active: boolean;
+  staffId?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
+}
+
+export interface StaffHistoryEntry {
+  action: 'created' | 'updated' | 'activated' | 'deactivated' | 'role_changed';
+  changedByUid: string;
+  changedByName: string;
+  changedByRole: UserRole;
+  timestamp: string;
+  reason?: string;
+  before?: Record<string, unknown>;
+  after?: Record<string, unknown>;
+}
+
+export interface StaffMember {
+  staffId: string;
+  stationId: string;
+  staffName: string;
+  normalizedStaffName: string;
+  role: UserRole;
+  phone: string;
+  staffCode: string;
+  normalizedStaffCode?: string;
+  isActive: boolean;
+  linkedUserUid?: string;
+  recordVersion: number;
+  createdAt?: unknown;
+  createdBy: string;
+  updatedAt?: unknown;
+  updatedBy: string;
+  deactivatedAt?: unknown;
+  deactivatedBy?: string;
+  history?: StaffHistoryEntry[];
 }
 
 export interface StationConfig {
@@ -63,6 +137,9 @@ export interface StationConfig {
   reportFooterNote: string;
   allowOperatorEditDrafts: boolean;
   requireClosingRemarks: boolean;
+  pettyCashFloatAmount?: number;
+  defaultMeterCapacity?: number;
+  configVersion?: number;
   updatedAt?: unknown;
   updatedBy?: string;
 }
@@ -108,9 +185,116 @@ export interface Nozzle {
   dispenserName: string;
   nozzleNumber: string;
   productCode: FuelProductCode;
+  meterCapacity?: number;
+  tankId?: string;
   active: boolean;
   updatedAt?: unknown;
   updatedBy?: string;
+}
+
+export interface FuelTank {
+  id: string;
+  stationId: string;
+  tankCode: string;
+  name: string;
+  productCode: FuelProductCode;
+  capacityLitres: number;
+  openingBookStock: number;
+  minSafeLevelLitres?: number;
+  maxReceiptToleranceLitres?: number;
+  active: boolean;
+  recordVersion?: number;
+  updatedAt?: unknown;
+  updatedBy?: string;
+}
+
+export interface TankerReceipt {
+  id: string;
+  stationId: string;
+  businessDate: string;
+  tankId: string;
+  tankName: string;
+  productCode: FuelProductCode;
+  invoiceNumber: string;
+  normalizedInvoiceNumber: string;
+  tankerNumber?: string;
+  supplierName?: string;
+  quantityLitres: number;
+  tankCapacitySnapshot: number;
+  existingStockSnapshot: number;
+  expectedStockAfter: number;
+  capacityExceeded: boolean;
+  exceptionApproved?: boolean;
+  exceptionReason?: string;
+  exceptionApprovedBy?: string;
+  status: 'draft' | 'submitted' | 'approved' | 'pending_exception_review' | 'rejected';
+  locked?: boolean;
+  remarks?: string;
+  idempotencyKey?: string;
+  recordVersion?: number;
+  createdAt?: unknown;
+  createdBy: string;
+  updatedAt?: unknown;
+  updatedBy: string;
+  approvedAt?: unknown;
+  approvedBy?: string;
+}
+
+export interface TankDip {
+  id: string;
+  stationId: string;
+  businessDate: string;
+  tankId: string;
+  tankName: string;
+  productCode: FuelProductCode;
+  dipMm?: number;
+  waterDipMm?: number;
+  openingBookStock: number;
+  tankerReceiptsLitres: number;
+  meterSalesLitres: number;
+  approvedAdjustmentsLitres: number;
+  closingBookStock: number;
+  physicalDipLitres: number;
+  stockVarianceLitres: number; // physicalDipLitres - closingBookStock
+  tankCapacitySnapshot: number;
+  abnormalVarianceFlag?: boolean;
+  varianceConfirmationReason?: string;
+  status: TankDipStatus;
+  locked?: boolean;
+  staffId?: string;
+  recordedByName?: string;
+  remarks?: string;
+  rejectedReason?: string;
+  idempotencyKey?: string;
+  recordVersion?: number;
+  createdAt?: unknown;
+  createdBy: string;
+  updatedAt?: unknown;
+  updatedBy: string;
+  approvedAt?: unknown;
+  approvedBy?: string;
+}
+
+export interface StockAdjustment {
+  id: string;
+  stationId: string;
+  businessDate: string;
+  tankId: string;
+  tankName: string;
+  productCode: FuelProductCode;
+  adjustmentLitres: number; // positive or negative
+  reason: string;
+  referenceDipId?: string;
+  status: 'pending' | 'approved' | 'rejected';
+  locked?: boolean;
+  idempotencyKey?: string;
+  recordVersion?: number;
+  createdAt?: unknown;
+  createdBy: string;
+  updatedAt?: unknown;
+  updatedBy: string;
+  approvedAt?: unknown;
+  approvedBy?: string;
 }
 
 export interface Shift {
@@ -129,6 +313,7 @@ export interface PaymentMode {
   stationId: string;
   name: string;
   category: PaymentModeCategory;
+  channel?: CustodyPaymentChannel;
   requiresReference: boolean;
   trackBankSettlement: boolean;
   active: boolean;
@@ -146,14 +331,27 @@ export interface ExpenseCategory {
   updatedBy?: string;
 }
 
+export interface UnlockAuditRecord {
+  unlockReference: string;
+  reason: string;
+  actorUid: string;
+  actorName: string;
+  actorRole: UserRole;
+  timestamp: string;
+  originalApprovalReference?: string;
+  beforeValues?: Record<string, unknown>;
+}
+
 export interface RetailTransaction {
   id: string;
   stationId: string;
   businessDate: string; // YYYY-MM-DD
   shiftId: string;
   shiftName: string;
+  staffId?: string;
   operatorName: string;
   status: RetailStatus;
+  locked?: boolean;
   totalMsLitres: number;
   totalMsAmount: number;
   totalHsdLitres: number;
@@ -162,6 +360,19 @@ export interface RetailTransaction {
   totalAmount: number;
   readingCount: number;
   remarks?: string;
+  approvalReference?: string;
+  approvedBy?: string;
+  approvedByName?: string;
+  approvedByRole?: UserRole;
+  approvedAt?: unknown;
+  rejectedReason?: string;
+  returnedBy?: string;
+  returnedAt?: unknown;
+  unlockHistory?: UnlockAuditRecord[];
+  reapprovalRequired?: boolean;
+  revisionNumber?: number;
+  recordVersion?: number;
+  idempotencyKey?: string;
   createdAt?: unknown;
   createdBy: string;
   updatedAt?: unknown;
@@ -186,6 +397,16 @@ export interface RetailNozzleReading {
   sellingRate: number;
   salesAmount: number;
   status: RetailStatus;
+  locked?: boolean;
+  carryoverSourceShiftId?: string;
+  suggestedOpeningReading?: number;
+  openingOverrideReason?: string;
+  isRollover?: boolean;
+  meterCapacity?: number;
+  rolloverReference?: string;
+  rolloverReason?: string;
+  rolloverAuthorizedBy?: string;
+  recordVersion?: number;
   createdAt?: unknown;
   createdBy: string;
   updatedAt?: unknown;
@@ -199,12 +420,75 @@ export interface CollectionEntry {
   paymentModeId: string;
   paymentModeName: string;
   modeCategory: PaymentModeCategory;
+  paymentChannel?: CustodyPaymentChannel;
   amount: number;
   referenceNumber?: string;
+  normalizedReference?: string;
   settlementStatus: SettlementStatus;
   bankSettlementRef?: string;
+  normalizedUtr?: string;
+  settledBy?: string;
+  settledByRole?: UserRole;
+  settledAt?: unknown;
+  settlementDate?: string;
+  customerId?: string;
+  customerName?: string;
+  staffId?: string;
+  recordedByName?: string;
   remarks?: string;
   status: RecordLockStatus;
+  locked?: boolean;
+  reversalOfId?: string;
+  reversedById?: string;
+  reversalReason?: string;
+  idempotencyKey?: string;
+  recordVersion?: number;
+  createdAt?: unknown;
+  createdBy: string;
+  updatedAt?: unknown;
+  updatedBy: string;
+}
+
+export interface CreditCustomer {
+  customerId: string;
+  stationId: string;
+  displayName: string;
+  normalizedName: string;
+  phone?: string;
+  vehicleNumbers?: string;
+  creditLimit?: number;
+  isActive: boolean;
+  recordVersion?: number;
+  createdAt?: unknown;
+  createdBy: string;
+  updatedAt?: unknown;
+  updatedBy: string;
+}
+
+export interface CreditLedgerEntry {
+  id: string;
+  stationId: string;
+  customerId: string;
+  customerName: string;
+  businessDate: string;
+  settlementDate?: string;
+  entryType: 'credit_sale' | 'credit_collection' | 'reversal' | 'adjustment';
+  receiptReference: string;
+  normalizedReceiptRef: string;
+  utrNumber?: string;
+  normalizedUtr?: string;
+  paymentModeName?: string;
+  amount: number; // Always positive; direction is determined by entryType
+  status: 'posted' | 'reversed';
+  locked?: boolean;
+  reversalOfId?: string;
+  reversedById?: string;
+  reason?: string;
+  remarks?: string;
+  allowOverCollection?: boolean;
+  overCollectionAuthorizedBy?: string;
+  idempotencyKey: string;
+  recordVersion?: number;
   createdAt?: unknown;
   createdBy: string;
   updatedAt?: unknown;
@@ -231,8 +515,15 @@ export interface CashDenomination {
   physicalCashTotal: number;
   expectedCashSnapshot: number;
   differenceSnapshot: number;
+  pettyCashFloatSnapshot?: number;
   remarks?: string;
   status: DenominationStatus;
+  locked?: boolean;
+  approvedBy?: string;
+  approvedByName?: string;
+  approvedAt?: unknown;
+  revisionReason?: string;
+  recordVersion?: number;
   createdAt?: unknown;
   createdBy: string;
   updatedAt?: unknown;
@@ -250,10 +541,24 @@ export interface ExpenseEntry {
   paymentModeId: string;
   paymentModeName: string;
   modeCategory: PaymentModeCategory;
+  custodySource?: ExpenseCustodySource;
   vendorName?: string;
   billNumber?: string;
+  normalizedBillNumber?: string;
   remarks?: string;
-  status: RecordLockStatus;
+  status: ExpenseStatus;
+  locked?: boolean;
+  staffId?: string;
+  enteredByName?: string;
+  approvedBy?: string;
+  approvedByName?: string;
+  approvedAt?: unknown;
+  editReason?: string;
+  reversalOfId?: string;
+  reversedById?: string;
+  reversalReason?: string;
+  idempotencyKey?: string;
+  recordVersion?: number;
   createdAt?: unknown;
   createdBy: string;
   updatedAt?: unknown;
@@ -265,6 +570,7 @@ export interface DailyClosing {
   stationId: string;
   businessDate: string;
   status: DailyClosingStatus;
+  locked?: boolean;
   msLitres: number;
   msAmount: number;
   hsdLitres: number;
@@ -272,30 +578,240 @@ export interface DailyClosing {
   totalFuelSales: number;
   cashCollections: number;
   digitalCollections: number;
+  upiCollections?: number;
+  cardPosCollections?: number;
   creditSales: number;
+  creditCollections?: number;
+  lubricantsCash?: number;
+  lubricantsSales?: number;
   totalCollections: number;
   totalExpenses: number;
+  cashDrawerExpenses?: number;
+  pettyCashExpenses?: number;
+  bankDigitalExpenses?: number;
+  pettyCashFloat?: number;
   expectedCash: number;
   actualCash: number;
   cashDifference: number;
   remarks?: string;
+  closedBy?: string;
+  closedAt?: unknown;
+  verifiedBy?: string;
+  verifiedAt?: unknown;
+  reopenHistory?: UnlockAuditRecord[];
+  sourceVersion?: number;
+  recordVersion?: number;
   createdAt?: unknown;
   createdBy: string;
   updatedAt?: unknown;
   updatedBy: string;
 }
 
-export interface AuditLog {
+export interface LubricantProduct {
   id: string;
   stationId: string;
+  skuCode: string;
+  name: string;
+  packSize: string;
+  unit: string;
+  mrp: number;
+  openingStock: number;
+  baselineDate?: string;
+  isBaselineRecord?: boolean;
+  active: boolean;
+  recordVersion?: number;
+  updatedAt?: unknown;
+  updatedBy?: string;
+}
+
+export interface LubricantTransaction {
+  id: string;
+  stationId: string;
+  businessDate: string;
+  productId: string;
+  productName: string;
+  skuCode: string;
+  entryType: 'sale' | 'purchase' | 'write_off' | 'adjustment';
+  quantity: number;
+  unitRate: number;
+  totalAmount: number;
+  paymentChannel: 'cash' | 'upi' | 'card_pos' | 'credit' | 'na';
+  invoiceOrReceiptRef?: string;
+  normalizedRef?: string;
+  staffId?: string;
+  staffName?: string;
+  status: LubricantEntryStatus;
+  locked?: boolean;
+  remarks?: string;
+  reason?: string;
+  approvedBy?: string;
+  approvedAt?: unknown;
+  idempotencyKey?: string;
+  recordVersion?: number;
+  createdAt?: unknown;
+  createdBy: string;
+  updatedAt?: unknown;
+  updatedBy: string;
+}
+
+export interface Lubricant2TMeterReading {
+  id: string;
+  stationId: string;
+  businessDate: string;
+  machineName: string; // e.g., '2T Machine 1'
+  openingMeter: number;
+  closingMeter: number;
+  testingQty: number;
+  netLitres: number;
+  ratePerLitre: number;
+  salesAmount: number;
+  paymentChannel: 'cash' | 'upi' | 'card_pos' | 'credit';
+  staffId?: string;
+  staffName?: string;
+  status: LubricantEntryStatus;
+  locked?: boolean;
+  remarks?: string;
+  approvedBy?: string;
+  approvedAt?: unknown;
+  idempotencyKey?: string;
+  recordVersion?: number;
+  createdAt?: unknown;
+  createdBy: string;
+  updatedAt?: unknown;
+  updatedBy: string;
+}
+
+export type ReportExportFormat = 'excel' | 'pdf' | 'csv' | 'print';
+export type ReportApprovalRequirement =
+  | 'none'
+  | 'submitted_allowed'
+  | 'approved_required'
+  | 'closed_day_required'
+  | 'verified_day_required';
+export type ReportDateFilterDefault = 'date' | 'month' | 'year' | 'custom';
+export type ReportBusinessDateScope = 'single_day' | 'period_range' | 'month_to_date' | 'all_operating_days';
+
+export type ReportTypeId =
+  | 'daily_sales'
+  | 'monthly_ms'
+  | 'monthly_hsd'
+  | 'combined_fuel'
+  | 'day_wise_register'
+  | 'nozzle_wise_register'
+  | 'payment_mode_collections'
+  | 'cash_denomination'
+  | 'expense_register'
+  | 'daily_closing_reconciliation'
+  | 'monthly_summary'
+  | 'tank_stock_dip_reconciliation'
+  | 'tanker_receipt_register'
+  | 'credit_ledger_statement'
+  | 'lubricants_stock_sales'
+  | 'audit_trail_exceptions';
+
+export interface ReportConfiguration {
+  reportId: ReportTypeId;
+  stationId: string;
+  reportName: string;
+  description: string;
+  category: 'Fuel Sales' | 'Collections & Credit' | 'Cash & Expenses' | 'Stock & Tank Dip' | 'Lubricants' | 'Closing & Audit';
+  enabled: boolean;
+  visible: boolean;
+  allowedRoles: UserRole[];
+  defaultExportFormat: ReportExportFormat;
+  availableExportFormats: ReportExportFormat[];
+  requiredDataCompleteness: 'any' | 'operating_days_only' | 'complete_days_only';
+  requiredApprovalState: ReportApprovalRequirement;
+  watermarkEnabled: boolean;
+  draftWatermarkText: string;
+  headerText: string;
+  footerText: string;
+  showVarianceWarning: boolean;
+  defaultDateFilter: ReportDateFilterDefault;
+  businessDateScope: ReportBusinessDateScope;
+  configVersion: number;
+  updatedBy?: string;
+  updatedByRole?: UserRole;
+  updatedAt?: unknown;
+  lastUpdateReason?: string;
+}
+
+export interface BaselineDiscrepancy {
+  id: string;
+  module: string;
+  itemName: string;
+  sourceWorksheet: string;
+  sourceRowRef: string;
+  workbookValue: string;
+  firestoreValue: string;
+  calculatedValue: string;
+  difference: string;
+  reason: string;
+  resolutionStatus: 'unverified_workbook_not_attached' | 'open_discrepancy' | 'reviewed_acknowledged';
+}
+
+export interface BaselineReference {
+  baselineId: string;
+  stationId: string;
+  baselineDate: string; // '2026-12-17'
+  sourceWorkbookName: string;
+  sourceVersion: string;
+  importedAt?: unknown;
+  importedBy: string;
+  sheetInventory: string[];
+  recordCounts: Record<string, number>;
+  sourceChecksum: string;
+  reconciliationStatus: 'unverified_external_workbook_absent' | 'verified' | 'discrepancies_flagged';
+  discrepancies: BaselineDiscrepancy[];
+  immutable: true;
+}
+
+export interface LoaderExecutionHistory {
+  id: string;
+  stationId: string;
+  operation: string;
+  version: number;
+  previousVersion: number;
+  newVersion: number;
+  actorUid: string;
+  actorName: string;
+  actorRole: UserRole;
+  serverTimestamp?: unknown;
+  reason: string;
+  targetCollections: string[];
+  affectedRecordCount: number;
+  createdCount: number;
+  skippedExistingCount: number;
+  idempotencyKey: string;
+}
+
+export interface AuditLog {
+  id: string;
+  auditId?: string;
+  stationId: string;
   action: string;
+  operation?: string;
   entityType: string;
   entityId: string;
   businessDate?: string;
   summary: string;
   actorUid: string;
   actorName: string;
+  actorRole?: UserRole;
+  serverTimestamp?: unknown;
   createdAt?: unknown;
+  clientTimestamp?: string;
+  before?: Record<string, unknown> | null;
+  after?: Record<string, unknown> | null;
+  reason?: string;
+  statusBefore?: string;
+  statusAfter?: string;
+  sourceScreen?: string;
+  requestId?: string;
+  idempotencyKey?: string;
+  recordVersion?: number;
+  approvalReference?: string;
+  relatedTransactionIds?: string[];
 }
 
 export interface MasterDataBundle {
@@ -305,7 +821,28 @@ export interface MasterDataBundle {
   rateHistory: FuelRateHistory[];
   dispensers: Dispenser[];
   nozzles: Nozzle[];
+  tanks: FuelTank[];
   shifts: Shift[];
   paymentModes: PaymentMode[];
   expenseCategories: ExpenseCategory[];
+  lubricantProducts: LubricantProduct[];
+  staff: StaffMember[];
+  creditCustomers: CreditCustomer[];
+  reportConfigurations: ReportConfiguration[];
+  baselineReference: BaselineReference | null;
+}
+
+export interface StationOperationalBundle {
+  transactions: RetailTransaction[];
+  readings: RetailNozzleReading[];
+  tankerReceipts: TankerReceipt[];
+  tankDips: TankDip[];
+  stockAdjustments: StockAdjustment[];
+  collections: CollectionEntry[];
+  creditLedger: CreditLedgerEntry[];
+  denominations: CashDenomination[];
+  expenses: ExpenseEntry[];
+  closings: DailyClosing[];
+  lubricantTransactions: LubricantTransaction[];
+  lubricant2TReadings: Lubricant2TMeterReading[];
 }

@@ -1,23 +1,36 @@
 import React, { useMemo, useState } from 'react';
 import {
-  AlertCircle,
   CheckCircle2,
   Edit2,
+  Lock,
   Plus,
+  RotateCcw,
   Trash2,
   X,
 } from 'lucide-react';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { ScreenToastBar } from '../components/ScreenToastBar';
+import { useScreenToast } from '../context/ToastContext';
 import { parseFriendlyError } from '../firebase';
-import { deleteCollectionEntry, saveCollectionEntry } from '../services/firestoreService';
+import { hasPermission } from '../security/rbac';
+import {
+  deleteCollectionEntry,
+  reverseCollectionEntry,
+  saveCollectionEntry,
+} from '../services/firestoreService';
 import type {
   CollectionEntry,
   MasterDataBundle,
   RetailNozzleReading,
   SettlementStatus,
   UserProfile,
+  UserRole,
 } from '../types/models';
-import { aggregateCollections, aggregateRetailReadings } from '../utils/calculations';
+import {
+  aggregateCollections,
+  aggregateRetailReadings,
+  normalizeUtr,
+} from '../utils/calculations';
 import { formatDateDDMMYYYY, formatINR } from '../utils/formatting';
 
 interface CollectionsScreenProps {
@@ -27,7 +40,7 @@ interface CollectionsScreenProps {
   collections: CollectionEntry[];
   readings: RetailNozzleReading[];
   userProfile: UserProfile;
-  isSuperAdmin: boolean;
+  effectiveRole: UserRole;
   onDataChanged: () => Promise<void>;
 }
 
@@ -38,12 +51,20 @@ export const CollectionsScreen: React.FC<CollectionsScreenProps> = ({
   collections,
   readings,
   userProfile,
-  isSuperAdmin,
+  effectiveRole,
   onDataChanged,
 }) => {
+  const { toasts, notify, dismiss } = useScreenToast('collections');
+  const canSettle = hasPermission(effectiveRole, 'approve.settlement');
+  const canReverse = hasPermission(effectiveRole, 'reversal.payment');
+
   const activeModes = useMemo(
     () => masterData.paymentModes.filter((m) => m.active),
     [masterData.paymentModes]
+  );
+  const activeStaff = useMemo(
+    () => masterData.staff.filter((s) => s.isActive),
+    [masterData.staff]
   );
 
   const dayEntries = useMemo(
@@ -64,10 +85,15 @@ export const CollectionsScreen: React.FC<CollectionsScreenProps> = ({
   const [referenceNumber, setReferenceNumber] = useState<string>('');
   const [settlementStatus, setSettlementStatus] = useState<SettlementStatus>('na');
   const [bankSettlementRef, setBankSettlementRef] = useState<string>('');
+  const [staffId, setStaffId] = useState<string>(activeStaff[0]?.staffId || '');
   const [remarks, setRemarks] = useState<string>('');
   const [saving, setSaving] = useState(false);
-  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
   const [deleteTarget, setDeleteTarget] = useState<CollectionEntry | null>(null);
+  const [settleTarget, setSettleTarget] = useState<CollectionEntry | null>(null);
+  const [settleUtr, setSettleUtr] = useState('');
+  const [reverseTarget, setReverseTarget] = useState<CollectionEntry | null>(null);
+  const [reverseReason, setReverseReason] = useState('');
 
   const selectedMode = useMemo(
     () =>
@@ -92,7 +118,7 @@ export const CollectionsScreen: React.FC<CollectionsScreenProps> = ({
     setPaymentModeId(newId);
     const m = activeModes.find((mode) => mode.id === newId);
     if (m?.trackBankSettlement) {
-      setSettlementStatus((prev) => (prev === 'na' ? 'pending' : prev));
+      setSettlementStatus('pending');
     } else {
       setSettlementStatus('na');
       setBankSettlementRef('');
@@ -106,33 +132,29 @@ export const CollectionsScreen: React.FC<CollectionsScreenProps> = ({
     setReferenceNumber(entry.referenceNumber || '');
     setSettlementStatus(entry.settlementStatus);
     setBankSettlementRef(entry.bankSettlementRef || '');
+    setStaffId(entry.staffId || '');
     setRemarks(entry.remarks || '');
-    setFeedback(null);
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setFeedback(null);
-
     if (!selectedMode) {
-      setFeedback({ type: 'error', text: 'Configure payment modes in Super Admin first.' });
+      notify('error', 'Configure payment modes in Admin / Super Admin first.');
       return;
     }
 
     const numAmt = Number(amount);
     if (!Number.isFinite(numAmt) || numAmt <= 0) {
-      setFeedback({ type: 'error', text: 'Enter a valid collection amount greater than 0.' });
+      notify('error', 'Enter a valid collection amount greater than 0.');
       return;
     }
 
     if (selectedMode.requiresReference && !referenceNumber.trim()) {
-      setFeedback({
-        type: 'error',
-        text: `Reference / transaction / slip number is required for ${selectedMode.name}.`,
-      });
+      notify('error', `Reference / transaction / slip number is required for ${selectedMode.name}.`);
       return;
     }
 
+    const staffRec = activeStaff.find((s) => s.staffId === staffId);
     setSaving(true);
     try {
       await saveCollectionEntry({
@@ -142,22 +164,92 @@ export const CollectionsScreen: React.FC<CollectionsScreenProps> = ({
         paymentMode: selectedMode,
         amount: numAmt,
         referenceNumber,
-        settlementStatus: selectedMode.trackBankSettlement ? settlementStatus : 'na',
+        // Digital receipts always begin as PENDING on creation (never auto-settled on entry)
+        settlementStatus: selectedMode.trackBankSettlement
+          ? editingEntry
+            ? settlementStatus
+            : 'pending'
+          : 'na',
         bankSettlementRef: selectedMode.trackBankSettlement ? bankSettlementRef : '',
         remarks,
+        staffId: staffRec?.staffId,
+        recordedByName: staffRec?.staffName || userProfile.displayName,
         actorUid: userProfile.uid,
         actorName: userProfile.displayName,
+        actorRole: effectiveRole,
       });
       await onDataChanged();
-      setFeedback({
-        type: 'success',
-        text: editingEntry
+      notify(
+        'success',
+        editingEntry
           ? 'Collection entry updated in Firestore.'
-          : `${selectedMode.name} entry of ${formatINR(numAmt)} saved to Firestore.`,
-      });
+          : `${selectedMode.name} entry of ${formatINR(numAmt)} recorded${selectedMode.trackBankSettlement ? ' as PENDING bank settlement' : ''}.`
+      );
       resetForm();
     } catch (err) {
-      setFeedback({ type: 'error', text: parseFriendlyError(err) });
+      notify('error', parseFriendlyError(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleConfirmSettlement = async () => {
+    if (!settleTarget) return;
+    const norm = normalizeUtr(settleUtr);
+    if (!norm) {
+      notify('error', 'Enter a valid Bank UTR / Settlement reference.');
+      return;
+    }
+    const mode =
+      masterData.paymentModes.find((m) => m.id === settleTarget.paymentModeId) ??
+      activeModes[0];
+    if (!mode) return;
+
+    setSaving(true);
+    try {
+      await saveCollectionEntry({
+        existing: settleTarget,
+        stationId,
+        businessDate: settleTarget.businessDate,
+        paymentMode: mode,
+        amount: settleTarget.amount,
+        referenceNumber: settleTarget.referenceNumber || '',
+        settlementStatus: 'settled',
+        bankSettlementRef: norm,
+        remarks: settleTarget.remarks || '',
+        reason: `Bank UTR settlement sign-off (${norm})`,
+        actorUid: userProfile.uid,
+        actorName: userProfile.displayName,
+        actorRole: effectiveRole,
+      });
+      await onDataChanged();
+      notify('success', `Payment settled with UTR ${norm} and locked.`);
+      setSettleTarget(null);
+      setSettleUtr('');
+    } catch (err) {
+      notify('error', parseFriendlyError(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleConfirmReversal = async () => {
+    if (!reverseTarget) return;
+    setSaving(true);
+    try {
+      await reverseCollectionEntry({
+        entry: reverseTarget,
+        reason: reverseReason,
+        actorUid: userProfile.uid,
+        actorName: userProfile.displayName,
+        actorRole: effectiveRole,
+      });
+      await onDataChanged();
+      notify('warning', `Payment reversed via an independent reversal record. Original payment preserved for audit.`);
+      setReverseTarget(null);
+      setReverseReason('');
+    } catch (err) {
+      notify('error', parseFriendlyError(err));
     } finally {
       setSaving(false);
     }
@@ -166,14 +258,13 @@ export const CollectionsScreen: React.FC<CollectionsScreenProps> = ({
   const handleDelete = async () => {
     if (!deleteTarget) return;
     setSaving(true);
-    setFeedback(null);
     try {
-      await deleteCollectionEntry(deleteTarget, userProfile.uid, userProfile.displayName);
+      await deleteCollectionEntry(deleteTarget, userProfile.uid, userProfile.displayName, effectiveRole);
       if (editingEntry?.id === deleteTarget.id) resetForm();
       await onDataChanged();
-      setFeedback({ type: 'success', text: 'Collection entry removed.' });
+      notify('success', 'Unsettled collection entry removed.');
     } catch (err) {
-      setFeedback({ type: 'error', text: parseFriendlyError(err) });
+      notify('error', parseFriendlyError(err));
     } finally {
       setSaving(false);
       setDeleteTarget(null);
@@ -182,69 +273,59 @@ export const CollectionsScreen: React.FC<CollectionsScreenProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Top KPI Strip clearly separating Cash, Digital, and Credit Receivables */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+      <ScreenToastBar toasts={toasts} onDismiss={dismiss} />
+
+      {/* Separated Payment Custody KPI Strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-4">
         <div className="bg-white border border-slate-200 rounded-lg p-4">
-          <div className="text-xs font-medium text-slate-500">Cash Received</div>
-          <div className="mt-1 font-num text-xl font-bold text-slate-900">
+          <div className="text-xs font-medium text-slate-500">Cash Drawer Inflow</div>
+          <div className="mt-1 font-num text-lg font-bold text-slate-900">
             {formatINR(summary.cashTotal)}
           </div>
-          <div className="mt-1 text-xs text-slate-500">Physical drawer inflow</div>
+          <div className="mt-1 text-[11px] text-slate-500">Physical cash only</div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-lg p-4">
-          <div className="text-xs font-medium text-slate-500">Digital Collections (UPI / Paytm / Card)</div>
-          <div className="mt-1 font-num text-xl font-bold text-slate-900">
-            {formatINR(summary.digitalTotal)}
+          <div className="text-xs font-medium text-sky-700">UPI / Paytm Digital</div>
+          <div className="mt-1 font-num text-lg font-bold text-slate-900">
+            {formatINR(summary.paytmUpiTotal)}
           </div>
-          <div className="mt-1 text-xs text-slate-500 font-num">
-            Settled: {formatINR(summary.settledBankTotal)} · Pending: {formatINR(summary.pendingBankSettlementTotal)}
+          <div className="mt-1 text-[11px] text-slate-500">Separate from Card &amp; Cash</div>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-lg p-4">
+          <div className="text-xs font-medium text-indigo-700">Card / POS Terminals</div>
+          <div className="mt-1 font-num text-lg font-bold text-slate-900">
+            {formatINR(summary.cardTotal)}
           </div>
+          <div className="mt-1 text-[11px] text-slate-500">Never merged with Cash</div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-lg p-4">
           <div className="text-xs font-medium text-amber-700">Credit Sales (Receivables)</div>
-          <div className="mt-1 font-num text-xl font-bold text-slate-900">
+          <div className="mt-1 font-num text-lg font-bold text-slate-900">
             {formatINR(summary.creditReceivablesTotal)}
           </div>
-          <div className="mt-1 text-xs text-slate-500">Receivable only — not cash received</div>
+          <div className="mt-1 text-[11px] text-slate-500">Receivable only — not cash</div>
         </div>
 
         <div className="bg-slate-900 text-white rounded-lg p-4">
-          <div className="text-xs font-medium text-slate-300">Total Accounted vs Day Fuel Sales</div>
-          <div className="mt-1 font-num text-xl font-bold text-white">
-            {formatINR(summary.overallRecordedTotal)}
+          <div className="text-xs font-medium text-slate-300">Digital Bank Settlement</div>
+          <div className="mt-1 font-num text-lg font-bold text-emerald-300">
+            {formatINR(summary.settledBankTotal)}
           </div>
-          <div className="mt-1 text-xs text-slate-300 font-num">
-            Fuel Sales: {formatINR(dayRetail.totalAmount)}
+          <div className="mt-1 text-[11px] text-amber-300 font-num">
+            Pending: {formatINR(summary.pendingBankSettlementTotal + summary.submittedBankSettlementTotal)} · Fuel: {formatINR(dayRetail.totalAmount)}
           </div>
         </div>
       </div>
 
-      {feedback && (
-        <div
-          role="status"
-          className={`p-3.5 rounded-md border flex items-start gap-2.5 text-sm ${
-            feedback.type === 'success'
-              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-              : 'bg-red-50 border-red-200 text-red-800'
-          }`}
-        >
-          {feedback.type === 'success' ? (
-            <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" aria-hidden="true" />
-          ) : (
-            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" aria-hidden="true" />
-          )}
-          <span>{feedback.text}</span>
-        </div>
-      )}
-
-      {/* Entry Form + Mode-Wise Summary Split */}
+      {/* Entry Form + Register */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         <div className="lg:col-span-5 bg-white border border-slate-200 rounded-lg p-5">
           <div className="flex items-center justify-between mb-4">
             <h2 className="font-display text-sm font-semibold text-slate-900">
-              {editingEntry ? 'Edit Collection Entry' : `Record Collection — ${formatDateDDMMYYYY(businessDate)}`}
+              {editingEntry ? 'Edit Unsettled Collection' : `Record Collection — ${formatDateDDMMYYYY(businessDate)}`}
             </h2>
             {editingEntry && (
               <button
@@ -257,7 +338,7 @@ export const CollectionsScreen: React.FC<CollectionsScreenProps> = ({
             )}
           </div>
 
-          <form onSubmit={handleSubmit} className="space-y-4">
+          <form onSubmit={handleSubmit} className="space-y-3.5">
             <div>
               <label htmlFor="col-mode" className="block text-xs font-medium text-slate-700 mb-1">
                 Payment Mode
@@ -266,7 +347,7 @@ export const CollectionsScreen: React.FC<CollectionsScreenProps> = ({
                 id="col-mode"
                 value={selectedMode?.id || ''}
                 onChange={(e) => handleModeChange(e.target.value)}
-                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-slate-900/15 focus:border-slate-900"
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-md"
               >
                 {activeModes.map((m) => (
                   <option key={m.id} value={m.id}>
@@ -276,9 +357,29 @@ export const CollectionsScreen: React.FC<CollectionsScreenProps> = ({
               </select>
             </div>
 
+            {activeStaff.length > 0 && (
+              <div>
+                <label htmlFor="col-staff" className="block text-xs font-medium text-slate-700 mb-1">
+                  Collected By (Staff)
+                </label>
+                <select
+                  id="col-staff"
+                  value={staffId}
+                  onChange={(e) => setStaffId(e.target.value)}
+                  className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-md"
+                >
+                  {activeStaff.map((s) => (
+                    <option key={s.staffId} value={s.staffId}>
+                      {s.staffName} ({s.staffCode})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
             <div>
               <label htmlFor="col-amount" className="block text-xs font-medium text-slate-700 mb-1">
-                Amount (₹)
+                Amount (₹) *
               </label>
               <input
                 id="col-amount"
@@ -289,13 +390,13 @@ export const CollectionsScreen: React.FC<CollectionsScreenProps> = ({
                 value={amount}
                 onChange={(e) => setAmount(e.target.value)}
                 placeholder="0.00"
-                className="w-full px-3 py-2 text-sm font-num bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-slate-900/15 focus:border-slate-900"
+                className="w-full px-3 py-2 text-sm font-num bg-white border border-slate-300 rounded-md"
               />
             </div>
 
             <div>
               <label htmlFor="col-ref" className="block text-xs font-medium text-slate-700 mb-1">
-                Reference / Transaction / Credit Slip No. {selectedMode?.requiresReference ? '*' : '(Optional)'}
+                Receipt / Batch / Slip Ref {selectedMode?.requiresReference ? '*' : '(Optional)'}
               </label>
               <input
                 id="col-ref"
@@ -305,47 +406,18 @@ export const CollectionsScreen: React.FC<CollectionsScreenProps> = ({
                 placeholder={
                   selectedMode?.category === 'credit'
                     ? 'Customer name / indent slip no.'
-                    : 'UTR / Paytm batch / POS terminal ref'
+                    : 'Paytm batch / POS terminal / UPI ref'
                 }
-                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-slate-900/15 focus:border-slate-900"
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-md"
               />
             </div>
 
             {selectedMode?.trackBankSettlement && (
-              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-md space-y-3">
-                <div>
-                  <label htmlFor="col-settlement" className="block text-xs font-medium text-slate-700 mb-1">
-                    Bank Settlement Tracking (Non-Duplicating)
-                  </label>
-                  <select
-                    id="col-settlement"
-                    value={settlementStatus}
-                    onChange={(e) => setSettlementStatus(e.target.value as SettlementStatus)}
-                    className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-slate-900"
-                  >
-                    <option value="pending">Collected at Pump — Pending Bank Settlement</option>
-                    <option value="settled">Settled in Station Bank Account</option>
-                  </select>
-                  <p className="mt-1 text-xs text-slate-500">
-                    Updating settlement status marks the same UPI/Card collection as settled in bank without counting it twice.
-                  </p>
-                </div>
-
-                {settlementStatus === 'settled' && (
-                  <div>
-                    <label htmlFor="col-bank-ref" className="block text-xs font-medium text-slate-700 mb-1">
-                      Bank Settlement Reference / UTR
-                    </label>
-                    <input
-                      id="col-bank-ref"
-                      type="text"
-                      value={bankSettlementRef}
-                      onChange={(e) => setBankSettlementRef(e.target.value)}
-                      placeholder="Bank credit UTR / settlement ID"
-                      className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-slate-900"
-                    />
-                  </div>
-                )}
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-md text-xs text-slate-600">
+                <strong className="text-slate-900">Lifecycle: PENDING → SUBMITTED → SETTLED</strong>
+                <p className="mt-1">
+                  New digital collections always start as <strong>PENDING</strong>. Authorized Supervisor/Owner sign-off with a unique normalized UTR is required to settle.
+                </p>
               </div>
             )}
 
@@ -359,14 +431,14 @@ export const CollectionsScreen: React.FC<CollectionsScreenProps> = ({
                 value={remarks}
                 onChange={(e) => setRemarks(e.target.value)}
                 placeholder="Shift or party details"
-                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-slate-900/15 focus:border-slate-900"
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-md"
               />
             </div>
 
             <button
               type="submit"
               disabled={saving}
-              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 transition-colors disabled:opacity-60"
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 disabled:opacity-60"
             >
               <Plus className="w-4 h-4" aria-hidden="true" />
               {saving ? 'Saving...' : editingEntry ? 'Update Entry' : 'Save Collection Entry'}
@@ -374,157 +446,210 @@ export const CollectionsScreen: React.FC<CollectionsScreenProps> = ({
           </form>
         </div>
 
-        {/* Right Side: Mode-wise Summary + Transaction Register */}
-        <div className="lg:col-span-7 space-y-6">
-          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-slate-200">
-              <h3 className="font-display text-sm font-semibold text-slate-900">
-                Payment-Mode-Wise Totals
-              </h3>
-            </div>
-            {summary.byMode.length === 0 ? (
-              <div className="p-6 text-sm text-slate-500 text-center">
-                No payment collections recorded for {formatDateDDMMYYYY(businessDate)} yet.
-              </div>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse">
-                  <thead>
-                    <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
-                      <th className="py-2.5 px-4">Payment Mode</th>
-                      <th className="py-2.5 px-3">Classification</th>
-                      <th className="py-2.5 px-3 text-right">Entries</th>
-                      <th className="py-2.5 px-4 text-right">Total Amount</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200 text-sm">
-                    {summary.byMode.map((m) => (
-                      <tr key={m.paymentModeId}>
-                        <td className="py-2.5 px-4 font-medium text-slate-900">{m.paymentModeName}</td>
-                        <td className="py-2.5 px-3 text-xs text-slate-600">
-                          {m.modeCategory === 'credit'
-                            ? 'Receivable (Credit)'
-                            : m.modeCategory === 'cash'
-                            ? 'Cash Received'
-                            : 'Digital Collection'}
-                        </td>
-                        <td className="py-2.5 px-3 text-right font-num text-xs text-slate-600">{m.count}</td>
-                        <td className="py-2.5 px-4 text-right font-num font-semibold text-slate-900">
-                          {formatINR(m.totalAmount)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                  <tfoot>
-                    <tr className="bg-slate-50 border-t border-slate-200 font-semibold text-xs">
-                      <td className="py-2.5 px-4 text-slate-700" colSpan={3}>
-                        Received Collections (Cash + Digital)
-                      </td>
-                      <td className="py-2.5 px-4 text-right font-num text-slate-900">
-                        {formatINR(summary.receivedCollectionsTotal)}
-                      </td>
-                    </tr>
-                    <tr className="bg-slate-50 border-t border-slate-200 font-semibold text-xs">
-                      <td className="py-2.5 px-4 text-slate-900" colSpan={3}>
-                        Overall Recorded (Cash + Digital + Credit Receivables)
-                      </td>
-                      <td className="py-2.5 px-4 text-right font-num text-slate-900">
-                        {formatINR(summary.overallRecordedTotal)}
-                      </td>
-                    </tr>
-                  </tfoot>
-                </table>
-              </div>
-            )}
+        {/* Right Side: Register */}
+        <div className="lg:col-span-7 bg-white border border-slate-200 rounded-lg overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+            <h3 className="font-display text-sm font-semibold text-slate-900">
+              Collection &amp; UTR Settlement Register ({dayEntries.length})
+            </h3>
+            <span className="font-num text-xs font-semibold text-slate-700">
+              Net Active: {formatINR(summary.overallRecordedTotal)}
+            </span>
           </div>
 
-          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-slate-200">
-              <h3 className="font-display text-sm font-semibold text-slate-900">
-                Collection Entries ({dayEntries.length})
-              </h3>
+          {dayEntries.length === 0 ? (
+            <div className="p-8 text-sm text-slate-500 text-center">
+              No collections recorded for {formatDateDDMMYYYY(businessDate)}.
             </div>
-            {dayEntries.length === 0 ? (
-              <div className="p-6 text-sm text-slate-500 text-center">
-                Use the form on the left to add Cash, Paytm, UPI, Card, or Credit entries.
-              </div>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse">
-                  <thead>
-                    <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
-                      <th className="py-2.5 px-4">Mode</th>
-                      <th className="py-2.5 px-3">Ref / Settlement</th>
-                      <th className="py-2.5 px-3 text-right">Amount</th>
-                      <th className="py-2.5 px-3 text-right">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200 text-sm">
-                    {dayEntries.map((entry) => {
-                      const locked = entry.status === 'locked' && !isSuperAdmin;
-                      return (
-                        <tr key={entry.id} className="hover:bg-slate-50/70">
-                          <td className="py-2.5 px-4">
-                            <div className="font-medium text-slate-900">{entry.paymentModeName}</div>
-                            <div className="text-xs text-slate-500">
-                              {entry.modeCategory === 'credit'
-                                ? 'Credit Receivable'
-                                : entry.modeCategory === 'digital'
-                                ? entry.settlementStatus === 'settled'
-                                  ? 'Bank Settled'
-                                  : 'Pending Bank Settlement'
-                                : 'Cash Received'}
-                            </div>
-                          </td>
-                          <td className="py-2.5 px-3 text-xs text-slate-600">
-                            <div>{entry.referenceNumber || '—'}</div>
-                            {entry.bankSettlementRef && (
-                              <div className="text-emerald-700 font-num">UTR: {entry.bankSettlementRef}</div>
-                            )}
-                            {entry.remarks && <div className="text-slate-500">{entry.remarks}</div>}
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-num font-semibold text-slate-900 whitespace-nowrap">
-                            {formatINR(entry.amount)}
-                          </td>
-                          <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                            {!locked && (
-                              <div className="inline-flex items-center gap-1">
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                    <th className="py-2.5 px-4">Mode &amp; Status</th>
+                    <th className="py-2.5 px-3">Ref / UTR</th>
+                    <th className="py-2.5 px-3 text-right">Amount</th>
+                    <th className="py-2.5 px-3 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 text-xs">
+                  {dayEntries.map((entry) => {
+                    const isReversed = entry.status === 'reversed' || entry.settlementStatus === 'reversed';
+                    const isSettled = entry.settlementStatus === 'settled';
+                    const isLocked = isSettled || isReversed || entry.status === 'locked' || entry.locked;
+                    return (
+                      <tr key={entry.id} className={isReversed ? 'opacity-60 bg-red-50/30' : 'hover:bg-slate-50/70'}>
+                        <td className="py-2.5 px-4">
+                          <div className="font-semibold text-slate-900 flex items-center gap-1.5">
+                            {isLocked && <Lock className="w-3 h-3 text-emerald-700" />}
+                            {entry.paymentModeName}
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            {isReversed
+                              ? 'REVERSED (Audit Preserved)'
+                              : entry.modeCategory === 'digital'
+                              ? entry.settlementStatus.toUpperCase()
+                              : entry.modeCategory === 'credit'
+                              ? 'CREDIT RECEIVABLE'
+                              : 'CASH RECEIVED'}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-600">
+                          <div>{entry.referenceNumber || '—'}</div>
+                          {entry.bankSettlementRef && (
+                            <div className="text-emerald-700 font-num font-medium">UTR: {entry.bankSettlementRef}</div>
+                          )}
+                          {entry.reversalReason && (
+                            <div className="text-red-700">Reversal: {entry.reversalReason}</div>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-num font-semibold text-slate-900 whitespace-nowrap">
+                          {formatINR(entry.amount)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            {entry.modeCategory === 'digital' &&
+                              !isSettled &&
+                              !isReversed &&
+                              canSettle && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSettleTarget(entry);
+                                    setSettleUtr(entry.bankSettlementRef || '');
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-white bg-emerald-700 rounded hover:bg-emerald-800"
+                                >
+                                  <CheckCircle2 className="w-3 h-3" /> Settle UTR
+                                </button>
+                              )}
+                            {!isLocked && (
+                              <>
                                 <button
                                   type="button"
                                   onClick={() => startEdit(entry)}
-                                  aria-label={`Edit ${entry.paymentModeName} entry`}
-                                  className="p-1.5 text-slate-500 hover:text-slate-900 rounded"
+                                  aria-label={`Edit ${entry.paymentModeName}`}
+                                  className="p-1 text-slate-500 hover:text-slate-900"
                                 >
                                   <Edit2 className="w-3.5 h-3.5" />
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() => setDeleteTarget(entry)}
-                                  aria-label={`Delete ${entry.paymentModeName} entry`}
-                                  className="p-1.5 text-slate-500 hover:text-red-600 rounded"
+                                  aria-label={`Delete ${entry.paymentModeName}`}
+                                  className="p-1 text-slate-500 hover:text-red-600"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
                                 </button>
-                              </div>
+                              </>
                             )}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
+                            {!isReversed && canReverse && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setReverseTarget(entry);
+                                  setReverseReason('');
+                                }}
+                                title="Create independent reversal record (never deletes original payment)"
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-red-700 bg-red-50 border border-red-200 rounded hover:bg-red-100"
+                              >
+                                <RotateCcw className="w-3 h-3" /> Reverse
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       </div>
 
+      {/* UTR Settlement Modal */}
+      {settleTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4" role="dialog" aria-modal="true">
+          <div className="bg-white border border-slate-200 rounded-lg max-w-md w-full p-6 shadow-lg space-y-4">
+            <h3 className="font-display text-base font-bold text-slate-900">Settle Digital Payment with UTR</h3>
+            <p className="text-xs text-slate-600">
+              Settling <strong>{settleTarget.paymentModeName}</strong> of{' '}
+              <strong className="font-num">{formatINR(settleTarget.amount)}</strong> for{' '}
+              <strong className="font-num">{formatDateDDMMYYYY(settleTarget.businessDate)}</strong>. UTR is normalized and checked atomically to prevent duplicate settlements.
+            </p>
+            <input
+              type="text"
+              value={settleUtr}
+              onChange={(e) => setSettleUtr(e.target.value)}
+              placeholder="Enter Bank UTR / Settlement Reference *"
+              className="w-full px-3 py-2 text-sm font-num border border-slate-300 rounded-md"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setSettleTarget(null)}
+                disabled={saving}
+                className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={saving || !settleUtr.trim()}
+                onClick={() => void handleConfirmSettlement()}
+                className="px-4 py-2 text-xs font-semibold text-white bg-emerald-700 rounded-md hover:bg-emerald-800 disabled:opacity-50"
+              >
+                {saving ? 'Settling...' : 'Confirm Settlement'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Payment Reversal Modal */}
+      {reverseTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4" role="dialog" aria-modal="true">
+          <div className="bg-white border border-slate-200 rounded-lg max-w-md w-full p-6 shadow-lg space-y-4">
+            <h3 className="font-display text-base font-bold text-slate-900">Reverse Payment Record</h3>
+            <p className="text-xs text-slate-600">
+              Original payment ({formatINR(reverseTarget.amount)}) is never deleted. An independent reversal record and audit entry will be created.
+            </p>
+            <textarea
+              rows={3}
+              value={reverseReason}
+              onChange={(e) => setReverseReason(e.target.value)}
+              placeholder="Mandatory reason for reversal (min 5 characters)..."
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setReverseTarget(null)}
+                disabled={saving}
+                className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={saving || reverseReason.trim().length < 5}
+                onClick={() => void handleConfirmReversal()}
+                className="px-4 py-2 text-xs font-semibold text-white bg-red-600 rounded-md hover:bg-red-700 disabled:opacity-50"
+              >
+                {saving ? 'Reversing...' : 'Record Reversal'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <ConfirmDialog
         open={deleteTarget !== null}
-        title="Delete Collection Entry?"
+        title="Delete Unsettled Collection Entry?"
         description={
           deleteTarget
-            ? `Remove ${deleteTarget.paymentModeName} collection of ${formatINR(deleteTarget.amount)} for ${formatDateDDMMYYYY(deleteTarget.businessDate)}?`
+            ? `Remove unsettled ${deleteTarget.paymentModeName} entry of ${formatINR(deleteTarget.amount)}? Settled entries cannot be deleted.`
             : ''
         }
         confirmLabel="Delete Entry"

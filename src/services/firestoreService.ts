@@ -6,12 +6,15 @@ import {
   getDoc,
   getDocs,
   limit,
+  onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
   where,
   writeBatch,
+  type Unsubscribe,
 } from 'firebase/firestore';
 import {
   BOOTSTRAPPED_SUPER_ADMIN_EMAIL,
@@ -20,108 +23,96 @@ import {
   handleFirestoreError,
   OperationType,
 } from '../firebase';
+import {
+  buildDefaultReportConfigMap,
+  resolveReportConfigurations,
+} from '../config/reportRegistry';
+import { canAssignRole, hasPermission, normalizeRole } from '../security/rbac';
 import type {
-  AuditLog,
+  BaselineReference,
   CashDenomination,
   CollectionEntry,
+  CreditCustomer,
+  CreditLedgerEntry,
   DailyClosing,
+  DailyClosingStatus,
   DenominationCounts,
+  DenominationStatus,
   Dispenser,
   ExpenseCategory,
+  ExpenseCustodySource,
   ExpenseEntry,
+  ExpenseStatus,
   FuelProduct,
   FuelProductCode,
   FuelRateHistory,
+  FuelTank,
+  LoaderExecutionHistory,
+  Lubricant2TMeterReading,
+  LubricantProduct,
+  LubricantTransaction,
   MasterDataBundle,
   ModuleConfig,
   Nozzle,
   PaymentMode,
+  ReportConfiguration,
   RetailNozzleReading,
   RetailStatus,
   RetailTransaction,
+  SettlementStatus,
   Shift,
+  StaffMember,
   Station,
   StationConfig,
+  StationOperationalBundle,
+  StockAdjustment,
+  TankDip,
+  TankerReceipt,
+  UnlockAuditRecord,
   UserProfile,
   UserRole,
 } from '../types/models';
+import {
+  buildIdempotencyKey,
+  DEFAULT_PETTY_CASH_FLOAT,
+  normalizeIdentifier,
+  normalizeUtr,
+  normalizeVoucherNumber,
+  resolvePaymentChannel,
+} from '../utils/calculations';
 import { getTodayISO, roundTo } from '../utils/formatting';
+import { buildAuditPayload, clampStr, fetchAuditLogs, logAuditEvent, makeId } from './auditService';
+import {
+  assertDailyClosingTransition,
+  assertDenominationTransition,
+  assertExpenseTransition,
+  assertRecordVersion,
+  assertRetailTransition,
+  assertSettlementTransition,
+  assertStaffRoleMutationAllowed,
+  AuthorizationError,
+  DuplicateIdempotencyError,
+  StateTransitionError,
+} from './transactionGuards';
+
+export { fetchAuditLogs, logAuditEvent };
+export type { StationOperationalBundle };
 
 export const DEFAULT_MODULE_CONFIG: ModuleConfig = {
   dashboard: true,
   retail: true,
+  tankStock: true,
   collections: true,
+  creditLedger: true,
   cashDenominations: true,
   expenses: true,
   dailySummary: true,
   reports: true,
-  lubricants: false, // STRICT REQUIREMENT: Disabled by default
+  lubricants: false, // STRICT REQUIREMENT: Disabled by default; never alters historical data
 };
 
-function makeId(prefix: string): string {
-  const rand = Math.random().toString(36).slice(2, 8);
-  return `${prefix}_${Date.now()}_${rand}`.replace(/[^a-zA-Z0-9_-]/g, '');
-}
-
-function clampStr(val: string | undefined, max: number): string {
-  if (!val) return '';
-  return val.trim().slice(0, max);
-}
-
 // ---------------------------------------------------------------------------
-// Audit Logging
-// ---------------------------------------------------------------------------
-export async function logAuditEvent(params: {
-  stationId: string;
-  action: string;
-  entityType: string;
-  entityId: string;
-  businessDate?: string;
-  summary: string;
-  actorUid: string;
-  actorName: string;
-}): Promise<void> {
-  const id = makeId('aud');
-  const path = `auditLogs/${id}`;
-  try {
-    const payload: Record<string, unknown> = {
-      stationId: params.stationId,
-      action: clampStr(params.action, 60) || 'action',
-      entityType: clampStr(params.entityType, 60) || 'record',
-      entityId: clampStr(params.entityId, 128) || id,
-      summary: clampStr(params.summary, 300) || 'Operational action recorded',
-      actorUid: params.actorUid,
-      actorName: clampStr(params.actorName, 100) || 'Staff',
-      createdAt: serverTimestamp(),
-    };
-    if (params.businessDate) {
-      payload.businessDate = params.businessDate.slice(0, 10);
-    }
-    await setDoc(doc(db, 'auditLogs', id), payload);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
-  }
-}
-
-export async function fetchAuditLogs(stationId: string): Promise<AuditLog[]> {
-  const path = 'auditLogs';
-  try {
-    const q = query(collection(db, path), where('stationId', '==', stationId), limit(150));
-    const snap = await getDocs(q);
-    return snap.docs
-      .map((d) => ({ id: d.id, ...(d.data() as Omit<AuditLog, 'id'>) }))
-      .sort((a, b) => {
-        const at = (a.createdAt as { seconds?: number } | undefined)?.seconds ?? 0;
-        const bt = (b.createdAt as { seconds?: number } | undefined)?.seconds ?? 0;
-        return bt - at;
-      });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
-}
-
-// ---------------------------------------------------------------------------
-// User Profiles & RBAC
+// User Profiles & 5-Role RBAC
 // ---------------------------------------------------------------------------
 export async function ensureUserProfile(fbUser: User): Promise<UserProfile> {
   const path = `users/${fbUser.uid}`;
@@ -129,12 +120,16 @@ export async function ensureUserProfile(fbUser: User): Promise<UserProfile> {
     const ref = doc(db, 'users', fbUser.uid);
     const snap = await getDoc(ref);
     if (snap.exists()) {
-      return snap.data() as UserProfile;
+      const raw = snap.data() as UserProfile & { role: string };
+      return {
+        ...raw,
+        role: normalizeRole(raw.role),
+      };
     }
     const isBootstrapped =
       fbUser.email?.toLowerCase() === BOOTSTRAPPED_SUPER_ADMIN_EMAIL.toLowerCase() &&
       fbUser.emailVerified;
-    const role: UserRole = isBootstrapped ? 'super_admin' : 'operator';
+    const role: UserRole = isBootstrapped ? 'super_admin' : 'shift_operator';
     const profile: UserProfile = {
       uid: fbUser.uid,
       stationId: DEFAULT_STATION_ID,
@@ -157,9 +152,12 @@ export async function ensureUserProfile(fbUser: User): Promise<UserProfile> {
 export async function fetchStationUsers(stationId: string): Promise<UserProfile[]> {
   const path = 'users';
   try {
-    const q = query(collection(db, path), where('stationId', '==', stationId), limit(100));
+    const q = query(collection(db, path), where('stationId', '==', stationId), limit(150));
     const snap = await getDocs(q);
-    return snap.docs.map((d) => d.data() as UserProfile);
+    return snap.docs.map((d) => {
+      const raw = d.data() as UserProfile & { role: string };
+      return { ...raw, role: normalizeRole(raw.role) };
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
@@ -169,8 +167,11 @@ export async function updateUserRoleAndStatus(
   targetUser: UserProfile,
   updates: { role: UserRole; active: boolean; displayName: string },
   actorUid: string,
-  actorName: string
+  actorName: string,
+  actorRole: UserRole = 'super_admin',
+  reason = 'Administrative access update'
 ): Promise<void> {
+  assertStaffRoleMutationAllowed(actorRole, updates.role, targetUser.role);
   const path = `users/${targetUser.uid}`;
   try {
     await updateDoc(doc(db, 'users', targetUser.uid), {
@@ -184,9 +185,14 @@ export async function updateUserRoleAndStatus(
       action: 'update_user_access',
       entityType: 'user',
       entityId: targetUser.uid,
-      summary: `Updated ${targetUser.email} role to ${updates.role} (${updates.active ? 'active' : 'disabled'})`,
+      summary: `Updated ${targetUser.email} role from ${targetUser.role} to ${updates.role} (${updates.active ? 'active' : 'disabled'})`,
       actorUid,
       actorName,
+      actorRole,
+      before: { role: targetUser.role, active: targetUser.active, displayName: targetUser.displayName },
+      after: { role: updates.role, active: updates.active, displayName: updates.displayName },
+      reason,
+      sourceScreen: actorRole === 'super_admin' ? 'superAdmin' : 'admin',
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
@@ -194,26 +200,327 @@ export async function updateUserRoleAndStatus(
 }
 
 // ---------------------------------------------------------------------------
-// Master Data Bootstrap & Fetch
+// Shared Staff Management (Section 3) — Shared `staff` Collection
+// ---------------------------------------------------------------------------
+export function subscribeToStationStaff(
+  stationId: string,
+  onUpdate: (staff: StaffMember[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const q = query(collection(db, 'staff'), where('stationId', '==', stationId), limit(200));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => {
+          const raw = d.data() as StaffMember & { role: string };
+          return {
+            ...raw,
+            staffId: raw.staffId || d.id,
+            role: normalizeRole(raw.role),
+          };
+        })
+        .sort((a, b) => a.staffName.localeCompare(b.staffName));
+      onUpdate(list);
+    },
+    (err) => {
+      if (onError) onError(err);
+    }
+  );
+}
+
+export async function saveStaffMember(params: {
+  existingStaffList: StaffMember[];
+  existing: StaffMember | null;
+  stationId: string;
+  staffName: string;
+  role: UserRole;
+  phone: string;
+  staffCode: string;
+  isActive: boolean;
+  reason?: string;
+  actorUid: string;
+  actorName: string;
+  actorRole: UserRole;
+}): Promise<string> {
+  if (!hasPermission(params.actorRole, 'staff.manage')) {
+    throw new AuthorizationError('Only Admin or Super Admin can manage staff records.');
+  }
+  if (!canAssignRole(params.actorRole, params.role, params.existing?.role)) {
+    throw new AuthorizationError(
+      'Privilege escalation blocked: Admin cannot assign, edit, or revoke the Super Admin role.'
+    );
+  }
+
+  const trimmedName = clampStr(params.staffName, 100);
+  const normalizedStaffName = normalizeIdentifier(trimmedName);
+  const trimmedCode = clampStr(params.staffCode, 32).toUpperCase();
+  const normalizedStaffCode = normalizeVoucherNumber(trimmedCode);
+
+  if (!trimmedName || !normalizedStaffName) {
+    throw new StateTransitionError('Staff name is required.');
+  }
+  if (!trimmedCode || !normalizedStaffCode) {
+    throw new StateTransitionError('Staff code is required.');
+  }
+
+  // Prevent duplicate ACTIVE staff entries using normalized name and staff code (without silently merging)
+  if (params.isActive) {
+    const dupName = params.existingStaffList.find(
+      (s) =>
+        s.staffId !== params.existing?.staffId &&
+        s.isActive &&
+        normalizeIdentifier(s.staffName) === normalizedStaffName
+    );
+    if (dupName) {
+      throw new DuplicateIdempotencyError(
+        `An active staff member named "${dupName.staffName}" (Code: ${dupName.staffCode}) already exists. Do not create duplicate active staff records.`
+      );
+    }
+    const dupCode = params.existingStaffList.find(
+      (s) =>
+        s.staffId !== params.existing?.staffId &&
+        s.isActive &&
+        normalizeVoucherNumber(s.staffCode) === normalizedStaffCode
+    );
+    if (dupCode) {
+      throw new DuplicateIdempotencyError(
+        `Staff code "${trimmedCode}" is already assigned to active staff member "${dupCode.staffName}".`
+      );
+    }
+  }
+
+  const staffId = params.existing?.staffId || makeId('stf');
+  const ref = doc(db, 'staff', staffId);
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      const serverData = snap.exists() ? (snap.data() as StaffMember) : null;
+      if (serverData && !canAssignRole(params.actorRole, params.role, normalizeRole(serverData.role))) {
+        throw new AuthorizationError('Cannot modify a Super Admin staff record without Super Admin privileges.');
+      }
+      const nextVersion = serverData
+        ? assertRecordVersion('StaffMember', params.existing?.recordVersion, serverData.recordVersion)
+        : 1;
+      const now = serverTimestamp();
+      const historyEntry = {
+        action: !serverData
+          ? ('created' as const)
+          : serverData.isActive && !params.isActive
+          ? ('deactivated' as const)
+          : !serverData.isActive && params.isActive
+          ? ('activated' as const)
+          : serverData.role !== params.role
+          ? ('role_changed' as const)
+          : ('updated' as const),
+        changedByUid: params.actorUid,
+        changedByName: params.actorName,
+        changedByRole: params.actorRole,
+        timestamp: new Date().toISOString(),
+        reason: clampStr(params.reason, 200),
+        before: serverData
+          ? {
+              staffName: serverData.staffName,
+              role: serverData.role,
+              phone: serverData.phone,
+              staffCode: serverData.staffCode,
+              isActive: serverData.isActive,
+            }
+          : undefined,
+        after: {
+          staffName: trimmedName,
+          role: params.role,
+          phone: clampStr(params.phone, 40),
+          staffCode: trimmedCode,
+          isActive: Boolean(params.isActive),
+        },
+      };
+      const existingHistory = Array.isArray(serverData?.history) ? serverData.history.slice(-24) : [];
+
+      const docBody: Record<string, unknown> = {
+        staffId,
+        stationId: params.stationId,
+        staffName: trimmedName,
+        normalizedStaffName,
+        role: params.role,
+        phone: clampStr(params.phone, 40),
+        staffCode: trimmedCode,
+        normalizedStaffCode,
+        isActive: Boolean(params.isActive),
+        recordVersion: nextVersion,
+        updatedAt: now,
+        updatedBy: params.actorUid,
+        history: [...existingHistory, historyEntry],
+      };
+
+      if (!params.isActive) {
+        docBody.deactivatedAt = now;
+        docBody.deactivatedBy = params.actorUid;
+      }
+
+      if (serverData) {
+        tx.update(ref, docBody);
+      } else {
+        tx.set(ref, {
+          ...docBody,
+          createdAt: now,
+          createdBy: params.actorUid,
+        });
+      }
+
+      const auditId = makeId('aud');
+      tx.set(
+        doc(db, 'auditLogs', auditId),
+        buildAuditPayload(auditId, {
+          stationId: params.stationId,
+          action: `staff_${historyEntry.action}`,
+          entityType: 'staff',
+          entityId: staffId,
+          summary: `${historyEntry.action.toUpperCase()} staff ${trimmedName} (${trimmedCode}, ${params.role}, ${params.isActive ? 'Active' : 'Inactive'})`,
+          actorUid: params.actorUid,
+          actorName: params.actorName,
+          actorRole: params.actorRole,
+          before: historyEntry.before ?? null,
+          after: historyEntry.after,
+          reason: params.reason,
+          recordVersion: nextVersion,
+          sourceScreen: params.actorRole === 'super_admin' ? 'superAdmin' : 'admin',
+        })
+      );
+    });
+    return staffId;
+  } catch (error) {
+    if (
+      error instanceof DuplicateIdempotencyError ||
+      error instanceof StateTransitionError ||
+      error instanceof AuthorizationError
+    ) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.WRITE, `staff/${staffId}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Report Configuration Persistence (Section 4) — 16 Reports
+// ---------------------------------------------------------------------------
+export async function saveReportConfiguration(params: {
+  previousConfig: ReportConfiguration;
+  nextConfig: ReportConfiguration;
+  reason: string;
+  actorUid: string;
+  actorName: string;
+  actorRole: UserRole;
+}): Promise<ReportConfiguration> {
+  if (!hasPermission(params.actorRole, 'config.reportConfiguration')) {
+    throw new AuthorizationError('Not authorized to modify Report Configuration.');
+  }
+  if (!params.reason || params.reason.trim().length < 3) {
+    throw new StateTransitionError('A reason is required when updating Report Configuration.');
+  }
+  const docId = `${params.nextConfig.stationId}_${params.nextConfig.reportId}`;
+  const ref = doc(db, 'reportConfigurations', docId);
+
+  try {
+    let savedVersion = (params.previousConfig.configVersion || 1) + 1;
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      const serverData = snap.exists() ? (snap.data() as ReportConfiguration) : null;
+      savedVersion = (serverData?.configVersion ?? params.previousConfig.configVersion ?? 0) + 1;
+      const now = serverTimestamp();
+
+      const payload: Record<string, unknown> = {
+        ...params.nextConfig,
+        // Exact reportId and reportName preserved from authoritative registry
+        reportId: params.previousConfig.reportId,
+        reportName: params.previousConfig.reportName,
+        configVersion: savedVersion,
+        updatedBy: params.actorUid,
+        updatedByRole: params.actorRole,
+        updatedAt: now,
+        lastUpdateReason: clampStr(params.reason, 300),
+      };
+      tx.set(ref, payload);
+
+      const auditId = makeId('aud');
+      tx.set(
+        doc(db, 'auditLogs', auditId),
+        buildAuditPayload(auditId, {
+          stationId: params.nextConfig.stationId,
+          action: 'update_report_configuration',
+          entityType: 'reportConfiguration',
+          entityId: docId,
+          summary: `Updated Report Config "${params.previousConfig.reportName}" to v${savedVersion} (Enabled: ${params.nextConfig.enabled}, Approval: ${params.nextConfig.requiredApprovalState})`,
+          actorUid: params.actorUid,
+          actorName: params.actorName,
+          actorRole: params.actorRole,
+          before: {
+            enabled: params.previousConfig.enabled,
+            visible: params.previousConfig.visible,
+            allowedRoles: params.previousConfig.allowedRoles,
+            availableExportFormats: params.previousConfig.availableExportFormats,
+            requiredApprovalState: params.previousConfig.requiredApprovalState,
+            watermarkEnabled: params.previousConfig.watermarkEnabled,
+            configVersion: params.previousConfig.configVersion,
+          },
+          after: {
+            enabled: params.nextConfig.enabled,
+            visible: params.nextConfig.visible,
+            allowedRoles: params.nextConfig.allowedRoles,
+            availableExportFormats: params.nextConfig.availableExportFormats,
+            requiredApprovalState: params.nextConfig.requiredApprovalState,
+            watermarkEnabled: params.nextConfig.watermarkEnabled,
+            configVersion: savedVersion,
+          },
+          reason: params.reason,
+          recordVersion: savedVersion,
+          sourceScreen: params.actorRole === 'super_admin' ? 'superAdmin' : 'admin',
+        })
+      );
+    });
+
+    return {
+      ...params.nextConfig,
+      reportId: params.previousConfig.reportId,
+      reportName: params.previousConfig.reportName,
+      configVersion: savedVersion,
+      updatedBy: params.actorUid,
+      updatedByRole: params.actorRole,
+      lastUpdateReason: params.reason,
+    };
+  } catch (error) {
+    if (error instanceof StateTransitionError || error instanceof AuthorizationError) throw error;
+    handleFirestoreError(error, OperationType.WRITE, `reportConfigurations/${docId}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Master Data Bootstrap & Fetch (Non-Destructive)
 // ---------------------------------------------------------------------------
 export async function initializeDefaultStationMasterData(
   actorUid: string,
   actorName: string,
-  stationId = DEFAULT_STATION_ID
+  stationId = DEFAULT_STATION_ID,
+  actorRole: UserRole = 'super_admin'
 ): Promise<void> {
+  if (!hasPermission(actorRole, 'referenceLoader.execute')) {
+    throw new AuthorizationError('Only Super Admin can execute initial station setup or reference data loaders.');
+  }
   const today = getTodayISO();
   const batch = writeBatch(db);
   const now = serverTimestamp();
 
   batch.set(doc(db, 'stations', stationId), {
     stationId,
-    name: 'Sri Lakshmi Fuel Station',
-    address: 'NH-44 Main Highway, Industrial Area, Bengaluru, Karnataka',
+    name: 'DURAI ENERGY FUELS',
+    address: 'NH Main Highway, Tamil Nadu, India',
     phone: '+91 98450 12345',
-    email: 'accounts@srilakshmifuels.in',
-    businessDetails: 'Retail Petrol & Diesel Outlet — Single Station Deployment',
-    oilCompany: 'Indian Oil Corporation Ltd.',
-    dealerCode: 'IOCL-FV360-001',
+    email: 'accounts@duraienergyfuels.in',
+    businessDetails: 'Retail Petrol & Diesel Outlet — FuelVision 360 Deployment',
+    oilCompany: 'Hindustan Petroleum Corporation Ltd. (HPCL)',
+    dealerCode: 'DEF-FV360-001',
+    pettyCashFloatDefault: DEFAULT_PETTY_CASH_FLOAT,
     updatedAt: now,
     updatedBy: actorUid,
   });
@@ -224,14 +531,16 @@ export async function initializeDefaultStationMasterData(
     currency: 'INR',
     currencySymbol: '₹',
     dateFormat: 'DD-MM-YYYY',
-    reportFooterNote: 'Computer-generated statement from FuelVision 360. Verify against original meter logs and bank advices.',
+    reportFooterNote: 'Computer-generated statement from FuelVision 360 — DURAI ENERGY FUELS. Verify against original meter logs and bank advices.',
     allowOperatorEditDrafts: true,
     requireClosingRemarks: false,
+    pettyCashFloatAmount: DEFAULT_PETTY_CASH_FLOAT,
+    defaultMeterCapacity: 999999.99,
+    configVersion: 1,
     updatedAt: now,
     updatedBy: actorUid,
   });
 
-  // Fuel Products (MS & HSD)
   batch.set(doc(db, 'fuelProducts', 'prod_ms'), {
     stationId,
     code: 'MS',
@@ -253,7 +562,6 @@ export async function initializeDefaultStationMasterData(
     updatedBy: actorUid,
   });
 
-  // Initial Rate History
   batch.set(doc(db, 'fuelRateHistory', 'rate_init_ms'), {
     stationId,
     productId: 'prod_ms',
@@ -275,7 +583,6 @@ export async function initializeDefaultStationMasterData(
     createdBy: actorUid,
   });
 
-  // Dispensers & Nozzles
   batch.set(doc(db, 'dispensers', 'disp_1'), {
     stationId,
     code: 'DU-01',
@@ -293,95 +600,91 @@ export async function initializeDefaultStationMasterData(
     updatedBy: actorUid,
   });
 
-  batch.set(doc(db, 'nozzles', 'noz_1'), {
+  batch.set(doc(db, 'tanks', 'tank_ms_1'), {
     stationId,
-    dispenserId: 'disp_1',
-    dispenserName: 'Dispenser Island 1',
-    nozzleNumber: 'N1 (MS)',
+    tankCode: 'TANK-MS-01',
+    name: 'Underground MS Tank 1',
     productCode: 'MS',
+    capacityLitres: 20000,
+    openingBookStock: 10000,
+    minSafeLevelLitres: 2000,
     active: true,
+    recordVersion: 1,
     updatedAt: now,
     updatedBy: actorUid,
   });
-  batch.set(doc(db, 'nozzles', 'noz_2'), {
+  batch.set(doc(db, 'tanks', 'tank_hsd_1'), {
     stationId,
-    dispenserId: 'disp_1',
-    dispenserName: 'Dispenser Island 1',
-    nozzleNumber: 'N2 (HSD)',
+    tankCode: 'TANK-HSD-01',
+    name: 'Underground HSD Tank 1',
     productCode: 'HSD',
+    capacityLitres: 20000,
+    openingBookStock: 12000,
+    minSafeLevelLitres: 2000,
     active: true,
-    updatedAt: now,
-    updatedBy: actorUid,
-  });
-  batch.set(doc(db, 'nozzles', 'noz_3'), {
-    stationId,
-    dispenserId: 'disp_2',
-    dispenserName: 'Dispenser Island 2',
-    nozzleNumber: 'N3 (MS)',
-    productCode: 'MS',
-    active: true,
-    updatedAt: now,
-    updatedBy: actorUid,
-  });
-  batch.set(doc(db, 'nozzles', 'noz_4'), {
-    stationId,
-    dispenserId: 'disp_2',
-    dispenserName: 'Dispenser Island 2',
-    nozzleNumber: 'N4 (HSD)',
-    productCode: 'HSD',
-    active: true,
+    recordVersion: 1,
     updatedAt: now,
     updatedBy: actorUid,
   });
 
-  // Shifts
-  batch.set(doc(db, 'shifts', 'shift_1'), {
-    stationId,
-    name: 'Shift 1 (Morning)',
-    startTime: '06:00',
-    endTime: '14:00',
-    active: true,
-    updatedAt: now,
-    updatedBy: actorUid,
-  });
-  batch.set(doc(db, 'shifts', 'shift_2'), {
-    stationId,
-    name: 'Shift 2 (Evening)',
-    startTime: '14:00',
-    endTime: '22:00',
-    active: true,
-    updatedAt: now,
-    updatedBy: actorUid,
-  });
-  batch.set(doc(db, 'shifts', 'shift_3'), {
-    stationId,
-    name: 'Shift 3 (Night)',
-    startTime: '22:00',
-    endTime: '06:00',
-    active: true,
-    updatedAt: now,
-    updatedBy: actorUid,
-  });
+  const nozzlesSeed = [
+    { id: 'noz_1', dispenserId: 'disp_1', dispenserName: 'Dispenser Island 1', nozzleNumber: 'N1 (MS)', productCode: 'MS', tankId: 'tank_ms_1' },
+    { id: 'noz_2', dispenserId: 'disp_1', dispenserName: 'Dispenser Island 1', nozzleNumber: 'N2 (HSD)', productCode: 'HSD', tankId: 'tank_hsd_1' },
+    { id: 'noz_3', dispenserId: 'disp_2', dispenserName: 'Dispenser Island 2', nozzleNumber: 'N3 (MS)', productCode: 'MS', tankId: 'tank_ms_1' },
+    { id: 'noz_4', dispenserId: 'disp_2', dispenserName: 'Dispenser Island 2', nozzleNumber: 'N4 (HSD)', productCode: 'HSD', tankId: 'tank_hsd_1' },
+  ];
+  for (const n of nozzlesSeed) {
+    batch.set(doc(db, 'nozzles', n.id), {
+      stationId,
+      dispenserId: n.dispenserId,
+      dispenserName: n.dispenserName,
+      nozzleNumber: n.nozzleNumber,
+      productCode: n.productCode,
+      tankId: n.tankId,
+      meterCapacity: 999999.99,
+      active: true,
+      updatedAt: now,
+      updatedBy: actorUid,
+    });
+  }
 
-  // Payment Modes
+  const shiftsSeed = [
+    { id: 'shift_1', name: 'Shift 1 (Morning)', startTime: '06:00', endTime: '14:00' },
+    { id: 'shift_2', name: 'Shift 2 (Evening)', startTime: '14:00', endTime: '22:00' },
+    { id: 'shift_3', name: 'Shift 3 (Night)', startTime: '22:00', endTime: '06:00' },
+  ];
+  for (const s of shiftsSeed) {
+    batch.set(doc(db, 'shifts', s.id), {
+      stationId,
+      name: s.name,
+      startTime: s.startTime,
+      endTime: s.endTime,
+      active: true,
+      updatedAt: now,
+      updatedBy: actorUid,
+    });
+  }
+
   const defaultModes: Array<{
     id: string;
     name: string;
     category: 'cash' | 'digital' | 'credit';
+    channel: 'cash' | 'upi' | 'card_pos' | 'credit';
     requiresReference: boolean;
     trackBankSettlement: boolean;
   }> = [
-    { id: 'pm_cash', name: 'Cash', category: 'cash', requiresReference: false, trackBankSettlement: false },
-    { id: 'pm_paytm', name: 'Paytm', category: 'digital', requiresReference: true, trackBankSettlement: true },
-    { id: 'pm_upi', name: 'UPI', category: 'digital', requiresReference: true, trackBankSettlement: true },
-    { id: 'pm_card', name: 'Card / POS', category: 'digital', requiresReference: true, trackBankSettlement: true },
-    { id: 'pm_credit', name: 'Credit', category: 'credit', requiresReference: true, trackBankSettlement: false },
+    { id: 'pm_cash', name: 'Cash', category: 'cash', channel: 'cash', requiresReference: false, trackBankSettlement: false },
+    { id: 'pm_paytm', name: 'Paytm', category: 'digital', channel: 'upi', requiresReference: true, trackBankSettlement: true },
+    { id: 'pm_upi', name: 'UPI', category: 'digital', channel: 'upi', requiresReference: true, trackBankSettlement: true },
+    { id: 'pm_card', name: 'Card / POS', category: 'digital', channel: 'card_pos', requiresReference: true, trackBankSettlement: true },
+    { id: 'pm_credit', name: 'Credit', category: 'credit', channel: 'credit', requiresReference: true, trackBankSettlement: false },
   ];
   for (const m of defaultModes) {
     batch.set(doc(db, 'paymentModes', m.id), {
       stationId,
       name: m.name,
       category: m.category,
+      channel: m.channel,
       requiresReference: m.requiresReference,
       trackBankSettlement: m.trackBankSettlement,
       active: true,
@@ -390,7 +693,6 @@ export async function initializeDefaultStationMasterData(
     });
   }
 
-  // Expense Categories
   const defaultCats = [
     { id: 'ec_refreshments', name: 'Staff Tea & Refreshments', description: 'Daily shift tea, water, and snacks for pump staff' },
     { id: 'ec_electricity', name: 'Electricity & Generator Fuel', description: 'Power bills, diesel for backup DG set, electrical repairs' },
@@ -409,17 +711,33 @@ export async function initializeDefaultStationMasterData(
     });
   }
 
-  batch.set(doc(db, 'auditLogs', makeId('aud')), {
-    stationId,
-    action: 'initialize_station',
-    entityType: 'station',
-    entityId: stationId,
-    businessDate: today,
-    summary: 'Initialized default FuelVision 360 station master data (MS/HSD, 2 dispensers, 4 nozzles, shifts, payment modes, expense categories).',
-    actorUid,
-    actorName: clampStr(actorName, 100) || 'Super Admin',
-    createdAt: now,
-  });
+  // Persist all 16 default Report Configurations
+  for (const rcfg of buildDefaultReportConfigMap(stationId)) {
+    batch.set(doc(db, 'reportConfigurations', `${stationId}_${rcfg.reportId}`), {
+      ...rcfg,
+      updatedBy: actorUid,
+      updatedByRole: actorRole,
+      updatedAt: now,
+      lastUpdateReason: 'Initial 16-report registry bootstrap',
+    });
+  }
+
+  const auditId = makeId('aud');
+  batch.set(
+    doc(db, 'auditLogs', auditId),
+    buildAuditPayload(auditId, {
+      stationId,
+      action: 'initialize_station',
+      entityType: 'station',
+      entityId: stationId,
+      businessDate: today,
+      summary: 'Initialized DURAI ENERGY FUELS FuelVision 360 station master data and 16-report configuration registry.',
+      actorUid,
+      actorName,
+      actorRole,
+      sourceScreen: 'superAdmin',
+    })
+  );
 
   try {
     await batch.commit();
@@ -428,8 +746,213 @@ export async function initializeDefaultStationMasterData(
   }
 }
 
+/**
+ * Super Admin-ONLY idempotent Reference Data Loader for the 17-12-2026 baseline reference.
+ * Strictly NEVER overwrites existing operational transactions or historical documents!
+ */
+export async function load17Dec2026ReferenceRegister(params: {
+  stationId: string;
+  reason: string;
+  actorUid: string;
+  actorName: string;
+  actorRole: UserRole;
+}): Promise<LoaderExecutionHistory> {
+  if (!hasPermission(params.actorRole, 'referenceLoader.execute')) {
+    throw new AuthorizationError('Only Super Admin may execute reference-data loaders. Admin is strictly excluded.');
+  }
+  if (!params.reason || params.reason.trim().length < 5) {
+    throw new StateTransitionError('A mandatory reason is required to run the reference register loader.');
+  }
+
+  const baselineId = `${params.stationId}_baseline_2026-12-17`;
+  const baselineRef = doc(db, 'baselineReferences', baselineId);
+  const existingBaseline = await getDoc(baselineRef);
+  const prevVersion = existingBaseline.exists()
+    ? Number((existingBaseline.data() as { sourceVersionNum?: number }).sourceVersionNum ?? 1)
+    : 0;
+  const nextVersion = prevVersion + 1;
+
+  // Inspect existing collections non-destructively (count existing records, never delete/overwrite transactions)
+  const [txSnap, colSnap, expSnap, lubeSnap, staffSnap, rcfgSnap] = await Promise.all([
+    getDocs(query(collection(db, 'retailTransactions'), where('stationId', '==', params.stationId), limit(500))),
+    getDocs(query(collection(db, 'collections'), where('stationId', '==', params.stationId), limit(500))),
+    getDocs(query(collection(db, 'expenses'), where('stationId', '==', params.stationId), limit(500))),
+    getDocs(query(collection(db, 'lubricantProducts'), where('stationId', '==', params.stationId), limit(100))),
+    getDocs(query(collection(db, 'staff'), where('stationId', '==', params.stationId), limit(100))),
+    getDocs(query(collection(db, 'reportConfigurations'), where('stationId', '==', params.stationId), limit(50))),
+  ]);
+
+  let createdCount = 0;
+  let skippedExistingCount = 0;
+  const batch = writeBatch(db);
+  const now = serverTimestamp();
+
+  // Ensure 16 report configs exist without overwriting customized ones
+  const existingRcfgIds = new Set(rcfgSnap.docs.map((d) => d.id));
+  for (const rcfg of buildDefaultReportConfigMap(params.stationId)) {
+    const id = `${params.stationId}_${rcfg.reportId}`;
+    if (existingRcfgIds.has(id)) {
+      skippedExistingCount += 1;
+    } else {
+      batch.set(doc(db, 'reportConfigurations', id), {
+        ...rcfg,
+        updatedBy: params.actorUid,
+        updatedByRole: params.actorRole,
+        updatedAt: now,
+        lastUpdateReason: 'Loaded via 17-12-2026 Reference Register Loader',
+      });
+      createdCount += 1;
+    }
+  }
+
+  // Record immutable baseline reference snapshot preserving existing Firestore counts & explicitly listing unverified external workbook items
+  const baselinePayload: BaselineReference & { sourceVersionNum: number } = {
+    baselineId,
+    stationId: params.stationId,
+    baselineDate: '2026-12-17',
+    sourceWorkbookName: 'DURAI_ENERGY_FUELS_17-12-2026_BASELINE (External workbook not attached in repo; Firestore baseline preserved)',
+    sourceVersion: `v${nextVersion}.0`,
+    sourceVersionNum: nextVersion,
+    importedAt: now,
+    importedBy: params.actorUid,
+    sheetInventory: [
+      'Retail MS & HSD Shift Register',
+      'Fuel Stock & Tank Dip',
+      'Collections & UTR Settlement',
+      'Credit Ledger',
+      'Cash Denominations & Petty Cash',
+      'Expenses Register',
+      'Daily Summary & Closing',
+      'Lubricants & 2T Machine 1',
+    ],
+    recordCounts: {
+      retailTransactions: txSnap.size,
+      collections: colSnap.size,
+      expenses: expSnap.size,
+      lubricantProducts: lubeSnap.size,
+      staff: staffSnap.size,
+      reportConfigurations: 16,
+    },
+    sourceChecksum: `sha256-firestore-snapshot-${params.stationId}-2026-12-17-v${nextVersion}`,
+    reconciliationStatus: 'unverified_external_workbook_absent',
+    discrepancies: [
+      {
+        id: 'disc_skutex_opening',
+        module: 'Lubricants',
+        itemName: 'HP SKUTEX 800 ML',
+        sourceWorksheet: 'Lubricants 14-12-2026 / 17-12-2026',
+        sourceRowRef: 'Pending external workbook attachment',
+        workbookValue: 'UNVERIFIED (10 vs 9 / 14.00 reference flagged for source verification)',
+        firestoreValue: lubeSnap.size > 0 ? `${lubeSnap.size} catalog records present` : 'No lubricant SKU records in Firestore yet',
+        calculatedValue: 'Preserved unaltered',
+        difference: 'UNVERIFIED',
+        reason: 'External 14-12-2026 & 17-12-2026 workbook file not attached in session; no assumptions applied.',
+        resolutionStatus: 'unverified_workbook_not_attached',
+      },
+      {
+        id: 'disc_cash_diff_dates',
+        module: 'Reports & Audit',
+        itemName: 'Cash Diff Anomalies (11-12-2026, 20-12-2026, 21-12-2026)',
+        sourceWorksheet: 'Daily Summary & Cash Denominations',
+        sourceRowRef: '2026-12-11, 2026-12-20, 2026-12-21',
+        workbookValue: 'UNVERIFIED (External workbook not attached)',
+        firestoreValue: 'Preserved verbatim in Firestore',
+        calculatedValue: 'Highlighted in Reports & Audit without silent correction',
+        difference: 'Flagged for audit review',
+        reason: 'Historical cash differences must never be silently modified.',
+        resolutionStatus: 'open_discrepancy',
+      },
+    ],
+    immutable: true,
+  };
+
+  if (!existingBaseline.exists()) {
+    batch.set(baselineRef, baselinePayload);
+    createdCount += 1;
+  } else {
+    skippedExistingCount += 1;
+  }
+
+  const execId = makeId('ldr');
+  const idempotencyKey = buildIdempotencyKey('ref_loader_17dec2026', params.stationId, `v${nextVersion}`);
+  const historyRecord: LoaderExecutionHistory = {
+    id: execId,
+    stationId: params.stationId,
+    operation: 'load_17_dec_2026_reference_register',
+    version: nextVersion,
+    previousVersion: prevVersion,
+    newVersion: nextVersion,
+    actorUid: params.actorUid,
+    actorName: params.actorName,
+    actorRole: params.actorRole,
+    serverTimestamp: now,
+    reason: clampStr(params.reason, 300),
+    targetCollections: ['reportConfigurations', 'baselineReferences', 'loaderExecutionHistory'],
+    affectedRecordCount: createdCount,
+    createdCount,
+    skippedExistingCount,
+    idempotencyKey,
+  };
+
+  batch.set(doc(db, 'loaderExecutionHistory', execId), historyRecord);
+  const auditId = makeId('aud');
+  batch.set(
+    doc(db, 'auditLogs', auditId),
+    buildAuditPayload(auditId, {
+      stationId: params.stationId,
+      action: 'execute_reference_loader',
+      entityType: 'baselineReference',
+      entityId: baselineId,
+      businessDate: '2026-12-17',
+      summary: `Executed 17 Dec 2026 Reference Register Loader (v${nextVersion}): created ${createdCount}, preserved ${skippedExistingCount} existing docs.`,
+      actorUid: params.actorUid,
+      actorName: params.actorName,
+      actorRole: params.actorRole,
+      reason: params.reason,
+      idempotencyKey,
+      recordVersion: nextVersion,
+      sourceScreen: 'superAdmin',
+    })
+  );
+
+  try {
+    await batch.commit();
+    return historyRecord;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `loaderExecutionHistory/${execId}`);
+  }
+}
+
+export async function fetchLoaderHistory(stationId: string): Promise<LoaderExecutionHistory[]> {
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'loaderExecutionHistory'), where('stationId', '==', stationId), limit(50))
+    );
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<LoaderExecutionHistory, 'id'>) }))
+      .sort((a, b) => b.version - a.version);
+  } catch {
+    return [];
+  }
+}
+
 export async function fetchMasterData(stationId = DEFAULT_STATION_ID): Promise<MasterDataBundle> {
   try {
+    const safeGetDocs = async (colName: string, lim = 100) => {
+      try {
+        return await getDocs(query(collection(db, colName), where('stationId', '==', stationId), limit(lim)));
+      } catch {
+        return { docs: [] };
+      }
+    };
+    const safeGetDoc = async (colName: string, docId: string) => {
+      try {
+        return await getDoc(doc(db, colName, docId));
+      } catch {
+        return null;
+      }
+    };
+
     const [
       stationSnap,
       configSnap,
@@ -437,9 +960,15 @@ export async function fetchMasterData(stationId = DEFAULT_STATION_ID): Promise<M
       ratesSnap,
       dispensersSnap,
       nozzlesSnap,
+      tanksSnap,
       shiftsSnap,
       modesSnap,
       catsSnap,
+      lubeProductsSnap,
+      staffSnap,
+      customersSnap,
+      reportCfgSnap,
+      baselineSnap,
     ] = await Promise.all([
       getDoc(doc(db, 'stations', stationId)),
       getDoc(doc(db, 'stationConfig', stationId)),
@@ -447,49 +976,62 @@ export async function fetchMasterData(stationId = DEFAULT_STATION_ID): Promise<M
       getDocs(query(collection(db, 'fuelRateHistory'), where('stationId', '==', stationId), limit(200))),
       getDocs(query(collection(db, 'dispensers'), where('stationId', '==', stationId), limit(50))),
       getDocs(query(collection(db, 'nozzles'), where('stationId', '==', stationId), limit(100))),
+      safeGetDocs('tanks', 50),
       getDocs(query(collection(db, 'shifts'), where('stationId', '==', stationId), limit(30))),
       getDocs(query(collection(db, 'paymentModes'), where('stationId', '==', stationId), limit(50))),
       getDocs(query(collection(db, 'expenseCategories'), where('stationId', '==', stationId), limit(100))),
+      safeGetDocs('lubricantProducts', 200),
+      safeGetDocs('staff', 200),
+      safeGetDocs('creditCustomers', 300),
+      safeGetDocs('reportConfigurations', 50),
+      safeGetDoc('baselineReferences', `${stationId}_baseline_2026-12-17`),
     ]);
 
-    const fuelProducts = productsSnap.docs
-      .map((d) => ({ id: d.id, ...(d.data() as Omit<FuelProduct, 'id'>) }))
-      .sort((a, b) => a.code.localeCompare(b.code));
-
-    const rateHistory = ratesSnap.docs
-      .map((d) => ({ id: d.id, ...(d.data() as Omit<FuelRateHistory, 'id'>) }))
-      .sort((a, b) => b.effectiveDate.localeCompare(a.effectiveDate));
-
-    const dispensers = dispensersSnap.docs
-      .map((d) => ({ id: d.id, ...(d.data() as Omit<Dispenser, 'id'>) }))
-      .sort((a, b) => a.code.localeCompare(b.code));
-
-    const nozzles = nozzlesSnap.docs
-      .map((d) => ({ id: d.id, ...(d.data() as Omit<Nozzle, 'id'>) }))
-      .sort((a, b) => a.nozzleNumber.localeCompare(b.nozzleNumber));
-
-    const shifts = shiftsSnap.docs
-      .map((d) => ({ id: d.id, ...(d.data() as Omit<Shift, 'id'>) }))
-      .sort((a, b) => a.startTime.localeCompare(b.startTime));
-
-    const paymentModes = modesSnap.docs
-      .map((d) => ({ id: d.id, ...(d.data() as Omit<PaymentMode, 'id'>) }))
-      .sort((a, b) => a.name.localeCompare(b.name));
-
-    const expenseCategories = catsSnap.docs
-      .map((d) => ({ id: d.id, ...(d.data() as Omit<ExpenseCategory, 'id'>) }))
-      .sort((a, b) => a.name.localeCompare(b.name));
+    const persistedReportConfigs = reportCfgSnap.docs.map((d) => d.data() as ReportConfiguration);
 
     return {
       station: stationSnap.exists() ? ({ id: stationSnap.id, ...(stationSnap.data() as Omit<Station, 'id'>) }) : null,
       config: configSnap.exists() ? ({ id: configSnap.id, ...(configSnap.data() as Omit<StationConfig, 'id'>) }) : null,
-      fuelProducts,
-      rateHistory,
-      dispensers,
-      nozzles,
-      shifts,
-      paymentModes,
-      expenseCategories,
+      fuelProducts: productsSnap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<FuelProduct, 'id'>) }))
+        .sort((a, b) => a.code.localeCompare(b.code)),
+      rateHistory: ratesSnap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<FuelRateHistory, 'id'>) }))
+        .sort((a, b) => b.effectiveDate.localeCompare(a.effectiveDate)),
+      dispensers: dispensersSnap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<Dispenser, 'id'>) }))
+        .sort((a, b) => a.code.localeCompare(b.code)),
+      nozzles: nozzlesSnap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<Nozzle, 'id'>) }))
+        .sort((a, b) => a.nozzleNumber.localeCompare(b.nozzleNumber)),
+      tanks: tanksSnap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<FuelTank, 'id'>) }))
+        .sort((a, b) => a.tankCode.localeCompare(b.tankCode)),
+      shifts: shiftsSnap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<Shift, 'id'>) }))
+        .sort((a, b) => a.startTime.localeCompare(b.startTime)),
+      paymentModes: modesSnap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<PaymentMode, 'id'>) }))
+        .sort((a, b) => a.name.localeCompare(b.name)),
+      expenseCategories: catsSnap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<ExpenseCategory, 'id'>) }))
+        .sort((a, b) => a.name.localeCompare(b.name)),
+      lubricantProducts: lubeProductsSnap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<LubricantProduct, 'id'>) }))
+        .sort((a, b) => a.name.localeCompare(b.name)),
+      staff: staffSnap.docs
+        .map((d) => {
+          const raw = d.data() as StaffMember & { role: string };
+          return { ...raw, staffId: raw.staffId || d.id, role: normalizeRole(raw.role) };
+        })
+        .sort((a, b) => a.staffName.localeCompare(b.staffName)),
+      creditCustomers: customersSnap.docs
+        .map((d) => ({ ...(d.data() as CreditCustomer), customerId: (d.data() as CreditCustomer).customerId || d.id }))
+        .sort((a, b) => a.displayName.localeCompare(b.displayName)),
+      reportConfigurations: resolveReportConfigurations(persistedReportConfigs, stationId),
+      baselineReference: baselineSnap && baselineSnap.exists()
+        ? (baselineSnap.data() as BaselineReference)
+        : null,
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'masterData');
@@ -497,13 +1039,17 @@ export async function fetchMasterData(stationId = DEFAULT_STATION_ID): Promise<M
 }
 
 // ---------------------------------------------------------------------------
-// Super Admin Configuration Writes
+// Admin & Super Admin Configuration Writes (with Role Enforcement)
 // ---------------------------------------------------------------------------
 export async function saveStationDetails(
   station: Omit<Station, 'updatedAt' | 'updatedBy'>,
   actorUid: string,
-  actorName: string
+  actorName: string,
+  actorRole: UserRole = 'super_admin'
 ): Promise<void> {
+  if (!hasPermission(actorRole, 'config.stationDetails')) {
+    throw new AuthorizationError('Not authorized to edit station details.');
+  }
   const path = `stations/${station.stationId}`;
   try {
     await setDoc(doc(db, 'stations', station.stationId), {
@@ -515,6 +1061,7 @@ export async function saveStationDetails(
       businessDetails: clampStr(station.businessDetails, 300),
       oilCompany: clampStr(station.oilCompany, 80),
       dealerCode: clampStr(station.dealerCode, 64),
+      pettyCashFloatDefault: roundTo(Math.max(0, Number(station.pettyCashFloatDefault ?? DEFAULT_PETTY_CASH_FLOAT)), 2),
       updatedAt: serverTimestamp(),
       updatedBy: actorUid,
     });
@@ -526,6 +1073,8 @@ export async function saveStationDetails(
       summary: `Updated station details for ${station.name}`,
       actorUid,
       actorName,
+      actorRole,
+      sourceScreen: actorRole === 'super_admin' ? 'superAdmin' : 'admin',
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -535,41 +1084,79 @@ export async function saveStationDetails(
 export async function saveStationConfig(
   config: Omit<StationConfig, 'updatedAt' | 'updatedBy'>,
   actorUid: string,
-  actorName: string
+  actorName: string,
+  actorRole: UserRole = 'super_admin',
+  isModuleUpdate = false
 ): Promise<void> {
+  if (isModuleUpdate && !hasPermission(actorRole, 'config.modules')) {
+    throw new AuthorizationError('Only Super Admin may modify H. Modules toggles. Admin is strictly excluded.');
+  }
+  if (!hasPermission(actorRole, 'config.generalSettings')) {
+    throw new AuthorizationError('Not authorized to update station settings.');
+  }
   const path = `stationConfig/${config.stationId}`;
+  const ref = doc(db, 'stationConfig', config.stationId);
+
   try {
-    await setDoc(doc(db, 'stationConfig', config.stationId), {
-      stationId: config.stationId,
-      modules: {
-        dashboard: Boolean(config.modules.dashboard),
-        retail: Boolean(config.modules.retail),
-        collections: Boolean(config.modules.collections),
-        cashDenominations: Boolean(config.modules.cashDenominations),
-        expenses: Boolean(config.modules.expenses),
-        dailySummary: Boolean(config.modules.dailySummary),
-        reports: Boolean(config.modules.reports),
-        lubricants: Boolean(config.modules.lubricants),
-      },
-      currency: clampStr(config.currency, 10) || 'INR',
-      currencySymbol: clampStr(config.currencySymbol, 6) || '₹',
-      dateFormat: clampStr(config.dateFormat, 20) || 'DD-MM-YYYY',
-      reportFooterNote: clampStr(config.reportFooterNote, 250),
-      allowOperatorEditDrafts: Boolean(config.allowOperatorEditDrafts),
-      requireClosingRemarks: Boolean(config.requireClosingRemarks),
-      updatedAt: serverTimestamp(),
-      updatedBy: actorUid,
-    });
-    await logAuditEvent({
-      stationId: config.stationId,
-      action: 'update_station_config',
-      entityType: 'stationConfig',
-      entityId: config.stationId,
-      summary: `Updated station module settings (Lubricants: ${config.modules.lubricants ? 'ENABLED' : 'DISABLED'}) and general preferences`,
-      actorUid,
-      actorName,
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      const existing = snap.exists() ? (snap.data() as StationConfig) : null;
+      const nextVersion = (existing?.configVersion ?? 0) + 1;
+
+      // Preserve existing modules if an Admin saves General Settings (cannot modify H. Modules!)
+      const safeModules: ModuleConfig =
+        actorRole === 'super_admin'
+          ? {
+              dashboard: Boolean(config.modules.dashboard),
+              retail: Boolean(config.modules.retail),
+              tankStock: config.modules.tankStock !== false,
+              collections: Boolean(config.modules.collections),
+              creditLedger: config.modules.creditLedger !== false,
+              cashDenominations: Boolean(config.modules.cashDenominations),
+              expenses: Boolean(config.modules.expenses),
+              dailySummary: Boolean(config.modules.dailySummary),
+              reports: Boolean(config.modules.reports),
+              lubricants: Boolean(config.modules.lubricants),
+            }
+          : existing?.modules ?? { ...DEFAULT_MODULE_CONFIG };
+
+      tx.set(ref, {
+        stationId: config.stationId,
+        modules: safeModules,
+        currency: clampStr(config.currency, 10) || 'INR',
+        currencySymbol: clampStr(config.currencySymbol, 6) || '₹',
+        dateFormat: clampStr(config.dateFormat, 20) || 'DD-MM-YYYY',
+        reportFooterNote: clampStr(config.reportFooterNote, 250),
+        allowOperatorEditDrafts: Boolean(config.allowOperatorEditDrafts),
+        requireClosingRemarks: Boolean(config.requireClosingRemarks),
+        pettyCashFloatAmount: roundTo(Math.max(0, Number(config.pettyCashFloatAmount ?? DEFAULT_PETTY_CASH_FLOAT)), 2),
+        defaultMeterCapacity: roundTo(Math.max(1000, Number(config.defaultMeterCapacity ?? 999999.99)), 2),
+        configVersion: nextVersion,
+        updatedAt: serverTimestamp(),
+        updatedBy: actorUid,
+      });
+
+      const auditId = makeId('aud');
+      tx.set(
+        doc(db, 'auditLogs', auditId),
+        buildAuditPayload(auditId, {
+          stationId: config.stationId,
+          action: isModuleUpdate ? 'update_station_modules' : 'update_station_config',
+          entityType: 'stationConfig',
+          entityId: config.stationId,
+          summary: isModuleUpdate
+            ? `Updated H. Modules (Lubricants: ${safeModules.lubricants ? 'ENABLED' : 'DISABLED'})`
+            : `Updated general station settings (v${nextVersion})`,
+          actorUid,
+          actorName,
+          actorRole,
+          recordVersion: nextVersion,
+          sourceScreen: actorRole === 'super_admin' ? 'superAdmin' : 'admin',
+        })
+      );
     });
   } catch (error) {
+    if (error instanceof AuthorizationError) throw error;
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
@@ -577,8 +1164,12 @@ export async function saveStationConfig(
 export async function saveFuelProduct(
   product: Omit<FuelProduct, 'updatedAt' | 'updatedBy'>,
   actorUid: string,
-  actorName: string
+  actorName: string,
+  actorRole: UserRole = 'super_admin'
 ): Promise<void> {
+  if (!hasPermission(actorRole, 'config.fuelProducts')) {
+    throw new AuthorizationError('Not authorized to edit fuel products.');
+  }
   const path = `fuelProducts/${product.id}`;
   try {
     await setDoc(doc(db, 'fuelProducts', product.id), {
@@ -599,6 +1190,8 @@ export async function saveFuelProduct(
       summary: `Updated fuel product ${product.code} (${product.name}) — ${product.active ? 'Active' : 'Disabled'}`,
       actorUid,
       actorName,
+      actorRole,
+      sourceScreen: actorRole === 'super_admin' ? 'superAdmin' : 'admin',
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -613,7 +1206,12 @@ export async function updateFuelRateWithHistory(params: {
   remarks?: string;
   actorUid: string;
   actorName: string;
+  actorRole?: UserRole;
 }): Promise<void> {
+  const role = params.actorRole || 'super_admin';
+  if (!hasPermission(role, 'config.fuelRates')) {
+    throw new AuthorizationError('Not authorized to update fuel rates.');
+  }
   const rateId = makeId('rate');
   const rateVal = roundTo(Math.max(0, Number(params.newRate)), 2);
   const batch = writeBatch(db);
@@ -647,6 +1245,10 @@ export async function updateFuelRateWithHistory(params: {
       summary: `Updated ${params.product.code} selling rate to ₹${rateVal.toFixed(2)} effective ${params.effectiveDate}`,
       actorUid: params.actorUid,
       actorName: params.actorName,
+      actorRole: role,
+      before: { currentRate: params.product.currentRate },
+      after: { currentRate: rateVal, effectiveDate: params.effectiveDate },
+      sourceScreen: role === 'super_admin' ? 'superAdmin' : 'admin',
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `fuelRateHistory/${rateId}`);
@@ -656,10 +1258,13 @@ export async function updateFuelRateWithHistory(params: {
 export async function saveDispenser(
   dispenser: Omit<Dispenser, 'id' | 'updatedAt' | 'updatedBy'> & { id?: string },
   actorUid: string,
-  actorName: string
+  actorName: string,
+  actorRole: UserRole = 'super_admin'
 ): Promise<string> {
+  if (!hasPermission(actorRole, 'config.dispensersNozzles')) {
+    throw new AuthorizationError('Not authorized to edit dispensers.');
+  }
   const id = dispenser.id || makeId('disp');
-  const path = `dispensers/${id}`;
   try {
     await setDoc(doc(db, 'dispensers', id), {
       stationId: dispenser.stationId,
@@ -677,20 +1282,25 @@ export async function saveDispenser(
       summary: `Saved dispenser ${dispenser.code} (${dispenser.name})`,
       actorUid,
       actorName,
+      actorRole,
+      sourceScreen: actorRole === 'super_admin' ? 'superAdmin' : 'admin',
     });
     return id;
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    handleFirestoreError(error, OperationType.WRITE, `dispensers/${id}`);
   }
 }
 
 export async function saveNozzle(
   nozzle: Omit<Nozzle, 'id' | 'updatedAt' | 'updatedBy'> & { id?: string },
   actorUid: string,
-  actorName: string
+  actorName: string,
+  actorRole: UserRole = 'super_admin'
 ): Promise<string> {
+  if (!hasPermission(actorRole, 'config.dispensersNozzles')) {
+    throw new AuthorizationError('Not authorized to edit nozzles.');
+  }
   const id = nozzle.id || makeId('noz');
-  const path = `nozzles/${id}`;
   try {
     await setDoc(doc(db, 'nozzles', id), {
       stationId: nozzle.stationId,
@@ -698,6 +1308,8 @@ export async function saveNozzle(
       dispenserName: clampStr(nozzle.dispenserName, 80),
       nozzleNumber: clampStr(nozzle.nozzleNumber, 32),
       productCode: nozzle.productCode,
+      meterCapacity: roundTo(Math.max(1000, Number(nozzle.meterCapacity ?? 999999.99)), 2),
+      tankId: clampStr(nozzle.tankId, 128),
       active: Boolean(nozzle.active),
       updatedAt: serverTimestamp(),
       updatedBy: actorUid,
@@ -710,20 +1322,25 @@ export async function saveNozzle(
       summary: `Saved nozzle ${nozzle.nozzleNumber} (${nozzle.productCode}) on ${nozzle.dispenserName}`,
       actorUid,
       actorName,
+      actorRole,
+      sourceScreen: actorRole === 'super_admin' ? 'superAdmin' : 'admin',
     });
     return id;
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    handleFirestoreError(error, OperationType.WRITE, `nozzles/${id}`);
   }
 }
 
 export async function saveShift(
   shift: Omit<Shift, 'id' | 'updatedAt' | 'updatedBy'> & { id?: string },
   actorUid: string,
-  actorName: string
+  actorName: string,
+  actorRole: UserRole = 'super_admin'
 ): Promise<string> {
+  if (!hasPermission(actorRole, 'config.shifts')) {
+    throw new AuthorizationError('Not authorized to edit shifts.');
+  }
   const id = shift.id || makeId('shift');
-  const path = `shifts/${id}`;
   try {
     await setDoc(doc(db, 'shifts', id), {
       stationId: shift.stationId,
@@ -742,25 +1359,31 @@ export async function saveShift(
       summary: `Saved shift ${shift.name} (${shift.startTime}–${shift.endTime})`,
       actorUid,
       actorName,
+      actorRole,
+      sourceScreen: actorRole === 'super_admin' ? 'superAdmin' : 'admin',
     });
     return id;
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    handleFirestoreError(error, OperationType.WRITE, `shifts/${id}`);
   }
 }
 
 export async function savePaymentMode(
   mode: Omit<PaymentMode, 'id' | 'updatedAt' | 'updatedBy'> & { id?: string },
   actorUid: string,
-  actorName: string
+  actorName: string,
+  actorRole: UserRole = 'super_admin'
 ): Promise<string> {
+  if (!hasPermission(actorRole, 'config.paymentModes')) {
+    throw new AuthorizationError('Not authorized to edit payment modes.');
+  }
   const id = mode.id || makeId('pm');
-  const path = `paymentModes/${id}`;
   try {
     await setDoc(doc(db, 'paymentModes', id), {
       stationId: mode.stationId,
       name: clampStr(mode.name, 60),
       category: mode.category,
+      channel: mode.channel || resolvePaymentChannel({ modeCategory: mode.category, paymentModeName: mode.name }),
       requiresReference: Boolean(mode.requiresReference),
       trackBankSettlement: Boolean(mode.trackBankSettlement),
       active: Boolean(mode.active),
@@ -775,20 +1398,25 @@ export async function savePaymentMode(
       summary: `Saved payment mode ${mode.name} (${mode.category})`,
       actorUid,
       actorName,
+      actorRole,
+      sourceScreen: actorRole === 'super_admin' ? 'superAdmin' : 'admin',
     });
     return id;
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    handleFirestoreError(error, OperationType.WRITE, `paymentModes/${id}`);
   }
 }
 
 export async function saveExpenseCategory(
   cat: Omit<ExpenseCategory, 'id' | 'updatedAt' | 'updatedBy'> & { id?: string },
   actorUid: string,
-  actorName: string
+  actorName: string,
+  actorRole: UserRole = 'super_admin'
 ): Promise<string> {
+  if (!hasPermission(actorRole, 'config.expenseCategories')) {
+    throw new AuthorizationError('Not authorized to edit expense categories.');
+  }
   const id = cat.id || makeId('ec');
-  const path = `expenseCategories/${id}`;
   try {
     await setDoc(doc(db, 'expenseCategories', id), {
       stationId: cat.stationId,
@@ -806,36 +1434,55 @@ export async function saveExpenseCategory(
       summary: `Saved expense category ${cat.name}`,
       actorUid,
       actorName,
+      actorRole,
+      sourceScreen: actorRole === 'super_admin' ? 'superAdmin' : 'admin',
     });
     return id;
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    handleFirestoreError(error, OperationType.WRITE, `expenseCategories/${id}`);
   }
 }
 
 // ---------------------------------------------------------------------------
-// Operational Data Fetch (Station-wide bounded queries to avoid composite index issues)
+// Operational Data Fetch (Station-Wide Bounded Queries)
 // ---------------------------------------------------------------------------
-export interface StationOperationalBundle {
-  transactions: RetailTransaction[];
-  readings: RetailNozzleReading[];
-  collections: CollectionEntry[];
-  denominations: CashDenomination[];
-  expenses: ExpenseEntry[];
-  closings: DailyClosing[];
-}
-
 export async function fetchStationOperationalData(
   stationId = DEFAULT_STATION_ID
 ): Promise<StationOperationalBundle> {
+  const safeQuery = async (colName: string, lim: number) => {
+    try {
+      return await getDocs(query(collection(db, colName), where('stationId', '==', stationId), limit(lim)));
+    } catch {
+      return { docs: [] };
+    }
+  };
   try {
-    const [txSnap, readSnap, colSnap, denomSnap, expSnap, closeSnap] = await Promise.all([
+    const [
+      txSnap,
+      readSnap,
+      receiptSnap,
+      dipSnap,
+      adjSnap,
+      colSnap,
+      credSnap,
+      denomSnap,
+      expSnap,
+      closeSnap,
+      lubeTxSnap,
+      lube2TSnap,
+    ] = await Promise.all([
       getDocs(query(collection(db, 'retailTransactions'), where('stationId', '==', stationId), limit(400))),
       getDocs(query(collection(db, 'retailNozzleReadings'), where('stationId', '==', stationId), limit(1500))),
+      safeQuery('tankerReceipts', 300),
+      safeQuery('tankDips', 400),
+      safeQuery('stockAdjustments', 200),
       getDocs(query(collection(db, 'collections'), where('stationId', '==', stationId), limit(1000))),
+      safeQuery('creditLedger', 1000),
       getDocs(query(collection(db, 'cashDenominations'), where('stationId', '==', stationId), limit(400))),
       getDocs(query(collection(db, 'expenses'), where('stationId', '==', stationId), limit(1000))),
       getDocs(query(collection(db, 'dailyClosings'), where('stationId', '==', stationId), limit(400))),
+      safeQuery('lubricantTransactions', 600),
+      safeQuery('lubricant2TMeterReadings', 400),
     ]);
 
     return {
@@ -845,8 +1492,20 @@ export async function fetchStationOperationalData(
       readings: readSnap.docs
         .map((d) => ({ id: d.id, ...(d.data() as Omit<RetailNozzleReading, 'id'>) }))
         .sort((a, b) => a.nozzleNumber.localeCompare(b.nozzleNumber)),
+      tankerReceipts: receiptSnap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<TankerReceipt, 'id'>) }))
+        .sort((a, b) => b.businessDate.localeCompare(a.businessDate)),
+      tankDips: dipSnap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<TankDip, 'id'>) }))
+        .sort((a, b) => b.businessDate.localeCompare(a.businessDate)),
+      stockAdjustments: adjSnap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<StockAdjustment, 'id'>) }))
+        .sort((a, b) => b.businessDate.localeCompare(a.businessDate)),
       collections: colSnap.docs
         .map((d) => ({ id: d.id, ...(d.data() as Omit<CollectionEntry, 'id'>) }))
+        .sort((a, b) => b.businessDate.localeCompare(a.businessDate)),
+      creditLedger: credSnap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<CreditLedgerEntry, 'id'>) }))
         .sort((a, b) => b.businessDate.localeCompare(a.businessDate)),
       denominations: denomSnap.docs
         .map((d) => ({ id: d.id, ...(d.data() as Omit<CashDenomination, 'id'>) }))
@@ -857,6 +1516,12 @@ export async function fetchStationOperationalData(
       closings: closeSnap.docs
         .map((d) => ({ id: d.id, ...(d.data() as Omit<DailyClosing, 'id'>) }))
         .sort((a, b) => b.businessDate.localeCompare(a.businessDate)),
+      lubricantTransactions: lubeTxSnap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<LubricantTransaction, 'id'>) }))
+        .sort((a, b) => b.businessDate.localeCompare(a.businessDate)),
+      lubricant2TReadings: lube2TSnap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<Lubricant2TMeterReading, 'id'>) }))
+        .sort((a, b) => b.businessDate.localeCompare(a.businessDate)),
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'operationalData');
@@ -864,7 +1529,7 @@ export async function fetchStationOperationalData(
 }
 
 // ---------------------------------------------------------------------------
-// Screen 2: Retail MS & HSD Shift Entry
+// Retail MS & HSD Shift Entry — Atomic State Machine + Concurrency Control
 // ---------------------------------------------------------------------------
 export interface RetailReadingDraftInput {
   id?: string;
@@ -879,6 +1544,13 @@ export interface RetailReadingDraftInput {
   netLitres: number;
   sellingRate: number;
   salesAmount: number;
+  carryoverSourceShiftId?: string;
+  suggestedOpeningReading?: number;
+  openingOverrideReason?: string;
+  isRollover?: boolean;
+  meterCapacity?: number;
+  rolloverReference?: string;
+  rolloverReason?: string;
 }
 
 export async function saveRetailShiftEntry(params: {
@@ -888,9 +1560,13 @@ export async function saveRetailShiftEntry(params: {
   businessDate: string;
   shiftId: string;
   shiftName: string;
+  staffId?: string;
   operatorName: string;
   status: RetailStatus;
   remarks: string;
+  reason?: string;
+  isReturnForCorrection?: boolean;
+  isExceptionalUnlock?: boolean;
   totals: {
     msLitres: number;
     msAmount: number;
@@ -902,153 +1578,278 @@ export async function saveRetailShiftEntry(params: {
   readings: RetailReadingDraftInput[];
   actorUid: string;
   actorName: string;
+  actorRole?: UserRole;
 }): Promise<string> {
-  const isUpdate = Boolean(params.existingTransaction);
-  const txId = params.existingTransaction?.id || makeId('rtx');
-  const batch = writeBatch(db);
-  const now = serverTimestamp();
+  const actorRole = params.actorRole || 'shift_operator';
+  // Enforce no duplicate nozzle rows inside the same shift
+  const seenNozzles = new Set<string>();
+  for (const r of params.readings) {
+    if (seenNozzles.has(r.nozzleId)) {
+      throw new StateTransitionError(`Duplicate nozzle row detected (${r.nozzleNumber}) in the same shift.`);
+    }
+    seenNozzles.add(r.nozzleId);
+  }
 
+  // Deterministic document ID for new shift prevents duplicate (stationId + businessDate + shiftId) race conditions
+  const txId =
+    params.existingTransaction?.id ||
+    `rtx_${params.stationId}_${params.businessDate}_${params.shiftId}`.replace(/[^a-zA-Z0-9_-]/g, '');
   const txRef = doc(db, 'retailTransactions', txId);
 
-  if (isUpdate && params.existingTransaction) {
-    batch.update(txRef, {
-      shiftId: params.shiftId,
-      shiftName: clampStr(params.shiftName, 80),
-      operatorName: clampStr(params.operatorName, 100),
-      status: params.status,
-      totalMsLitres: roundTo(params.totals.msLitres, 3),
-      totalMsAmount: roundTo(params.totals.msAmount, 2),
-      totalHsdLitres: roundTo(params.totals.hsdLitres, 3),
-      totalHsdAmount: roundTo(params.totals.hsdAmount, 2),
-      totalLitres: roundTo(params.totals.totalLitres, 3),
-      totalAmount: roundTo(params.totals.totalAmount, 2),
-      readingCount: params.readings.length,
-      remarks: clampStr(params.remarks, 300),
-      updatedAt: now,
-      updatedBy: params.actorUid,
-    });
-  } else {
-    batch.set(txRef, {
-      stationId: params.stationId,
-      businessDate: params.businessDate,
-      shiftId: params.shiftId,
-      shiftName: clampStr(params.shiftName, 80),
-      operatorName: clampStr(params.operatorName, 100),
-      status: params.status,
-      totalMsLitres: roundTo(params.totals.msLitres, 3),
-      totalMsAmount: roundTo(params.totals.msAmount, 2),
-      totalHsdLitres: roundTo(params.totals.hsdLitres, 3),
-      totalHsdAmount: roundTo(params.totals.hsdAmount, 2),
-      totalLitres: roundTo(params.totals.totalLitres, 3),
-      totalAmount: roundTo(params.totals.totalAmount, 2),
-      readingCount: params.readings.length,
-      remarks: clampStr(params.remarks, 300),
-      createdAt: now,
-      createdBy: params.actorUid,
-      updatedAt: now,
-      updatedBy: params.actorUid,
-    });
-  }
-
-  const incomingIds = new Set<string>();
-  for (const r of params.readings) {
-    const isExistingReading = Boolean(r.id && params.existingReadingIds.includes(r.id));
-    const readingId = isExistingReading && r.id ? r.id : makeId('rnr');
-    incomingIds.add(readingId);
-    const rRef = doc(db, 'retailNozzleReadings', readingId);
-
-    if (isExistingReading) {
-      batch.update(rRef, {
-        openingReading: roundTo(r.openingReading, 3),
-        closingReading: roundTo(r.closingReading, 3),
-        testingQty: roundTo(r.testingQty, 3),
-        netLitres: roundTo(r.netLitres, 3),
-        sellingRate: roundTo(r.sellingRate, 2),
-        salesAmount: roundTo(r.salesAmount, 2),
-        status: params.status,
-        updatedAt: now,
-        updatedBy: params.actorUid,
-      });
-    } else {
-      batch.set(rRef, {
-        stationId: params.stationId,
-        transactionId: txId,
-        businessDate: params.businessDate,
-        shiftId: params.shiftId,
-        dispenserId: r.dispenserId,
-        dispenserName: clampStr(r.dispenserName, 80),
-        nozzleId: r.nozzleId,
-        nozzleNumber: clampStr(r.nozzleNumber, 32),
-        productCode: r.productCode,
-        openingReading: roundTo(r.openingReading, 3),
-        closingReading: roundTo(r.closingReading, 3),
-        testingQty: roundTo(r.testingQty, 3),
-        netLitres: roundTo(r.netLitres, 3),
-        sellingRate: roundTo(r.sellingRate, 2),
-        salesAmount: roundTo(r.salesAmount, 2),
-        status: params.status,
-        createdAt: now,
-        createdBy: params.actorUid,
-        updatedAt: now,
-        updatedBy: params.actorUid,
-      });
-    }
-  }
-
-  for (const oldId of params.existingReadingIds) {
-    if (!incomingIds.has(oldId)) {
-      batch.delete(doc(db, 'retailNozzleReadings', oldId));
-    }
-  }
-
   try {
-    await batch.commit();
-    await logAuditEvent({
-      stationId: params.stationId,
-      action: params.status === 'submitted' ? 'submit_retail_shift' : 'save_retail_draft',
-      entityType: 'retailTransaction',
-      entityId: txId,
-      businessDate: params.businessDate,
-      summary: `${params.status.toUpperCase()} retail shift ${params.shiftName}: MS ${params.totals.msLitres.toFixed(2)} L, HSD ${params.totals.hsdLitres.toFixed(2)} L (Total ₹${params.totals.totalAmount.toFixed(2)})`,
-      actorUid: params.actorUid,
-      actorName: params.actorName,
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(txRef);
+      const serverData = snap.exists() ? (snap.data() as RetailTransaction) : null;
+
+      if (!params.existingTransaction && serverData) {
+        throw new DuplicateIdempotencyError(
+          `A shift entry for ${params.shiftName} on ${params.businessDate} already exists. Reload to edit the existing shift.`
+        );
+      }
+
+      const { nextLocked } = assertRetailTransition({
+        currentStatus: serverData ? serverData.status : null,
+        currentLocked: serverData?.locked,
+        targetStatus: params.status,
+        actorRole,
+        actorUid: params.actorUid,
+        createdByUid: serverData?.createdBy,
+        reason: params.reason,
+        isReturnForCorrection: params.isReturnForCorrection,
+        isExceptionalUnlock: params.isExceptionalUnlock,
+      });
+
+      const nextVersion = serverData
+        ? assertRecordVersion('RetailTransaction', params.existingTransaction?.recordVersion, serverData.recordVersion)
+        : 1;
+      const now = serverTimestamp();
+      const approvalRef = params.status === 'approved' ? makeId('apr') : serverData?.approvalReference || '';
+
+      const unlockHistory: UnlockAuditRecord[] = Array.isArray(serverData?.unlockHistory)
+        ? [...serverData.unlockHistory]
+        : [];
+      if (params.isExceptionalUnlock && serverData) {
+        unlockHistory.push({
+          unlockReference: makeId('ulk'),
+          reason: clampStr(params.reason, 300),
+          actorUid: params.actorUid,
+          actorName: params.actorName,
+          actorRole,
+          timestamp: new Date().toISOString(),
+          originalApprovalReference: serverData.approvalReference,
+          beforeValues: {
+            totalMsLitres: serverData.totalMsLitres,
+            totalHsdLitres: serverData.totalHsdLitres,
+            totalAmount: serverData.totalAmount,
+            status: serverData.status,
+          },
+        });
+      }
+
+      const idempotencyKey = buildIdempotencyKey(
+        'retail_shift',
+        params.stationId,
+        params.businessDate,
+        params.shiftId,
+        `v${nextVersion}`
+      );
+
+      const headerFields: Record<string, unknown> = {
+        shiftId: params.shiftId,
+        shiftName: clampStr(params.shiftName, 80),
+        staffId: clampStr(params.staffId, 80),
+        operatorName: clampStr(params.operatorName, 100),
+        status: params.status,
+        locked: nextLocked,
+        totalMsLitres: roundTo(params.totals.msLitres, 3),
+        totalMsAmount: roundTo(params.totals.msAmount, 2),
+        totalHsdLitres: roundTo(params.totals.hsdLitres, 3),
+        totalHsdAmount: roundTo(params.totals.hsdAmount, 2),
+        totalLitres: roundTo(params.totals.totalLitres, 3),
+        totalAmount: roundTo(params.totals.totalAmount, 2),
+        readingCount: params.readings.length,
+        remarks: clampStr(params.remarks, 300),
+        recordVersion: nextVersion,
+        idempotencyKey,
+        unlockHistory,
+        reapprovalRequired: Boolean(params.isExceptionalUnlock),
+        updatedAt: now,
+        updatedBy: params.actorUid,
+      };
+
+      if (params.status === 'approved') {
+        headerFields.approvalReference = approvalRef;
+        headerFields.approvedBy = params.actorUid;
+        headerFields.approvedByName = clampStr(params.actorName, 100);
+        headerFields.approvedByRole = actorRole;
+        headerFields.approvedAt = now;
+      }
+      if (params.isReturnForCorrection) {
+        headerFields.rejectedReason = clampStr(params.reason, 300);
+        headerFields.returnedBy = params.actorUid;
+        headerFields.returnedAt = now;
+      }
+
+      if (serverData) {
+        tx.update(txRef, headerFields);
+      } else {
+        tx.set(txRef, {
+          stationId: params.stationId,
+          businessDate: params.businessDate,
+          ...headerFields,
+          createdAt: now,
+          createdBy: params.actorUid,
+        });
+      }
+
+      const incomingIds = new Set<string>();
+      for (const r of params.readings) {
+        const isExistingReading = Boolean(r.id && params.existingReadingIds.includes(r.id));
+        const readingId =
+          isExistingReading && r.id
+            ? r.id
+            : `rnr_${txId}_${r.nozzleId}`.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 124);
+        incomingIds.add(readingId);
+        const rRef = doc(db, 'retailNozzleReadings', readingId);
+        const readingPayload: Record<string, unknown> = {
+          openingReading: roundTo(r.openingReading, 3),
+          closingReading: roundTo(r.closingReading, 3),
+          testingQty: roundTo(r.testingQty, 3),
+          netLitres: roundTo(r.netLitres, 3),
+          sellingRate: roundTo(r.sellingRate, 2),
+          salesAmount: roundTo(r.salesAmount, 2),
+          status: params.status,
+          locked: nextLocked,
+          carryoverSourceShiftId: clampStr(r.carryoverSourceShiftId, 128),
+          suggestedOpeningReading: typeof r.suggestedOpeningReading === 'number' ? roundTo(r.suggestedOpeningReading, 3) : 0,
+          openingOverrideReason: clampStr(r.openingOverrideReason, 250),
+          isRollover: Boolean(r.isRollover),
+          meterCapacity: typeof r.meterCapacity === 'number' ? roundTo(r.meterCapacity, 2) : 0,
+          rolloverReference: clampStr(r.rolloverReference, 100),
+          rolloverReason: clampStr(r.rolloverReason, 250),
+          recordVersion: nextVersion,
+          updatedAt: now,
+          updatedBy: params.actorUid,
+        };
+
+        if (isExistingReading) {
+          tx.update(rRef, readingPayload);
+        } else {
+          tx.set(rRef, {
+            stationId: params.stationId,
+            transactionId: txId,
+            businessDate: params.businessDate,
+            shiftId: params.shiftId,
+            dispenserId: r.dispenserId,
+            dispenserName: clampStr(r.dispenserName, 80),
+            nozzleId: r.nozzleId,
+            nozzleNumber: clampStr(r.nozzleNumber, 32),
+            productCode: r.productCode,
+            ...readingPayload,
+            createdAt: now,
+            createdBy: params.actorUid,
+          });
+        }
+      }
+
+      for (const oldId of params.existingReadingIds) {
+        if (!incomingIds.has(oldId)) {
+          tx.delete(doc(db, 'retailNozzleReadings', oldId));
+        }
+      }
+
+      const auditId = makeId('aud');
+      const actionName = params.isExceptionalUnlock
+        ? 'unlock_retail_shift'
+        : params.isReturnForCorrection
+        ? 'return_retail_shift_for_correction'
+        : params.status === 'approved'
+        ? 'approve_retail_shift'
+        : params.status === 'submitted'
+        ? 'submit_retail_shift'
+        : 'save_retail_draft';
+
+      tx.set(
+        doc(db, 'auditLogs', auditId),
+        buildAuditPayload(auditId, {
+          stationId: params.stationId,
+          action: actionName,
+          entityType: 'retailTransaction',
+          entityId: txId,
+          businessDate: params.businessDate,
+          summary: `${actionName.toUpperCase()} ${params.shiftName}: MS ${params.totals.msLitres.toFixed(2)} L, HSD ${params.totals.hsdLitres.toFixed(2)} L (Total ₹${params.totals.totalAmount.toFixed(2)})`,
+          actorUid: params.actorUid,
+          actorName: params.actorName,
+          actorRole,
+          before: serverData
+            ? { status: serverData.status, totalAmount: serverData.totalAmount, totalLitres: serverData.totalLitres }
+            : null,
+          after: { status: params.status, locked: nextLocked, totalAmount: params.totals.totalAmount, totalLitres: params.totals.totalLitres },
+          statusBefore: serverData?.status,
+          statusAfter: params.status,
+          reason: params.reason,
+          idempotencyKey,
+          recordVersion: nextVersion,
+          approvalReference: approvalRef || undefined,
+          sourceScreen: 'retail',
+        })
+      );
     });
     return txId;
   } catch (error) {
+    if (
+      error instanceof DuplicateIdempotencyError ||
+      error instanceof StateTransitionError ||
+      error instanceof AuthorizationError
+    ) {
+      throw error;
+    }
     handleFirestoreError(error, OperationType.WRITE, `retailTransactions/${txId}`);
   }
 }
 
 export async function deleteRetailShift(
-  tx: RetailTransaction,
+  txRecord: RetailTransaction,
   readingIds: string[],
   actorUid: string,
-  actorName: string
+  actorName: string,
+  actorRole: UserRole = 'shift_operator',
+  reason = 'Draft shift deleted'
 ): Promise<void> {
+  if (txRecord.status === 'approved' || txRecord.locked) {
+    throw new StateTransitionError('Approved and locked retail shifts cannot be deleted.');
+  }
+  if (txRecord.status !== 'draft' && actorRole !== 'super_admin') {
+    throw new AuthorizationError('Only draft shifts can be deleted by non-Super Admin users.');
+  }
   const batch = writeBatch(db);
-  batch.delete(doc(db, 'retailTransactions', tx.id));
+  batch.delete(doc(db, 'retailTransactions', txRecord.id));
   for (const rid of readingIds) {
     batch.delete(doc(db, 'retailNozzleReadings', rid));
   }
   try {
     await batch.commit();
     await logAuditEvent({
-      stationId: tx.stationId,
+      stationId: txRecord.stationId,
       action: 'delete_retail_shift',
       entityType: 'retailTransaction',
-      entityId: tx.id,
-      businessDate: tx.businessDate,
-      summary: `Deleted retail shift ${tx.shiftName} (${tx.status}) for ${tx.businessDate}`,
+      entityId: txRecord.id,
+      businessDate: txRecord.businessDate,
+      summary: `Deleted retail shift ${txRecord.shiftName} (${txRecord.status}) for ${txRecord.businessDate}`,
       actorUid,
       actorName,
+      actorRole,
+      reason,
+      statusBefore: txRecord.status,
+      sourceScreen: 'retail',
     });
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, `retailTransactions/${tx.id}`);
+    handleFirestoreError(error, OperationType.DELETE, `retailTransactions/${txRecord.id}`);
   }
 }
 
 // ---------------------------------------------------------------------------
-// Screen 3: Collections
+// Collections, UTR Settlement Idempotency & Payment Reversals (Section 7)
 // ---------------------------------------------------------------------------
 export async function saveCollectionEntry(params: {
   existing: CollectionEntry | null;
@@ -1057,71 +1858,276 @@ export async function saveCollectionEntry(params: {
   paymentMode: PaymentMode;
   amount: number;
   referenceNumber: string;
-  settlementStatus: 'na' | 'pending' | 'settled';
+  settlementStatus: SettlementStatus;
   bankSettlementRef: string;
   remarks: string;
+  staffId?: string;
+  recordedByName?: string;
+  reason?: string;
   actorUid: string;
   actorName: string;
+  actorRole?: UserRole;
 }): Promise<string> {
+  const actorRole = params.actorRole || 'shift_operator';
   const id = params.existing?.id || makeId('col');
-  const path = `collections/${id}`;
-  const now = serverTimestamp();
+  const colRef = doc(db, 'collections', id);
+  const channel = resolvePaymentChannel({
+    modeCategory: params.paymentMode.category,
+    paymentModeName: params.paymentMode.name,
+    paymentChannel: params.paymentMode.channel,
+  });
+
+  // Digital receipts ALWAYS start as PENDING on create (never auto-settled merely on operator entry!)
+  let targetSettlement: SettlementStatus = params.paymentMode.trackBankSettlement
+    ? params.existing
+      ? params.settlementStatus
+      : 'pending'
+    : 'na';
+
+  if (params.existing && params.paymentMode.trackBankSettlement && params.settlementStatus !== params.existing.settlementStatus) {
+    assertSettlementTransition({
+      currentStatus: params.existing.settlementStatus,
+      targetStatus: params.settlementStatus,
+      actorRole,
+      utr: params.bankSettlementRef,
+      reason: params.reason,
+    });
+    targetSettlement = params.settlementStatus;
+  }
+
+  const normRef = normalizeVoucherNumber(params.referenceNumber);
+  const normUtr = normalizeUtr(params.bankSettlementRef);
+  const utrLockRef =
+    targetSettlement === 'settled' && normUtr
+      ? doc(db, 'utrRegistry', `${params.stationId}_${normUtr}`)
+      : null;
 
   try {
-    if (params.existing) {
-      await updateDoc(doc(db, 'collections', id), {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(colRef);
+      const serverData = snap.exists() ? (snap.data() as CollectionEntry) : null;
+
+      if (serverData && (serverData.status === 'locked' || serverData.status === 'reversed' || serverData.locked)) {
+        if (targetSettlement !== 'settled' || serverData.settlementStatus === 'settled') {
+          throw new StateTransitionError('This collection entry is locked/settled and cannot be modified directly.');
+        }
+      }
+
+      if (utrLockRef) {
+        const utrSnap = await tx.get(utrLockRef);
+        if (utrSnap.exists() && (utrSnap.data() as { entityId?: string }).entityId !== id) {
+          throw new DuplicateIdempotencyError(
+            `Duplicate UTR blocked: "${normUtr}" is already settled on another payment record.`
+          );
+        }
+      }
+
+      const nextVersion = serverData
+        ? assertRecordVersion('CollectionEntry', params.existing?.recordVersion, serverData.recordVersion)
+        : 1;
+      const now = serverTimestamp();
+      const idempotencyKey = buildIdempotencyKey('col', params.stationId, params.businessDate, id);
+
+      const fields: Record<string, unknown> = {
         paymentModeId: params.paymentMode.id,
         paymentModeName: clampStr(params.paymentMode.name, 60),
         modeCategory: params.paymentMode.category,
+        paymentChannel: channel,
         amount: roundTo(Math.max(0, params.amount), 2),
         referenceNumber: clampStr(params.referenceNumber, 100),
-        settlementStatus: params.settlementStatus,
-        bankSettlementRef: clampStr(params.bankSettlementRef, 100),
+        normalizedReference: normRef,
+        settlementStatus: targetSettlement,
+        bankSettlementRef: targetSettlement === 'settled' ? normUtr : clampStr(params.bankSettlementRef, 100),
+        normalizedUtr: targetSettlement === 'settled' ? normUtr : '',
+        staffId: clampStr(params.staffId, 80),
+        recordedByName: clampStr(params.recordedByName || params.actorName, 100),
         remarks: clampStr(params.remarks, 300),
+        status: targetSettlement === 'settled' ? 'locked' : 'active',
+        locked: targetSettlement === 'settled',
+        recordVersion: nextVersion,
+        idempotencyKey,
+        updatedAt: now,
+        updatedBy: params.actorUid,
+      };
+
+      if (targetSettlement === 'settled') {
+        fields.settledBy = params.actorUid;
+        fields.settledByRole = actorRole;
+        fields.settledAt = now;
+        fields.settlementDate = getTodayISO();
+      }
+
+      if (serverData) {
+        tx.update(colRef, fields);
+      } else {
+        tx.set(colRef, {
+          stationId: params.stationId,
+          businessDate: params.businessDate,
+          ...fields,
+          createdAt: now,
+          createdBy: params.actorUid,
+        });
+      }
+
+      if (utrLockRef && targetSettlement === 'settled') {
+        tx.set(utrLockRef, {
+          stationId: params.stationId,
+          normalizedUtr: normUtr,
+          entityType: 'collection',
+          entityId: id,
+          amount: roundTo(Math.max(0, params.amount), 2),
+          businessDate: params.businessDate,
+          settledBy: params.actorUid,
+          settledByRole: actorRole,
+          createdAt: now,
+        });
+      }
+
+      const auditId = makeId('aud');
+      tx.set(
+        doc(db, 'auditLogs', auditId),
+        buildAuditPayload(auditId, {
+          stationId: params.stationId,
+          action:
+            targetSettlement === 'settled'
+              ? 'settle_collection_utr'
+              : params.existing
+              ? 'update_collection'
+              : 'create_collection',
+          entityType: 'collection',
+          entityId: id,
+          businessDate: params.businessDate,
+          summary: `${targetSettlement === 'settled' ? 'SETTLED' : params.existing ? 'UPDATED' : 'RECORDED'} ${params.paymentMode.name} (${channel}) ₹${roundTo(params.amount, 2).toFixed(2)}${normUtr ? ` | UTR: ${normUtr}` : ''}`,
+          actorUid: params.actorUid,
+          actorName: params.actorName,
+          actorRole,
+          statusBefore: serverData?.settlementStatus,
+          statusAfter: targetSettlement,
+          reason: params.reason,
+          idempotencyKey,
+          recordVersion: nextVersion,
+          sourceScreen: 'collections',
+        })
+      );
+    });
+    return id;
+  } catch (error) {
+    if (
+      error instanceof DuplicateIdempotencyError ||
+      error instanceof StateTransitionError ||
+      error instanceof AuthorizationError
+    ) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.WRITE, `collections/${id}`);
+  }
+}
+
+export async function reverseCollectionEntry(params: {
+  entry: CollectionEntry;
+  reason: string;
+  actorUid: string;
+  actorName: string;
+  actorRole: UserRole;
+}): Promise<string> {
+  if (!hasPermission(params.actorRole, 'reversal.payment')) {
+    throw new AuthorizationError('Only Owner, Admin, or Super Admin can reverse a payment collection.');
+  }
+  if (!params.reason || params.reason.trim().length < 5) {
+    throw new StateTransitionError('A mandatory reason (at least 5 characters) is required to reverse a payment.');
+  }
+  const origRef = doc(db, 'collections', params.entry.id);
+  const revId = makeId('colrev');
+  const revRef = doc(db, 'collections', revId);
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(origRef);
+      if (!snap.exists()) throw new StateTransitionError('Collection entry not found.');
+      const cur = snap.data() as CollectionEntry;
+      if (cur.status === 'reversed' || cur.settlementStatus === 'reversed') {
+        throw new DuplicateIdempotencyError('This payment has already been reversed.');
+      }
+      const nextVersion = assertRecordVersion('CollectionEntry', params.entry.recordVersion, cur.recordVersion);
+      const now = serverTimestamp();
+
+      tx.update(origRef, {
+        status: 'reversed',
+        settlementStatus: 'reversed',
+        locked: true,
+        reversedById: revId,
+        reversalReason: clampStr(params.reason, 300),
+        recordVersion: nextVersion,
         updatedAt: now,
         updatedBy: params.actorUid,
       });
-    } else {
-      await setDoc(doc(db, 'collections', id), {
-        stationId: params.stationId,
-        businessDate: params.businessDate,
-        paymentModeId: params.paymentMode.id,
-        paymentModeName: clampStr(params.paymentMode.name, 60),
-        modeCategory: params.paymentMode.category,
-        amount: roundTo(Math.max(0, params.amount), 2),
-        referenceNumber: clampStr(params.referenceNumber, 100),
-        settlementStatus: params.settlementStatus,
-        bankSettlementRef: clampStr(params.bankSettlementRef, 100),
-        remarks: clampStr(params.remarks, 300),
-        status: 'active',
+
+      tx.set(revRef, {
+        stationId: cur.stationId,
+        businessDate: cur.businessDate,
+        paymentModeId: cur.paymentModeId,
+        paymentModeName: `${cur.paymentModeName} (REVERSAL)`,
+        modeCategory: cur.modeCategory,
+        paymentChannel: cur.paymentChannel || resolvePaymentChannel(cur),
+        amount: cur.amount,
+        referenceNumber: `REV-${cur.referenceNumber || params.entry.id}`,
+        settlementStatus: 'reversed',
+        status: 'reversed',
+        locked: true,
+        reversalOfId: params.entry.id,
+        reversalReason: clampStr(params.reason, 300),
+        remarks: `Independent reversal of payment ${params.entry.id}`,
+        idempotencyKey: buildIdempotencyKey('col_rev', cur.stationId, params.entry.id),
+        recordVersion: 1,
         createdAt: now,
         createdBy: params.actorUid,
         updatedAt: now,
         updatedBy: params.actorUid,
       });
-    }
 
-    await logAuditEvent({
-      stationId: params.stationId,
-      action: params.existing ? 'update_collection' : 'create_collection',
-      entityType: 'collection',
-      entityId: id,
-      businessDate: params.businessDate,
-      summary: `${params.existing ? 'Updated' : 'Recorded'} ${params.paymentMode.name} (${params.paymentMode.category}) ₹${roundTo(params.amount, 2).toFixed(2)}`,
-      actorUid: params.actorUid,
-      actorName: params.actorName,
+      const auditId = makeId('aud');
+      tx.set(
+        doc(db, 'auditLogs', auditId),
+        buildAuditPayload(auditId, {
+          stationId: cur.stationId,
+          action: 'reverse_collection',
+          entityType: 'collection',
+          entityId: params.entry.id,
+          businessDate: cur.businessDate,
+          summary: `Reversed ${cur.paymentModeName} payment of ₹${cur.amount.toFixed(2)} (Reversal ID: ${revId})`,
+          actorUid: params.actorUid,
+          actorName: params.actorName,
+          actorRole: params.actorRole,
+          reason: params.reason,
+          statusBefore: cur.settlementStatus,
+          statusAfter: 'reversed',
+          relatedTransactionIds: [params.entry.id, revId],
+          sourceScreen: 'collections',
+        })
+      );
     });
-    return id;
+    return revId;
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    if (
+      error instanceof DuplicateIdempotencyError ||
+      error instanceof StateTransitionError ||
+      error instanceof AuthorizationError
+    ) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.WRITE, `collections/${params.entry.id}`);
   }
 }
 
 export async function deleteCollectionEntry(
   entry: CollectionEntry,
   actorUid: string,
-  actorName: string
+  actorName: string,
+  actorRole: UserRole = 'shift_operator'
 ): Promise<void> {
+  if (entry.settlementStatus === 'settled' || entry.status === 'locked' || entry.locked) {
+    throw new StateTransitionError('Settled or locked payments cannot be deleted. Create an audited reversal record instead.');
+  }
   const path = `collections/${entry.id}`;
   try {
     await deleteDoc(doc(db, 'collections', entry.id));
@@ -1131,9 +2137,11 @@ export async function deleteCollectionEntry(
       entityType: 'collection',
       entityId: entry.id,
       businessDate: entry.businessDate,
-      summary: `Deleted ${entry.paymentModeName} collection of ₹${entry.amount.toFixed(2)}`,
+      summary: `Deleted unsettled ${entry.paymentModeName} collection of ₹${entry.amount.toFixed(2)}`,
       actorUid,
       actorName,
+      actorRole,
+      sourceScreen: 'collections',
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
@@ -1141,7 +2149,7 @@ export async function deleteCollectionEntry(
 }
 
 // ---------------------------------------------------------------------------
-// Screen 4: Cash Denominations
+// Cash Denominations — DRAFT -> SUBMITTED -> APPROVED + Petty Cash Separation
 // ---------------------------------------------------------------------------
 export async function saveCashDenomination(params: {
   existing: CashDenomination | null;
@@ -1151,14 +2159,17 @@ export async function saveCashDenomination(params: {
   physicalCashTotal: number;
   expectedCashSnapshot: number;
   differenceSnapshot: number;
+  pettyCashFloatSnapshot?: number;
   remarks: string;
-  status: 'draft' | 'submitted';
+  status: DenominationStatus;
+  reason?: string;
   actorUid: string;
   actorName: string;
+  actorRole?: UserRole;
 }): Promise<string> {
+  const actorRole = params.actorRole || 'shift_operator';
   const id = `${params.stationId}_${params.businessDate}`;
-  const path = `cashDenominations/${id}`;
-  const now = serverTimestamp();
+  const ref = doc(db, 'cashDenominations', id);
 
   const cleanCounts: DenominationCounts = {
     d500: Math.max(0, Math.floor(params.counts.d500 || 0)),
@@ -1173,156 +2184,361 @@ export async function saveCashDenomination(params: {
   };
 
   try {
-    if (params.existing) {
-      await updateDoc(doc(db, 'cashDenominations', id), {
-        counts: cleanCounts,
-        physicalCashTotal: roundTo(params.physicalCashTotal, 2),
-        expectedCashSnapshot: roundTo(params.expectedCashSnapshot, 2),
-        differenceSnapshot: roundTo(params.differenceSnapshot, 2),
-        remarks: clampStr(params.remarks, 300),
-        status: params.status,
-        updatedAt: now,
-        updatedBy: params.actorUid,
-      });
-    } else {
-      await setDoc(doc(db, 'cashDenominations', id), {
-        stationId: params.stationId,
-        businessDate: params.businessDate,
-        counts: cleanCounts,
-        physicalCashTotal: roundTo(params.physicalCashTotal, 2),
-        expectedCashSnapshot: roundTo(params.expectedCashSnapshot, 2),
-        differenceSnapshot: roundTo(params.differenceSnapshot, 2),
-        remarks: clampStr(params.remarks, 300),
-        status: params.status,
-        createdAt: now,
-        createdBy: params.actorUid,
-        updatedAt: now,
-        updatedBy: params.actorUid,
-      });
-    }
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      const serverData = snap.exists() ? (snap.data() as CashDenomination) : null;
 
-    await logAuditEvent({
-      stationId: params.stationId,
-      action: params.status === 'submitted' ? 'submit_cash_denomination' : 'save_cash_denomination',
-      entityType: 'cashDenomination',
-      entityId: id,
-      businessDate: params.businessDate,
-      summary: `Saved cash denomination (${params.status}): Physical ₹${params.physicalCashTotal.toFixed(2)} vs Expected ₹${params.expectedCashSnapshot.toFixed(2)} (Diff ₹${params.differenceSnapshot.toFixed(2)})`,
-      actorUid: params.actorUid,
-      actorName: params.actorName,
+      const { nextLocked } = assertDenominationTransition({
+        currentStatus: serverData ? serverData.status : null,
+        currentLocked: serverData?.locked,
+        targetStatus: params.status,
+        actorRole,
+        actorUid: params.actorUid,
+        createdByUid: serverData?.createdBy,
+        reason: params.reason,
+      });
+
+      const nextVersion = serverData
+        ? assertRecordVersion('CashDenomination', params.existing?.recordVersion, serverData.recordVersion)
+        : 1;
+      const now = serverTimestamp();
+
+      const body: Record<string, unknown> = {
+        counts: cleanCounts,
+        physicalCashTotal: roundTo(params.physicalCashTotal, 2),
+        expectedCashSnapshot: roundTo(params.expectedCashSnapshot, 2),
+        differenceSnapshot: roundTo(params.differenceSnapshot, 2),
+        pettyCashFloatSnapshot: roundTo(params.pettyCashFloatSnapshot ?? DEFAULT_PETTY_CASH_FLOAT, 2),
+        remarks: clampStr(params.remarks, 300),
+        status: params.status,
+        locked: nextLocked,
+        revisionReason: clampStr(params.reason, 300),
+        recordVersion: nextVersion,
+        updatedAt: now,
+        updatedBy: params.actorUid,
+      };
+      if (params.status === 'approved') {
+        body.approvedBy = params.actorUid;
+        body.approvedByName = clampStr(params.actorName, 100);
+        body.approvedAt = now;
+      }
+
+      if (serverData) {
+        tx.update(ref, body);
+      } else {
+        tx.set(ref, {
+          stationId: params.stationId,
+          businessDate: params.businessDate,
+          ...body,
+          createdAt: now,
+          createdBy: params.actorUid,
+        });
+      }
+
+      const auditId = makeId('aud');
+      tx.set(
+        doc(db, 'auditLogs', auditId),
+        buildAuditPayload(auditId, {
+          stationId: params.stationId,
+          action: `cash_denomination_${params.status}`,
+          entityType: 'cashDenomination',
+          entityId: id,
+          businessDate: params.businessDate,
+          summary: `Cash denomination ${params.status.toUpperCase()}: Physical ₹${params.physicalCashTotal.toFixed(2)} vs Expected ₹${params.expectedCashSnapshot.toFixed(2)} (Diff ₹${params.differenceSnapshot.toFixed(2)}; Petty Cash ₹${(params.pettyCashFloatSnapshot ?? DEFAULT_PETTY_CASH_FLOAT).toFixed(0)} separate)`,
+          actorUid: params.actorUid,
+          actorName: params.actorName,
+          actorRole,
+          statusBefore: serverData?.status,
+          statusAfter: params.status,
+          reason: params.reason,
+          recordVersion: nextVersion,
+          sourceScreen: 'cashDenominations',
+        })
+      );
     });
     return id;
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    if (error instanceof StateTransitionError || error instanceof AuthorizationError) throw error;
+    handleFirestoreError(error, OperationType.WRITE, `cashDenominations/${id}`);
   }
 }
 
 // ---------------------------------------------------------------------------
-// Screen 5: Expenses
+// Expenses — Duplicate Voucher Check, Custody Source, Reversal & Closed-Day Guard
 // ---------------------------------------------------------------------------
 export async function saveExpenseEntry(params: {
   existing: ExpenseEntry | null;
+  existingDayExpenses?: ExpenseEntry[];
+  businessDayClosed?: boolean;
   stationId: string;
   businessDate: string;
   category: ExpenseCategory;
   description: string;
   amount: number;
   paymentMode: PaymentMode;
+  custodySource?: ExpenseCustodySource;
   vendorName: string;
   billNumber: string;
   remarks: string;
+  staffId?: string;
+  enteredByName?: string;
+  targetStatus?: ExpenseStatus;
+  editReason?: string;
   actorUid: string;
   actorName: string;
+  actorRole?: UserRole;
 }): Promise<string> {
+  const actorRole = params.actorRole || 'shift_operator';
+  const targetStatus: ExpenseStatus = params.targetStatus || params.existing?.status || 'submitted';
+
+  if (params.existing && (!params.editReason || params.editReason.trim().length < 3)) {
+    throw new StateTransitionError('A mandatory reason is required for every expense edit.');
+  }
+
+  const { nextLocked } = assertExpenseTransition({
+    currentStatus: params.existing?.status ?? null,
+    targetStatus,
+    actorRole,
+    reason: params.editReason,
+    businessDayClosed: params.businessDayClosed,
+  });
+
+  const normBill = normalizeVoucherNumber(params.billNumber);
+  if (normBill && params.existingDayExpenses) {
+    const dup = params.existingDayExpenses.find(
+      (e) =>
+        e.id !== params.existing?.id &&
+        e.status !== 'reversed' &&
+        e.status !== 'cancelled' &&
+        normalizeVoucherNumber(e.billNumber) === normBill
+    );
+    if (dup) {
+      throw new DuplicateIdempotencyError(
+        `Duplicate voucher/bill number "${params.billNumber}" already exists on ${dup.businessDate} (${dup.description}).`
+      );
+    }
+  }
+
   const id = params.existing?.id || makeId('exp');
-  const path = `expenses/${id}`;
-  const now = serverTimestamp();
+  const expRef = doc(db, 'expenses', id);
+  const custodySource: ExpenseCustodySource =
+    params.custodySource ||
+    (params.paymentMode.category === 'cash'
+      ? 'cash_drawer'
+      : params.paymentMode.category === 'digital'
+      ? 'digital'
+      : 'bank');
 
   try {
-    if (params.existing) {
-      await updateDoc(doc(db, 'expenses', id), {
-        categoryId: params.category.id,
-        categoryName: clampStr(params.category.name, 80),
-        description: clampStr(params.description, 200),
-        amount: roundTo(Math.max(0, params.amount), 2),
-        paymentModeId: params.paymentMode.id,
-        paymentModeName: clampStr(params.paymentMode.name, 60),
-        modeCategory: params.paymentMode.category,
-        vendorName: clampStr(params.vendorName, 120),
-        billNumber: clampStr(params.billNumber, 80),
-        remarks: clampStr(params.remarks, 300),
-        updatedAt: now,
-        updatedBy: params.actorUid,
-      });
-    } else {
-      await setDoc(doc(db, 'expenses', id), {
-        stationId: params.stationId,
-        businessDate: params.businessDate,
-        categoryId: params.category.id,
-        categoryName: clampStr(params.category.name, 80),
-        description: clampStr(params.description, 200),
-        amount: roundTo(Math.max(0, params.amount), 2),
-        paymentModeId: params.paymentMode.id,
-        paymentModeName: clampStr(params.paymentMode.name, 60),
-        modeCategory: params.paymentMode.category,
-        vendorName: clampStr(params.vendorName, 120),
-        billNumber: clampStr(params.billNumber, 80),
-        remarks: clampStr(params.remarks, 300),
-        status: 'active',
-        createdAt: now,
-        createdBy: params.actorUid,
-        updatedAt: now,
-        updatedBy: params.actorUid,
-      });
-    }
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(expRef);
+      const serverData = snap.exists() ? (snap.data() as ExpenseEntry) : null;
+      const nextVersion = serverData
+        ? assertRecordVersion('ExpenseEntry', params.existing?.recordVersion, serverData.recordVersion)
+        : 1;
+      const now = serverTimestamp();
+      const idempotencyKey = buildIdempotencyKey('exp', params.stationId, params.businessDate, normBill || id);
 
-    await logAuditEvent({
-      stationId: params.stationId,
-      action: params.existing ? 'update_expense' : 'create_expense',
-      entityType: 'expense',
-      entityId: id,
-      businessDate: params.businessDate,
-      summary: `${params.existing ? 'Updated' : 'Recorded'} expense (${params.category.name}): ₹${roundTo(params.amount, 2).toFixed(2)} — ${params.description}`,
-      actorUid: params.actorUid,
-      actorName: params.actorName,
+      const fields: Record<string, unknown> = {
+        categoryId: params.category.id,
+        categoryName: clampStr(params.category.name, 80),
+        description: clampStr(params.description, 200),
+        amount: roundTo(Math.max(0, params.amount), 2),
+        paymentModeId: params.paymentMode.id,
+        paymentModeName: clampStr(params.paymentMode.name, 60),
+        modeCategory: params.paymentMode.category,
+        custodySource,
+        vendorName: clampStr(params.vendorName, 120),
+        billNumber: clampStr(params.billNumber, 80),
+        normalizedBillNumber: normBill,
+        remarks: clampStr(params.remarks, 300),
+        staffId: clampStr(params.staffId, 80),
+        enteredByName: clampStr(params.enteredByName || params.actorName, 100),
+        status: targetStatus,
+        locked: nextLocked,
+        editReason: clampStr(params.editReason, 300),
+        idempotencyKey,
+        recordVersion: nextVersion,
+        updatedAt: now,
+        updatedBy: params.actorUid,
+      };
+      if (targetStatus === 'approved') {
+        fields.approvedBy = params.actorUid;
+        fields.approvedByName = clampStr(params.actorName, 100);
+        fields.approvedAt = now;
+      }
+
+      if (serverData) {
+        tx.update(expRef, fields);
+      } else {
+        tx.set(expRef, {
+          stationId: params.stationId,
+          businessDate: params.businessDate,
+          ...fields,
+          createdAt: now,
+          createdBy: params.actorUid,
+        });
+      }
+
+      const auditId = makeId('aud');
+      tx.set(
+        doc(db, 'auditLogs', auditId),
+        buildAuditPayload(auditId, {
+          stationId: params.stationId,
+          action:
+            targetStatus === 'approved'
+              ? 'approve_expense'
+              : params.existing
+              ? 'update_expense'
+              : 'create_expense',
+          entityType: 'expense',
+          entityId: id,
+          businessDate: params.businessDate,
+          summary: `${params.existing ? 'Updated' : 'Recorded'} expense (${params.category.name}, ${custodySource}): ₹${roundTo(params.amount, 2).toFixed(2)} — ${params.description}`,
+          actorUid: params.actorUid,
+          actorName: params.actorName,
+          actorRole,
+          before: serverData
+            ? { amount: serverData.amount, description: serverData.description, custodySource: serverData.custodySource, status: serverData.status }
+            : null,
+          after: { amount: roundTo(params.amount, 2), description: params.description, custodySource, status: targetStatus },
+          reason: params.editReason,
+          statusBefore: serverData?.status,
+          statusAfter: targetStatus,
+          idempotencyKey,
+          recordVersion: nextVersion,
+          sourceScreen: 'expenses',
+        })
+      );
     });
     return id;
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    if (
+      error instanceof DuplicateIdempotencyError ||
+      error instanceof StateTransitionError ||
+      error instanceof AuthorizationError
+    ) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.WRITE, `expenses/${id}`);
   }
 }
 
-export async function deleteExpenseEntry(
-  entry: ExpenseEntry,
-  actorUid: string,
-  actorName: string
-): Promise<void> {
-  const path = `expenses/${entry.id}`;
+export async function reverseOrCancelExpense(params: {
+  entry: ExpenseEntry;
+  reason: string;
+  actorUid: string;
+  actorName: string;
+  actorRole: UserRole;
+  businessDayClosed?: boolean;
+}): Promise<string> {
+  if (!params.reason || params.reason.trim().length < 5) {
+    throw new StateTransitionError('A mandatory reason (at least 5 characters) is required to cancel or reverse an expense.');
+  }
+  const isApproved = params.entry.status === 'approved' || params.entry.status === 'locked';
+  if (isApproved && !hasPermission(params.actorRole, 'reversal.expense')) {
+    throw new AuthorizationError('Approved expenses cannot be deleted; only Owner, Admin, or Super Admin can record an audited reversal.');
+  }
+  if (params.businessDayClosed && !hasPermission(params.actorRole, 'adjustment.financial')) {
+    throw new AuthorizationError('Cannot cancel/reverse expenses on a CLOSED or VERIFIED business day without elevated authorization.');
+  }
+
+  const origRef = doc(db, 'expenses', params.entry.id);
+  const revId = makeId('exprev');
+  const revRef = doc(db, 'expenses', revId);
+
   try {
-    await deleteDoc(doc(db, 'expenses', entry.id));
-    await logAuditEvent({
-      stationId: entry.stationId,
-      action: 'delete_expense',
-      entityType: 'expense',
-      entityId: entry.id,
-      businessDate: entry.businessDate,
-      summary: `Deleted expense (${entry.categoryName}) ₹${entry.amount.toFixed(2)}`,
-      actorUid,
-      actorName,
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(origRef);
+      if (!snap.exists()) throw new StateTransitionError('Expense entry not found.');
+      const cur = snap.data() as ExpenseEntry;
+      if (cur.status === 'reversed' || cur.status === 'cancelled') {
+        throw new DuplicateIdempotencyError('This expense has already been reversed or cancelled.');
+      }
+      const nextVersion = assertRecordVersion('ExpenseEntry', params.entry.recordVersion, cur.recordVersion);
+      const now = serverTimestamp();
+
+      tx.update(origRef, {
+        status: isApproved ? 'reversed' : 'cancelled',
+        locked: true,
+        reversedById: revId,
+        reversalReason: clampStr(params.reason, 300),
+        recordVersion: nextVersion,
+        updatedAt: now,
+        updatedBy: params.actorUid,
+      });
+
+      if (isApproved) {
+        tx.set(revRef, {
+          stationId: cur.stationId,
+          businessDate: cur.businessDate,
+          categoryId: cur.categoryId,
+          categoryName: cur.categoryName,
+          description: `REVERSAL: ${cur.description}`.slice(0, 200),
+          amount: cur.amount,
+          paymentModeId: cur.paymentModeId,
+          paymentModeName: cur.paymentModeName,
+          modeCategory: cur.modeCategory,
+          custodySource: cur.custodySource || 'cash_drawer',
+          vendorName: cur.vendorName || '',
+          billNumber: cur.billNumber ? `REV-${cur.billNumber}` : '',
+          normalizedBillNumber: cur.billNumber ? normalizeVoucherNumber(`REV-${cur.billNumber}`) : '',
+          remarks: `Reversal of approved expense ${params.entry.id}`,
+          status: 'reversed',
+          locked: true,
+          reversalOfId: params.entry.id,
+          reversalReason: clampStr(params.reason, 300),
+          idempotencyKey: buildIdempotencyKey('exp_rev', cur.stationId, params.entry.id),
+          recordVersion: 1,
+          createdAt: now,
+          createdBy: params.actorUid,
+          updatedAt: now,
+          updatedBy: params.actorUid,
+        });
+      }
+
+      const auditId = makeId('aud');
+      tx.set(
+        doc(db, 'auditLogs', auditId),
+        buildAuditPayload(auditId, {
+          stationId: cur.stationId,
+          action: isApproved ? 'reverse_expense' : 'cancel_expense',
+          entityType: 'expense',
+          entityId: params.entry.id,
+          businessDate: cur.businessDate,
+          summary: `${isApproved ? 'Reversed approved' : 'Cancelled'} expense (${cur.categoryName}) ₹${cur.amount.toFixed(2)} — Reason: ${params.reason}`,
+          actorUid: params.actorUid,
+          actorName: params.actorName,
+          actorRole: params.actorRole,
+          reason: params.reason,
+          statusBefore: cur.status,
+          statusAfter: isApproved ? 'reversed' : 'cancelled',
+          relatedTransactionIds: isApproved ? [params.entry.id, revId] : [params.entry.id],
+          sourceScreen: 'expenses',
+        })
+      );
     });
+    return revId;
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+    if (
+      error instanceof DuplicateIdempotencyError ||
+      error instanceof StateTransitionError ||
+      error instanceof AuthorizationError
+    ) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.WRITE, `expenses/${params.entry.id}`);
   }
 }
 
 // ---------------------------------------------------------------------------
-// Screen 6: Daily Closing & Reconciliation
+// Daily Closing & Business-Day Lifecycle: OPEN -> SUBMITTED -> CLOSED -> VERIFIED
 // ---------------------------------------------------------------------------
 export async function saveDailyClosingRecord(params: {
   existing: DailyClosing | null;
   stationId: string;
   businessDate: string;
-  status: 'open' | 'closed' | 'verified';
+  status: DailyClosingStatus;
   msLitres: number;
   msAmount: number;
   hsdLitres: number;
@@ -1330,65 +2546,150 @@ export async function saveDailyClosingRecord(params: {
   totalFuelSales: number;
   cashCollections: number;
   digitalCollections: number;
+  upiCollections?: number;
+  cardPosCollections?: number;
   creditSales: number;
+  creditCollections?: number;
+  lubricantsCash?: number;
+  lubricantsSales?: number;
   totalCollections: number;
   totalExpenses: number;
+  cashDrawerExpenses?: number;
+  pettyCashExpenses?: number;
+  bankDigitalExpenses?: number;
+  pettyCashFloat?: number;
   expectedCash: number;
   actualCash: number;
   cashDifference: number;
   remarks: string;
+  reason?: string;
   actorUid: string;
   actorName: string;
+  actorRole?: UserRole;
 }): Promise<string> {
+  const actorRole = params.actorRole || 'supervisor_manager';
   const id = `${params.stationId}_${params.businessDate}`;
-  const path = `dailyClosings/${id}`;
-  const now = serverTimestamp();
-
-  const body = {
-    status: params.status,
-    msLitres: roundTo(params.msLitres, 3),
-    msAmount: roundTo(params.msAmount, 2),
-    hsdLitres: roundTo(params.hsdLitres, 3),
-    hsdAmount: roundTo(params.hsdAmount, 2),
-    totalFuelSales: roundTo(params.totalFuelSales, 2),
-    cashCollections: roundTo(params.cashCollections, 2),
-    digitalCollections: roundTo(params.digitalCollections, 2),
-    creditSales: roundTo(params.creditSales, 2),
-    totalCollections: roundTo(params.totalCollections, 2),
-    totalExpenses: roundTo(params.totalExpenses, 2),
-    expectedCash: roundTo(params.expectedCash, 2),
-    actualCash: roundTo(params.actualCash, 2),
-    cashDifference: roundTo(params.cashDifference, 2),
-    remarks: clampStr(params.remarks, 400),
-    updatedAt: now,
-    updatedBy: params.actorUid,
-  };
+  const ref = doc(db, 'dailyClosings', id);
 
   try {
-    if (params.existing) {
-      await updateDoc(doc(db, 'dailyClosings', id), body);
-    } else {
-      await setDoc(doc(db, 'dailyClosings', id), {
-        stationId: params.stationId,
-        businessDate: params.businessDate,
-        ...body,
-        createdAt: now,
-        createdBy: params.actorUid,
-      });
-    }
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      const serverData = snap.exists() ? (snap.data() as DailyClosing) : null;
 
-    await logAuditEvent({
-      stationId: params.stationId,
-      action: `daily_closing_${params.status}`,
-      entityType: 'dailyClosing',
-      entityId: id,
-      businessDate: params.businessDate,
-      summary: `Daily closing marked ${params.status.toUpperCase()} for ${params.businessDate} — Fuel Sales ₹${params.totalFuelSales.toFixed(2)}, Cash Diff ₹${params.cashDifference.toFixed(2)}`,
-      actorUid: params.actorUid,
-      actorName: params.actorName,
+      const { nextLocked } = assertDailyClosingTransition({
+        currentStatus: serverData?.status ?? null,
+        targetStatus: params.status,
+        actorRole,
+        reason: params.reason,
+      });
+
+      const nextVersion = serverData
+        ? assertRecordVersion('DailyClosing', params.existing?.recordVersion, serverData.recordVersion)
+        : 1;
+      const now = serverTimestamp();
+
+      const reopenHistory: UnlockAuditRecord[] = Array.isArray(serverData?.reopenHistory)
+        ? [...serverData.reopenHistory]
+        : [];
+      const isReopen =
+        serverData &&
+        (serverData.status === 'closed' || serverData.status === 'verified') &&
+        params.status === 'open';
+      if (isReopen) {
+        reopenHistory.push({
+          unlockReference: makeId('reopen'),
+          reason: clampStr(params.reason, 300),
+          actorUid: params.actorUid,
+          actorName: params.actorName,
+          actorRole,
+          timestamp: new Date().toISOString(),
+          beforeValues: {
+            status: serverData.status,
+            expectedCash: serverData.expectedCash,
+            actualCash: serverData.actualCash,
+            cashDifference: serverData.cashDifference,
+          },
+        });
+      }
+
+      const body: Record<string, unknown> = {
+        status: params.status,
+        locked: nextLocked,
+        msLitres: roundTo(params.msLitres, 3),
+        msAmount: roundTo(params.msAmount, 2),
+        hsdLitres: roundTo(params.hsdLitres, 3),
+        hsdAmount: roundTo(params.hsdAmount, 2),
+        totalFuelSales: roundTo(params.totalFuelSales, 2),
+        cashCollections: roundTo(params.cashCollections, 2),
+        digitalCollections: roundTo(params.digitalCollections, 2),
+        upiCollections: roundTo(params.upiCollections ?? 0, 2),
+        cardPosCollections: roundTo(params.cardPosCollections ?? 0, 2),
+        creditSales: roundTo(params.creditSales, 2),
+        creditCollections: roundTo(params.creditCollections ?? 0, 2),
+        lubricantsCash: roundTo(params.lubricantsCash ?? 0, 2),
+        lubricantsSales: roundTo(params.lubricantsSales ?? 0, 2),
+        totalCollections: roundTo(params.totalCollections, 2),
+        totalExpenses: roundTo(params.totalExpenses, 2),
+        cashDrawerExpenses: roundTo(params.cashDrawerExpenses ?? 0, 2),
+        pettyCashExpenses: roundTo(params.pettyCashExpenses ?? 0, 2),
+        bankDigitalExpenses: roundTo(params.bankDigitalExpenses ?? 0, 2),
+        pettyCashFloat: roundTo(params.pettyCashFloat ?? DEFAULT_PETTY_CASH_FLOAT, 2),
+        expectedCash: roundTo(params.expectedCash, 2),
+        actualCash: roundTo(params.actualCash, 2),
+        cashDifference: roundTo(params.cashDifference, 2),
+        remarks: clampStr(params.remarks, 400),
+        reopenHistory,
+        sourceVersion: nextVersion,
+        recordVersion: nextVersion,
+        updatedAt: now,
+        updatedBy: params.actorUid,
+      };
+
+      if (params.status === 'closed') {
+        body.closedBy = params.actorUid;
+        body.closedAt = now;
+      }
+      if (params.status === 'verified') {
+        body.verifiedBy = params.actorUid;
+        body.verifiedAt = now;
+      }
+
+      if (serverData) {
+        tx.update(ref, body);
+      } else {
+        tx.set(ref, {
+          stationId: params.stationId,
+          businessDate: params.businessDate,
+          ...body,
+          createdAt: now,
+          createdBy: params.actorUid,
+        });
+      }
+
+      const auditId = makeId('aud');
+      tx.set(
+        doc(db, 'auditLogs', auditId),
+        buildAuditPayload(auditId, {
+          stationId: params.stationId,
+          action: isReopen ? 'reopen_business_day' : `daily_closing_${params.status}`,
+          entityType: 'dailyClosing',
+          entityId: id,
+          businessDate: params.businessDate,
+          summary: `${isReopen ? 'REOPENED' : `Daily closing ${params.status.toUpperCase()}`} for ${params.businessDate} — Fuel Sales ₹${params.totalFuelSales.toFixed(2)}, Cash Diff ₹${params.cashDifference.toFixed(2)}`,
+          actorUid: params.actorUid,
+          actorName: params.actorName,
+          actorRole,
+          statusBefore: serverData?.status ?? 'open',
+          statusAfter: params.status,
+          reason: params.reason,
+          recordVersion: nextVersion,
+          sourceScreen: 'dailySummary',
+        })
+      );
     });
     return id;
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    if (error instanceof StateTransitionError || error instanceof AuthorizationError) throw error;
+    handleFirestoreError(error, OperationType.WRITE, `dailyClosings/${id}`);
   }
 }

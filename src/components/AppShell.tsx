@@ -1,39 +1,50 @@
 import React, { useState } from 'react';
 import {
   Banknote,
+  BookOpen,
   Calendar,
   ClipboardCheck,
+  Database,
+  Droplets,
   FileBarChart2,
   Fuel,
   LayoutDashboard,
   LogOut,
   Menu,
+  Moon,
   Receipt,
   RefreshCw,
   Settings,
+  ShieldCheck,
+  Sun,
   Wallet,
   X,
 } from 'lucide-react';
-import type { AppScreenId, ModuleConfig, Station, UserProfile } from '../types/models';
+import { useTheme } from '../context/ThemeContext';
+import { canAccessScreen, ROLE_LABELS } from '../security/rbac';
+import type { AppScreenId, ModuleConfig, Station, UserProfile, UserRole } from '../types/models';
 import { formatDateDDMMYYYY } from '../utils/formatting';
 
 interface NavItem {
   id: AppScreenId;
   label: string;
   moduleKey?: keyof ModuleConfig;
-  superAdminOnly?: boolean;
   icon: React.ComponentType<{ className?: string }>;
 }
 
 const NAV_ITEMS: NavItem[] = [
   { id: 'dashboard', label: 'Dashboard', moduleKey: 'dashboard', icon: LayoutDashboard },
   { id: 'retail', label: 'Retail MS & HSD', moduleKey: 'retail', icon: Fuel },
+  { id: 'tankStock', label: 'Tank Stock & Dip', moduleKey: 'tankStock', icon: Database },
   { id: 'collections', label: 'Collections', moduleKey: 'collections', icon: Wallet },
+  { id: 'creditLedger', label: 'Credit Ledger', moduleKey: 'creditLedger', icon: BookOpen },
   { id: 'cashDenominations', label: 'Cash Denominations', moduleKey: 'cashDenominations', icon: Banknote },
   { id: 'expenses', label: 'Expenses', moduleKey: 'expenses', icon: Receipt },
   { id: 'dailySummary', label: 'Daily Summary', moduleKey: 'dailySummary', icon: ClipboardCheck },
+  { id: 'lubricants', label: 'Lubricants', moduleKey: 'lubricants', icon: Droplets },
   { id: 'reports', label: 'Reports & Audit', moduleKey: 'reports', icon: FileBarChart2 },
-  { id: 'superAdmin', label: 'Super Admin', superAdminOnly: true, icon: Settings },
+  { id: 'admin', label: 'Admin Panel', icon: ShieldCheck },
+  { id: 'superAdmin', label: 'Super Admin', icon: Settings },
 ];
 
 interface AppShellProps {
@@ -44,7 +55,7 @@ interface AppShellProps {
   modules: ModuleConfig;
   station: Station | null;
   userProfile: UserProfile;
-  isSuperAdmin: boolean;
+  effectiveRole: UserRole;
   refreshing: boolean;
   onRefresh: () => void;
   onSignOut: () => void;
@@ -59,17 +70,20 @@ export const AppShell: React.FC<AppShellProps> = ({
   modules,
   station,
   userProfile,
-  isSuperAdmin,
+  effectiveRole,
   refreshing,
   onRefresh,
   onSignOut,
   children,
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const { theme, toggleTheme } = useTheme();
 
   const visibleNav = NAV_ITEMS.filter((item) => {
-    if (item.superAdminOnly && !isSuperAdmin) return false;
-    if (item.moduleKey && !modules[item.moduleKey]) return false;
+    if (!canAccessScreen(effectiveRole, item.id)) return false;
+    // Super Admin uses the Super Admin panel (avoid showing duplicate Admin tab for Super Admin, while Admin gets Admin Panel)
+    if (item.id === 'admin' && effectiveRole === 'super_admin') return false;
+    if (item.moduleKey && modules[item.moduleKey] === false) return false;
     return true;
   });
 
@@ -91,8 +105,8 @@ export const AppShell: React.FC<AppShellProps> = ({
             <div className="font-display text-sm font-bold text-white tracking-tight truncate">
               FuelVision 360
             </div>
-            <div className="text-xs text-slate-400 truncate">
-              {station?.name || 'Station Not Initialized'}
+            <div className="text-[11px] font-semibold text-amber-300 truncate">
+              {station?.name || 'DURAI ENERGY FUELS'}
             </div>
           </div>
         </div>
@@ -132,9 +146,10 @@ export const AppShell: React.FC<AppShellProps> = ({
       <div className="p-4 border-t border-slate-800 space-y-3">
         <div className="px-1">
           <div className="text-sm font-medium text-white truncate">{userProfile.displayName}</div>
-          <div className="text-xs text-slate-400 truncate">
-            {isSuperAdmin ? 'Super Admin' : 'Operator'} · {userProfile.email}
+          <div className="text-xs text-amber-300 font-medium truncate">
+            {ROLE_LABELS[effectiveRole]}
           </div>
+          <div className="text-[11px] text-slate-400 truncate">{userProfile.email}</div>
         </div>
         <button
           type="button"
@@ -149,15 +164,15 @@ export const AppShell: React.FC<AppShellProps> = ({
   );
 
   return (
-    <div className="min-h-screen bg-slate-50 flex">
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex">
       {/* Desktop Left Sidebar */}
-      <aside className="hidden lg:block w-64 shrink-0 border-r border-slate-800 sticky top-0 h-screen">
+      <aside className="hidden lg:block w-64 shrink-0 border-r border-slate-800 sticky top-0 h-screen no-print">
         {sidebarContent}
       </aside>
 
       {/* Mobile Drawer */}
       {mobileMenuOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden flex">
+        <div className="fixed inset-0 z-50 lg:hidden flex no-print">
           <div className="w-72 max-w-[85vw] h-full shadow-xl">{sidebarContent}</div>
           <button
             type="button"
@@ -170,7 +185,7 @@ export const AppShell: React.FC<AppShellProps> = ({
 
       {/* Main Column */}
       <div className="flex-1 min-w-0 flex flex-col">
-        <header className="sticky top-0 z-30 bg-white border-b border-slate-200 px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+        <header className="sticky top-0 z-30 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6 h-16 flex items-center justify-between gap-4 no-print">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -187,8 +202,8 @@ export const AppShell: React.FC<AppShellProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
-            {activeScreen !== 'reports' && activeScreen !== 'superAdmin' && (
+          <div className="flex items-center gap-2.5 shrink-0">
+            {activeScreen !== 'reports' && activeScreen !== 'superAdmin' && activeScreen !== 'admin' && (
               <div className="flex items-center gap-2">
                 <label
                   htmlFor="global-business-date"
@@ -217,6 +232,21 @@ export const AppShell: React.FC<AppShellProps> = ({
                 </span>
               </div>
             )}
+
+            <button
+              type="button"
+              onClick={toggleTheme}
+              aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
+              title={`Theme: ${theme === 'dark' ? 'Dark' : 'Light'} (Printing always uses white paper)`}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+            >
+              {theme === 'dark' ? (
+                <Sun className="w-3.5 h-3.5 text-amber-500" aria-hidden="true" />
+              ) : (
+                <Moon className="w-3.5 h-3.5 text-slate-700" aria-hidden="true" />
+              )}
+              <span className="hidden md:inline">{theme === 'dark' ? 'Light' : 'Dark'}</span>
+            </button>
 
             <button
               type="button"

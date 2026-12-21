@@ -2,13 +2,13 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Global default-deny safety net
+    // Global default-deny safety net: unknown collections and operations are denied
     match /{document=**} {
       allow read, write: if false;
     }
 
     // -------------------------------------------------------------------------
-    // Core Primitives
+    // Core Auth & Validation Primitives
     // -------------------------------------------------------------------------
     function isSignedIn() {
       return request.auth != null;
@@ -50,7 +50,7 @@ service cloud.firestore {
       return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
     }
 
-    function isBootstrappedAdmin() {
+    function isBootstrappedSuperAdmin() {
       return isVerified() && request.auth.token.email == 'kumar.selva.c@gmail.com';
     }
 
@@ -66,20 +66,37 @@ service cloud.firestore {
       return get(userDocPath()).data;
     }
 
+    function isValidRoleName(r) {
+      return r in ['shift_operator', 'operator', 'supervisor_manager', 'owner', 'admin', 'super_admin'];
+    }
+
+    // -------------------------------------------------------------------------
+    // Authoritative 5-Role Hierarchy (Flat O(1) Checks — Zero Nested Expansion)
+    // -------------------------------------------------------------------------
+    function activeUserRole() {
+      return hasUserDoc() && userDoc().active == true ? userDoc().role : '';
+    }
+
     function isSuperAdmin() {
-      return isBootstrappedAdmin() || (
-        hasUserDoc() &&
-        userDoc().active == true &&
-        userDoc().role == 'super_admin'
-      );
+      return isBootstrappedSuperAdmin() || activeUserRole() == 'super_admin';
+    }
+
+    function isAdminOrAbove() {
+      return isBootstrappedSuperAdmin() || activeUserRole() in ['super_admin', 'admin'];
+    }
+
+    function isOwnerOrAbove() {
+      return isBootstrappedSuperAdmin() || activeUserRole() in ['super_admin', 'admin', 'owner'];
+    }
+
+    function isSupervisorOrAbove() {
+      return isBootstrappedSuperAdmin() || activeUserRole() in ['super_admin', 'admin', 'owner', 'supervisor_manager'];
     }
 
     function isStaff() {
-      return isBootstrappedAdmin() || (
-        hasUserDoc() &&
-        userDoc().active == true &&
-        userDoc().role in ['super_admin', 'operator']
-      );
+      return isBootstrappedSuperAdmin() || activeUserRole() in [
+        'super_admin', 'admin', 'owner', 'supervisor_manager', 'shift_operator', 'operator'
+      ];
     }
 
     function staffStationId() {
@@ -87,17 +104,54 @@ service cloud.firestore {
     }
 
     function matchesStaffStation(sid) {
-      return isBootstrappedAdmin() ? sid == 'station-main' : sid == staffStationId();
+      return isBootstrappedSuperAdmin() ? sid == 'station-main' : sid == staffStationId();
     }
 
     // -------------------------------------------------------------------------
-    // Entity Validation Blueprints (Create & Update)
+    // Entity Validators
     // -------------------------------------------------------------------------
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'stationId', 'displayName', 'email', 'role', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'stationId', 'displayName', 'email', 'role', 'active', 'staffId', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId && data.uid.size() <= 128
+        && isValidStationId(data.stationId)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 150
+        && isValidRoleName(data.role)
+        && data.active is bool
+        && isOptString(data, 'staffId', 128)
+        && data.updatedAt == request.time;
+    }
+
+    function isValidStaffMember(data, staffId) {
+      return data.keys().hasAll([
+          'staffId', 'stationId', 'staffName', 'normalizedStaffName', 'role',
+          'phone', 'staffCode', 'isActive', 'recordVersion', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'staffId', 'stationId', 'staffName', 'normalizedStaffName', 'role',
+          'phone', 'staffCode', 'normalizedStaffCode', 'isActive', 'linkedUserUid',
+          'recordVersion', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy',
+          'deactivatedAt', 'deactivatedBy', 'history'
+        ])
+        && data.staffId == staffId
+        && isValidStationId(data.stationId)
+        && data.staffName is string && data.staffName.size() >= 1 && data.staffName.size() <= 100
+        && data.normalizedStaffName is string && data.normalizedStaffName.size() >= 1 && data.normalizedStaffName.size() <= 100
+        && data.role in ['shift_operator', 'supervisor_manager', 'owner', 'admin', 'super_admin']
+        && data.phone is string && data.phone.size() <= 40
+        && data.staffCode is string && data.staffCode.size() >= 1 && data.staffCode.size() <= 32
+        && data.isActive is bool
+        && data.recordVersion is int && data.recordVersion >= 1
+        && data.updatedAt == request.time
+        && data.updatedBy == request.auth.uid;
+    }
+
     function isValidStation(data) {
       return data.keys().hasAll(['stationId', 'name', 'updatedAt', 'updatedBy'])
         && data.keys().hasOnly([
           'stationId', 'name', 'address', 'phone', 'email',
-          'businessDetails', 'oilCompany', 'dealerCode', 'updatedAt', 'updatedBy'
+          'businessDetails', 'oilCompany', 'dealerCode', 'pettyCashFloatDefault', 'updatedAt', 'updatedBy'
         ])
         && isValidStationId(data.stationId)
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
@@ -107,34 +161,9 @@ service cloud.firestore {
         && isOptString(data, 'businessDetails', 300)
         && isOptString(data, 'oilCompany', 80)
         && isOptString(data, 'dealerCode', 64)
+        && (!('pettyCashFloatDefault' in data) || isNonNegNum(data.pettyCashFloatDefault))
         && data.updatedAt == request.time
-        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128;
-    }
-
-    function isValidUserProfile(data, userId) {
-      return data.keys().hasAll(['uid', 'stationId', 'displayName', 'email', 'role', 'active', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'stationId', 'displayName', 'email', 'role', 'active', 'createdAt', 'updatedAt'])
-        && data.uid is string && data.uid == userId && data.uid.size() <= 128
-        && isValidStationId(data.stationId)
-        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
-        && data.email is string && data.email.size() >= 3 && data.email.size() <= 150
-        && data.role in ['super_admin', 'operator']
-        && data.active is bool
-        && data.updatedAt == request.time;
-    }
-
-    function isValidModulesMap(m) {
-      return m is map
-        && m.keys().hasAll(['dashboard', 'retail', 'collections', 'cashDenominations', 'expenses', 'dailySummary', 'reports', 'lubricants'])
-        && m.keys().hasOnly(['dashboard', 'retail', 'collections', 'cashDenominations', 'expenses', 'dailySummary', 'reports', 'lubricants'])
-        && m.dashboard is bool
-        && m.retail is bool
-        && m.collections is bool
-        && m.cashDenominations is bool
-        && m.expenses is bool
-        && m.dailySummary is bool
-        && m.reports is bool
-        && m.lubricants is bool;
+        && data.updatedBy == request.auth.uid;
     }
 
     function isValidStationConfig(data) {
@@ -142,199 +171,36 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'stationId', 'modules', 'currency', 'currencySymbol', 'dateFormat',
           'reportFooterNote', 'allowOperatorEditDrafts', 'requireClosingRemarks',
-          'updatedAt', 'updatedBy'
+          'pettyCashFloatAmount', 'defaultMeterCapacity', 'configVersion', 'updatedAt', 'updatedBy'
         ])
         && isValidStationId(data.stationId)
-        && isValidModulesMap(data.modules)
+        && data.modules is map
         && data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 10
         && data.currencySymbol is string && data.currencySymbol.size() >= 1 && data.currencySymbol.size() <= 6
         && data.dateFormat is string && data.dateFormat.size() >= 1 && data.dateFormat.size() <= 20
         && isOptString(data, 'reportFooterNote', 250)
-        && (!('allowOperatorEditDrafts' in data) || data.allowOperatorEditDrafts is bool)
-        && (!('requireClosingRemarks' in data) || data.requireClosingRemarks is bool)
         && data.updatedAt == request.time
-        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128;
+        && data.updatedBy == request.auth.uid;
     }
 
-    function isValidFuelProduct(data) {
-      return data.keys().hasAll(['stationId', 'code', 'name', 'unit', 'currentRate', 'active', 'updatedAt', 'updatedBy'])
-        && data.keys().hasOnly(['stationId', 'code', 'name', 'unit', 'currentRate', 'active', 'updatedAt', 'updatedBy'])
-        && isValidStationId(data.stationId)
-        && data.code in ['MS', 'HSD']
-        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
-        && data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 20
-        && isNonNegNum(data.currentRate)
-        && data.active is bool
-        && data.updatedAt == request.time
-        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128;
-    }
-
-    function isValidFuelRateHistory(data) {
-      return data.keys().hasAll(['stationId', 'productId', 'productCode', 'rate', 'effectiveDate', 'createdAt', 'createdBy'])
-        && data.keys().hasOnly(['stationId', 'productId', 'productCode', 'rate', 'effectiveDate', 'remarks', 'createdAt', 'createdBy'])
-        && isValidStationId(data.stationId)
-        && isValidId(data.productId)
-        && data.productCode in ['MS', 'HSD']
-        && isNonNegNum(data.rate)
-        && isValidDate(data.effectiveDate)
-        && isOptString(data, 'remarks', 200)
-        && data.createdAt == request.time
-        && data.createdBy is string && data.createdBy == request.auth.uid && data.createdBy.size() <= 128;
-    }
-
-    function isValidDispenser(data) {
-      return data.keys().hasAll(['stationId', 'code', 'name', 'active', 'updatedAt', 'updatedBy'])
-        && data.keys().hasOnly(['stationId', 'code', 'name', 'active', 'updatedAt', 'updatedBy'])
-        && isValidStationId(data.stationId)
-        && data.code is string && data.code.size() >= 1 && data.code.size() <= 32
-        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
-        && data.active is bool
-        && data.updatedAt == request.time
-        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128;
-    }
-
-    function isValidNozzle(data) {
-      return data.keys().hasAll(['stationId', 'dispenserId', 'dispenserName', 'nozzleNumber', 'productCode', 'active', 'updatedAt', 'updatedBy'])
-        && data.keys().hasOnly(['stationId', 'dispenserId', 'dispenserName', 'nozzleNumber', 'productCode', 'active', 'updatedAt', 'updatedBy'])
-        && isValidStationId(data.stationId)
-        && isValidId(data.dispenserId)
-        && data.dispenserName is string && data.dispenserName.size() >= 1 && data.dispenserName.size() <= 80
-        && data.nozzleNumber is string && data.nozzleNumber.size() >= 1 && data.nozzleNumber.size() <= 32
-        && data.productCode in ['MS', 'HSD']
-        && data.active is bool
-        && data.updatedAt == request.time
-        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128;
-    }
-
-    function isValidShift(data) {
-      return data.keys().hasAll(['stationId', 'name', 'startTime', 'endTime', 'active', 'updatedAt', 'updatedBy'])
-        && data.keys().hasOnly(['stationId', 'name', 'startTime', 'endTime', 'active', 'updatedAt', 'updatedBy'])
-        && isValidStationId(data.stationId)
-        && data.name is string && data.name.size() >= 1 && data.name.size() <= 60
-        && data.startTime is string && data.startTime.size() >= 1 && data.startTime.size() <= 10
-        && data.endTime is string && data.endTime.size() >= 1 && data.endTime.size() <= 10
-        && data.active is bool
-        && data.updatedAt == request.time
-        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128;
-    }
-
-    function isValidPaymentMode(data) {
-      return data.keys().hasAll(['stationId', 'name', 'category', 'requiresReference', 'trackBankSettlement', 'active', 'updatedAt', 'updatedBy'])
-        && data.keys().hasOnly(['stationId', 'name', 'category', 'requiresReference', 'trackBankSettlement', 'active', 'updatedAt', 'updatedBy'])
-        && isValidStationId(data.stationId)
-        && data.name is string && data.name.size() >= 1 && data.name.size() <= 60
-        && data.category in ['cash', 'digital', 'credit']
-        && data.requiresReference is bool
-        && data.trackBankSettlement is bool
-        && data.active is bool
-        && data.updatedAt == request.time
-        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128;
-    }
-
-    function isValidExpenseCategory(data) {
-      return data.keys().hasAll(['stationId', 'name', 'active', 'updatedAt', 'updatedBy'])
-        && data.keys().hasOnly(['stationId', 'name', 'description', 'active', 'updatedAt', 'updatedBy'])
-        && isValidStationId(data.stationId)
-        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
-        && isOptString(data, 'description', 200)
-        && data.active is bool
-        && data.updatedAt == request.time
-        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128;
-    }
-
-    function isValidRetailTransaction(data) {
+    function isValidReportConfig(data) {
       return data.keys().hasAll([
-          'stationId', 'businessDate', 'shiftId', 'shiftName', 'operatorName', 'status',
-          'totalMsLitres', 'totalMsAmount', 'totalHsdLitres', 'totalHsdAmount',
-          'totalLitres', 'totalAmount', 'readingCount',
-          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
-        ])
-        && data.keys().hasOnly([
-          'stationId', 'businessDate', 'shiftId', 'shiftName', 'operatorName', 'status',
-          'totalMsLitres', 'totalMsAmount', 'totalHsdLitres', 'totalHsdAmount',
-          'totalLitres', 'totalAmount', 'readingCount', 'remarks',
-          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+          'reportId', 'stationId', 'reportName', 'category', 'enabled', 'visible',
+          'allowedRoles', 'defaultExportFormat', 'availableExportFormats',
+          'requiredApprovalState', 'configVersion', 'updatedBy', 'updatedAt'
         ])
         && isValidStationId(data.stationId)
-        && isValidDate(data.businessDate)
-        && isValidId(data.shiftId)
-        && data.shiftName is string && data.shiftName.size() >= 1 && data.shiftName.size() <= 80
-        && data.operatorName is string && data.operatorName.size() <= 100
-        && data.status in ['draft', 'submitted', 'approved']
-        && isNonNegNum(data.totalMsLitres)
-        && isNonNegNum(data.totalMsAmount)
-        && isNonNegNum(data.totalHsdLitres)
-        && isNonNegNum(data.totalHsdAmount)
-        && isNonNegNum(data.totalLitres)
-        && isNonNegNum(data.totalAmount)
-        && isNonNegNum(data.readingCount)
-        && isOptString(data, 'remarks', 300)
-        && data.createdBy is string && data.createdBy.size() <= 128
-        && data.updatedAt == request.time
-        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128;
-    }
-
-    function isValidRetailNozzleReading(data) {
-      return data.keys().hasAll([
-          'stationId', 'transactionId', 'businessDate', 'shiftId', 'dispenserId', 'dispenserName',
-          'nozzleId', 'nozzleNumber', 'productCode', 'openingReading', 'closingReading', 'testingQty',
-          'netLitres', 'sellingRate', 'salesAmount', 'status',
-          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
-        ])
-        && data.keys().hasOnly([
-          'stationId', 'transactionId', 'businessDate', 'shiftId', 'dispenserId', 'dispenserName',
-          'nozzleId', 'nozzleNumber', 'productCode', 'openingReading', 'closingReading', 'testingQty',
-          'netLitres', 'sellingRate', 'salesAmount', 'status',
-          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
-        ])
-        && isValidStationId(data.stationId)
-        && isValidId(data.transactionId)
-        && isValidDate(data.businessDate)
-        && isValidId(data.shiftId)
-        && isValidId(data.dispenserId)
-        && data.dispenserName is string && data.dispenserName.size() >= 1 && data.dispenserName.size() <= 80
-        && isValidId(data.nozzleId)
-        && data.nozzleNumber is string && data.nozzleNumber.size() >= 1 && data.nozzleNumber.size() <= 32
-        && data.productCode in ['MS', 'HSD']
-        && isNonNegNum(data.openingReading)
-        && isNonNegNum(data.closingReading)
-        && data.closingReading >= data.openingReading
-        && isNonNegNum(data.testingQty)
-        && data.testingQty <= (data.closingReading - data.openingReading)
-        && isNonNegNum(data.netLitres)
-        && isNonNegNum(data.sellingRate)
-        && isNonNegNum(data.salesAmount)
-        && data.status in ['draft', 'submitted', 'approved']
-        && data.createdBy is string && data.createdBy.size() <= 128
-        && data.updatedAt == request.time
-        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128;
-    }
-
-    function isValidCollectionEntry(data) {
-      return data.keys().hasAll([
-          'stationId', 'businessDate', 'paymentModeId', 'paymentModeName', 'modeCategory',
-          'amount', 'settlementStatus', 'status',
-          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
-        ])
-        && data.keys().hasOnly([
-          'stationId', 'businessDate', 'paymentModeId', 'paymentModeName', 'modeCategory',
-          'amount', 'referenceNumber', 'settlementStatus', 'bankSettlementRef', 'remarks', 'status',
-          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
-        ])
-        && isValidStationId(data.stationId)
-        && isValidDate(data.businessDate)
-        && isValidId(data.paymentModeId)
-        && data.paymentModeName is string && data.paymentModeName.size() >= 1 && data.paymentModeName.size() <= 60
-        && data.modeCategory in ['cash', 'digital', 'credit']
-        && isNonNegNum(data.amount)
-        && isOptString(data, 'referenceNumber', 100)
-        && data.settlementStatus in ['na', 'pending', 'settled']
-        && isOptString(data, 'bankSettlementRef', 100)
-        && isOptString(data, 'remarks', 300)
-        && data.status in ['active', 'locked']
-        && data.createdBy is string && data.createdBy.size() <= 128
-        && data.updatedAt == request.time
-        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128;
+        && data.reportId is string && data.reportId.size() >= 1 && data.reportId.size() <= 64
+        && data.reportName is string && data.reportName.size() >= 1 && data.reportName.size() <= 120
+        && data.enabled is bool
+        && data.visible is bool
+        && data.allowedRoles is list
+        && data.availableExportFormats is list
+        && data.defaultExportFormat in ['excel', 'pdf', 'csv', 'print']
+        && data.requiredApprovalState in ['none', 'submitted_allowed', 'approved_required', 'closed_day_required', 'verified_day_required']
+        && data.configVersion is int && data.configVersion >= 1
+        && data.updatedBy == request.auth.uid
+        && data.updatedAt == request.time;
     }
 
     function isValidDenomCounts(c) {
@@ -352,121 +218,36 @@ service cloud.firestore {
         && c.d1 is int && c.d1 >= 0;
     }
 
-    function isValidCashDenomination(data) {
-      return data.keys().hasAll([
-          'stationId', 'businessDate', 'counts', 'physicalCashTotal', 'expectedCashSnapshot',
-          'differenceSnapshot', 'status', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
-        ])
-        && data.keys().hasOnly([
-          'stationId', 'businessDate', 'counts', 'physicalCashTotal', 'expectedCashSnapshot',
-          'differenceSnapshot', 'remarks', 'status', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
-        ])
-        && isValidStationId(data.stationId)
-        && isValidDate(data.businessDate)
-        && isValidDenomCounts(data.counts)
-        && isNonNegNum(data.physicalCashTotal)
-        && isAnyNum(data.expectedCashSnapshot)
-        && isAnyNum(data.differenceSnapshot)
-        && isOptString(data, 'remarks', 300)
-        && data.status in ['draft', 'submitted']
-        && data.createdBy is string && data.createdBy.size() <= 128
-        && data.updatedAt == request.time
-        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128;
-    }
-
-    function isValidExpenseEntry(data) {
-      return data.keys().hasAll([
-          'stationId', 'businessDate', 'categoryId', 'categoryName', 'description', 'amount',
-          'paymentModeId', 'paymentModeName', 'modeCategory', 'status',
-          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
-        ])
-        && data.keys().hasOnly([
-          'stationId', 'businessDate', 'categoryId', 'categoryName', 'description', 'amount',
-          'paymentModeId', 'paymentModeName', 'modeCategory', 'vendorName', 'billNumber', 'remarks', 'status',
-          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
-        ])
-        && isValidStationId(data.stationId)
-        && isValidDate(data.businessDate)
-        && isValidId(data.categoryId)
-        && data.categoryName is string && data.categoryName.size() >= 1 && data.categoryName.size() <= 80
-        && data.description is string && data.description.size() >= 1 && data.description.size() <= 200
-        && isNonNegNum(data.amount)
-        && isValidId(data.paymentModeId)
-        && data.paymentModeName is string && data.paymentModeName.size() >= 1 && data.paymentModeName.size() <= 60
-        && data.modeCategory in ['cash', 'digital', 'credit']
-        && isOptString(data, 'vendorName', 120)
-        && isOptString(data, 'billNumber', 80)
-        && isOptString(data, 'remarks', 300)
-        && data.status in ['active', 'locked']
-        && data.createdBy is string && data.createdBy.size() <= 128
-        && data.updatedAt == request.time
-        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128;
-    }
-
-    function isValidDailyClosing(data) {
-      return data.keys().hasAll([
-          'stationId', 'businessDate', 'status', 'msLitres', 'msAmount', 'hsdLitres', 'hsdAmount',
-          'totalFuelSales', 'cashCollections', 'digitalCollections', 'creditSales', 'totalCollections',
-          'totalExpenses', 'expectedCash', 'actualCash', 'cashDifference',
-          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
-        ])
-        && data.keys().hasOnly([
-          'stationId', 'businessDate', 'status', 'msLitres', 'msAmount', 'hsdLitres', 'hsdAmount',
-          'totalFuelSales', 'cashCollections', 'digitalCollections', 'creditSales', 'totalCollections',
-          'totalExpenses', 'expectedCash', 'actualCash', 'cashDifference', 'remarks',
-          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
-        ])
-        && isValidStationId(data.stationId)
-        && isValidDate(data.businessDate)
-        && data.status in ['open', 'closed', 'verified']
-        && isNonNegNum(data.msLitres)
-        && isNonNegNum(data.msAmount)
-        && isNonNegNum(data.hsdLitres)
-        && isNonNegNum(data.hsdAmount)
-        && isNonNegNum(data.totalFuelSales)
-        && isNonNegNum(data.cashCollections)
-        && isNonNegNum(data.digitalCollections)
-        && isNonNegNum(data.creditSales)
-        && isNonNegNum(data.totalCollections)
-        && isNonNegNum(data.totalExpenses)
-        && isAnyNum(data.expectedCash)
-        && isNonNegNum(data.actualCash)
-        && isAnyNum(data.cashDifference)
-        && isOptString(data, 'remarks', 400)
-        && data.createdBy is string && data.createdBy.size() <= 128
-        && data.updatedAt == request.time
-        && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128;
-    }
-
     function isValidAuditLog(data) {
       return data.keys().hasAll(['stationId', 'action', 'entityType', 'entityId', 'summary', 'actorUid', 'actorName', 'createdAt'])
-        && data.keys().hasOnly(['stationId', 'action', 'entityType', 'entityId', 'businessDate', 'summary', 'actorUid', 'actorName', 'createdAt'])
         && isValidStationId(data.stationId)
         && data.action is string && data.action.size() >= 1 && data.action.size() <= 60
         && data.entityType is string && data.entityType.size() >= 1 && data.entityType.size() <= 60
         && data.entityId is string && data.entityId.size() >= 1 && data.entityId.size() <= 128
         && isOptString(data, 'businessDate', 10)
         && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 300
-        && data.actorUid is string && data.actorUid == request.auth.uid && data.actorUid.size() <= 128
+        && data.actorUid == request.auth.uid
         && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 100
         && data.createdAt == request.time;
     }
 
     // -------------------------------------------------------------------------
-    // Collection Rules
+    // 1. Users (PII isolated; strict privilege-escalation protection)
     // -------------------------------------------------------------------------
-
-    // 1. Users (PII isolated to self or Super Admin)
     match /users/{userId} {
-      allow get: if isVerified() && isValidId(userId) && (request.auth.uid == userId || isSuperAdmin());
-      allow list: if isSuperAdmin() && existing().stationId == 'station-main';
+      allow get: if isVerified() && isValidId(userId) && (
+        request.auth.uid == userId ||
+        (isAdminOrAbove() && (resource == null || matchesStaffStation(existing().stationId)))
+      );
+      allow list: if isAdminOrAbove() && matchesStaffStation(existing().stationId);
       allow create: if isVerified()
         && isValidId(userId)
         && isValidUserProfile(incoming(), userId)
         && incoming().createdAt == request.time
         && (
           isSuperAdmin() ||
-          (request.auth.uid == userId && incoming().role == 'operator' && incoming().active == true && incoming().stationId == 'station-main')
+          (isAdminOrAbove() && matchesStaffStation(incoming().stationId) && incoming().role != 'super_admin') ||
+          (request.auth.uid == userId && incoming().role in ['shift_operator', 'operator'] && incoming().active == true && incoming().stationId == 'station-main')
         );
       allow update: if isVerified()
         && isValidId(userId)
@@ -474,336 +255,678 @@ service cloud.firestore {
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
         && (
-          (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'role', 'active', 'stationId', 'updatedAt'])) ||
+          (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'role', 'active', 'stationId', 'staffId', 'updatedAt'])) ||
+          (isAdminOrAbove() && matchesStaffStation(existing().stationId) && existing().role != 'super_admin' && incoming().role != 'super_admin' && incoming().stationId == existing().stationId && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'active', 'staffId', 'updatedAt'])) ||
           (request.auth.uid == userId && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
         );
       allow delete: if isSuperAdmin() && isValidId(userId) && userId != request.auth.uid;
     }
 
-    // 2. Station Master (Super Admin writes, Staff reads)
+    // -------------------------------------------------------------------------
+    // 2. Shared Staff Collection (Admin & Super Admin; Admin cannot touch Super Admin role)
+    // -------------------------------------------------------------------------
+    match /staff/{staffId} {
+      allow get: if isStaff() && isValidId(staffId) && (resource == null || matchesStaffStation(existing().stationId));
+      allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      allow create: if isAdminOrAbove()
+        && isValidId(staffId)
+        && isValidStaffMember(incoming(), staffId)
+        && matchesStaffStation(incoming().stationId)
+        && incoming().createdAt == request.time
+        && incoming().createdBy == request.auth.uid
+        && (isSuperAdmin() || incoming().role != 'super_admin');
+      allow update: if isAdminOrAbove()
+        && isValidId(staffId)
+        && isValidStaffMember(incoming(), staffId)
+        && incoming().stationId == existing().stationId
+        && incoming().staffId == existing().staffId
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdBy == existing().createdBy
+        && matchesStaffStation(existing().stationId)
+        && (isSuperAdmin() || (existing().role != 'super_admin' && incoming().role != 'super_admin'));
+      // Never permanently delete staff referenced by historical transactions — deactivate instead
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Station Master & Config (Admin allowed General Settings; H. Modules SUPER ADMIN ONLY)
+    // -------------------------------------------------------------------------
     match /stations/{stationId} {
       allow get: if isStaff() && isValidId(stationId) && matchesStaffStation(stationId);
       allow list: if isStaff() && matchesStaffStation(existing().stationId);
       allow create: if isSuperAdmin() && isValidId(stationId) && incoming().stationId == stationId && isValidStation(incoming());
-      allow update: if isSuperAdmin()
+      allow update: if isAdminOrAbove()
         && isValidId(stationId)
+        && matchesStaffStation(stationId)
         && isValidStation(incoming())
-        && incoming().stationId == existing().stationId
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'name', 'address', 'phone', 'email', 'businessDetails', 'oilCompany', 'dealerCode', 'updatedAt', 'updatedBy'
-        ]);
+        && incoming().stationId == existing().stationId;
       allow delete: if false;
     }
 
-    // 3. Station Config (Modules & General Settings — Super Admin writes, Staff reads)
     match /stationConfig/{stationId} {
       allow get: if isStaff() && isValidId(stationId) && matchesStaffStation(stationId);
       allow list: if isStaff() && matchesStaffStation(existing().stationId);
       allow create: if isSuperAdmin() && isValidId(stationId) && incoming().stationId == stationId && isValidStationConfig(incoming());
-      allow update: if isSuperAdmin()
-        && isValidId(stationId)
+      allow update: if isValidId(stationId)
+        && matchesStaffStation(stationId)
         && isValidStationConfig(incoming())
         && incoming().stationId == existing().stationId
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'modules', 'currency', 'currencySymbol', 'dateFormat',
-          'reportFooterNote', 'allowOperatorEditDrafts', 'requireClosingRemarks',
-          'updatedAt', 'updatedBy'
-        ]);
+        && (
+          isSuperAdmin() ||
+          // Admin may edit General Settings ONLY — explicitly blocked from modifying `modules` (H. Modules)
+          (isAdminOrAbove() && !incoming().diff(existing()).affectedKeys().hasAny(['modules']) && incoming().modules == existing().modules)
+        );
       allow delete: if false;
     }
 
-    // 4. Fuel Products (Super Admin writes, Staff reads)
+    // -------------------------------------------------------------------------
+    // 4. Report Configuration (16 Reports — Admin & Super Admin)
+    // -------------------------------------------------------------------------
+    match /reportConfigurations/{configId} {
+      allow get: if isStaff() && isValidId(configId) && (resource == null || matchesStaffStation(existing().stationId));
+      allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      allow create: if isAdminOrAbove()
+        && isValidId(configId)
+        && isValidReportConfig(incoming())
+        && matchesStaffStation(incoming().stationId);
+      allow update: if isAdminOrAbove()
+        && isValidId(configId)
+        && isValidReportConfig(incoming())
+        && matchesStaffStation(existing().stationId)
+        && incoming().stationId == existing().stationId
+        && incoming().reportId == existing().reportId
+        && incoming().reportName == existing().reportName
+        && incoming().configVersion == existing().configVersion + 1;
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Master Catalogs (Admin & Super Admin write; Staff read; No physical delete)
+    // -------------------------------------------------------------------------
     match /fuelProducts/{productId} {
       allow get: if isStaff() && isValidId(productId) && (resource == null || matchesStaffStation(existing().stationId));
       allow list: if isStaff() && matchesStaffStation(existing().stationId);
-      allow create: if isSuperAdmin() && isValidId(productId) && isValidFuelProduct(incoming()) && matchesStaffStation(incoming().stationId);
-      allow update: if isSuperAdmin()
+      allow create, update: if isAdminOrAbove()
         && isValidId(productId)
-        && isValidFuelProduct(incoming())
-        && incoming().stationId == existing().stationId
-        && incoming().code == existing().code
-        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'unit', 'currentRate', 'active', 'updatedAt', 'updatedBy']);
+        && isValidStationId(incoming().stationId)
+        && matchesStaffStation(incoming().stationId)
+        && incoming().code in ['MS', 'HSD']
+        && isNonNegNum(incoming().currentRate)
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid;
       allow delete: if false;
     }
 
-    // 5. Fuel Rate History (Append-only by Super Admin, Staff reads)
     match /fuelRateHistory/{rateId} {
       allow get: if isStaff() && isValidId(rateId) && (resource == null || matchesStaffStation(existing().stationId));
       allow list: if isStaff() && matchesStaffStation(existing().stationId);
-      allow create: if isSuperAdmin()
+      allow create: if isAdminOrAbove()
         && isValidId(rateId)
-        && isValidFuelRateHistory(incoming())
+        && isValidStationId(incoming().stationId)
         && matchesStaffStation(incoming().stationId)
-        && existsAfter(/databases/$(database)/documents/fuelProducts/$(incoming().productId));
+        && incoming().productCode in ['MS', 'HSD']
+        && isNonNegNum(incoming().rate)
+        && isValidDate(incoming().effectiveDate)
+        && incoming().createdAt == request.time
+        && incoming().createdBy == request.auth.uid;
       allow update, delete: if false;
     }
 
-    // 6. Dispensers (Super Admin writes, Staff reads)
     match /dispensers/{dispenserId} {
       allow get: if isStaff() && isValidId(dispenserId) && (resource == null || matchesStaffStation(existing().stationId));
       allow list: if isStaff() && matchesStaffStation(existing().stationId);
-      allow create: if isSuperAdmin() && isValidId(dispenserId) && isValidDispenser(incoming()) && matchesStaffStation(incoming().stationId);
-      allow update: if isSuperAdmin()
+      allow create, update: if isAdminOrAbove()
         && isValidId(dispenserId)
-        && isValidDispenser(incoming())
-        && incoming().stationId == existing().stationId
-        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'active', 'updatedAt', 'updatedBy']);
+        && matchesStaffStation(incoming().stationId)
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid;
       allow delete: if false;
     }
 
-    // 7. Nozzles (Super Admin writes, Staff reads)
     match /nozzles/{nozzleId} {
       allow get: if isStaff() && isValidId(nozzleId) && (resource == null || matchesStaffStation(existing().stationId));
       allow list: if isStaff() && matchesStaffStation(existing().stationId);
-      allow create: if isSuperAdmin()
+      allow create, update: if isAdminOrAbove()
         && isValidId(nozzleId)
-        && isValidNozzle(incoming())
         && matchesStaffStation(incoming().stationId)
-        && existsAfter(/databases/$(database)/documents/dispensers/$(incoming().dispenserId));
-      allow update: if isSuperAdmin()
-        && isValidId(nozzleId)
-        && isValidNozzle(incoming())
-        && incoming().stationId == existing().stationId
-        && incoming().diff(existing()).affectedKeys().hasOnly(['dispenserId', 'dispenserName', 'nozzleNumber', 'productCode', 'active', 'updatedAt', 'updatedBy']);
+        && incoming().productCode in ['MS', 'HSD']
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid;
       allow delete: if false;
     }
 
-    // 8. Shifts (Super Admin writes, Staff reads)
+    match /tanks/{tankId} {
+      allow get: if isStaff() && isValidId(tankId) && (resource == null || matchesStaffStation(existing().stationId));
+      allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      allow create, update: if isAdminOrAbove()
+        && isValidId(tankId)
+        && matchesStaffStation(incoming().stationId)
+        && incoming().productCode in ['MS', 'HSD']
+        && isNonNegNum(incoming().capacityLitres) && incoming().capacityLitres > 0
+        && isNonNegNum(incoming().openingBookStock)
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid;
+      allow delete: if false;
+    }
+
     match /shifts/{shiftId} {
       allow get: if isStaff() && isValidId(shiftId) && (resource == null || matchesStaffStation(existing().stationId));
       allow list: if isStaff() && matchesStaffStation(existing().stationId);
-      allow create: if isSuperAdmin() && isValidId(shiftId) && isValidShift(incoming()) && matchesStaffStation(incoming().stationId);
-      allow update: if isSuperAdmin()
+      allow create, update: if isAdminOrAbove()
         && isValidId(shiftId)
-        && isValidShift(incoming())
-        && incoming().stationId == existing().stationId
-        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'startTime', 'endTime', 'active', 'updatedAt', 'updatedBy']);
+        && matchesStaffStation(incoming().stationId)
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid;
       allow delete: if false;
     }
 
-    // 9. Payment Modes (Super Admin writes, Staff reads)
     match /paymentModes/{modeId} {
       allow get: if isStaff() && isValidId(modeId) && (resource == null || matchesStaffStation(existing().stationId));
       allow list: if isStaff() && matchesStaffStation(existing().stationId);
-      allow create: if isSuperAdmin() && isValidId(modeId) && isValidPaymentMode(incoming()) && matchesStaffStation(incoming().stationId);
-      allow update: if isSuperAdmin()
+      allow create, update: if isAdminOrAbove()
         && isValidId(modeId)
-        && isValidPaymentMode(incoming())
-        && incoming().stationId == existing().stationId
-        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'category', 'requiresReference', 'trackBankSettlement', 'active', 'updatedAt', 'updatedBy']);
+        && matchesStaffStation(incoming().stationId)
+        && incoming().category in ['cash', 'digital', 'credit']
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid;
       allow delete: if false;
     }
 
-    // 10. Expense Categories (Super Admin writes, Staff reads)
     match /expenseCategories/{categoryId} {
       allow get: if isStaff() && isValidId(categoryId) && (resource == null || matchesStaffStation(existing().stationId));
       allow list: if isStaff() && matchesStaffStation(existing().stationId);
-      allow create: if isSuperAdmin() && isValidId(categoryId) && isValidExpenseCategory(incoming()) && matchesStaffStation(incoming().stationId);
-      allow update: if isSuperAdmin()
+      allow create, update: if isAdminOrAbove()
         && isValidId(categoryId)
-        && isValidExpenseCategory(incoming())
-        && incoming().stationId == existing().stationId
-        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'active', 'updatedAt', 'updatedBy']);
+        && matchesStaffStation(incoming().stationId)
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid;
       allow delete: if false;
     }
 
-    // 11. Retail Transactions (Staff draft/submit; submitted/approved locked to Super Admin)
+    match /lubricantProducts/{productId} {
+      allow get: if isStaff() && isValidId(productId) && (resource == null || matchesStaffStation(existing().stationId));
+      allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      allow create, update: if isAdminOrAbove()
+        && isValidId(productId)
+        && matchesStaffStation(incoming().stationId)
+        && isNonNegNum(incoming().mrp)
+        && isNonNegNum(incoming().openingStock)
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid;
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Retail Transactions & Nozzle Readings — Hard Lock State Machine
+    //    DRAFT -> SUBMITTED -> APPROVED (Hard-Locked)
+    // -------------------------------------------------------------------------
     match /retailTransactions/{txId} {
       allow get: if isStaff() && isValidId(txId) && (resource == null || matchesStaffStation(existing().stationId));
       allow list: if isStaff() && matchesStaffStation(existing().stationId);
       allow create: if isStaff()
         && isValidId(txId)
-        && isValidRetailTransaction(incoming())
+        && isValidDate(incoming().businessDate)
         && matchesStaffStation(incoming().stationId)
         && incoming().createdBy == request.auth.uid
+        && incoming().updatedBy == request.auth.uid
         && incoming().createdAt == request.time
-        && (isSuperAdmin() || incoming().status in ['draft', 'submitted']);
+        && incoming().updatedAt == request.time
+        && isNonNegNum(incoming().totalLitres)
+        && isNonNegNum(incoming().totalAmount)
+        // New shifts cannot start as APPROVED or locked
+        && incoming().status in ['draft', 'submitted']
+        && (!('locked' in incoming()) || incoming().locked == false);
       allow update: if isStaff()
         && isValidId(txId)
-        && isValidRetailTransaction(incoming())
+        && matchesStaffStation(existing().stationId)
         && incoming().stationId == existing().stationId
+        && incoming().businessDate == existing().businessDate
         && incoming().createdAt == existing().createdAt
         && incoming().createdBy == existing().createdBy
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && isNonNegNum(incoming().totalLitres)
+        && isNonNegNum(incoming().totalAmount)
         && (
-          (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
-            'shiftId', 'shiftName', 'operatorName', 'status',
-            'totalMsLitres', 'totalMsAmount', 'totalHsdLitres', 'totalHsdAmount',
-            'totalLitres', 'totalAmount', 'readingCount', 'remarks', 'updatedAt', 'updatedBy'
-          ])) ||
-          (existing().status == 'draft' && incoming().status in ['draft', 'submitted'] && incoming().diff(existing()).affectedKeys().hasOnly([
-            'shiftId', 'shiftName', 'operatorName', 'status',
-            'totalMsLitres', 'totalMsAmount', 'totalHsdLitres', 'totalHsdAmount',
-            'totalLitres', 'totalAmount', 'readingCount', 'remarks', 'updatedAt', 'updatedBy'
-          ]))
+          // DRAFT -> DRAFT or SUBMITTED (any active staff)
+          (existing().status == 'draft' && existing().get('locked', false) == false && incoming().status in ['draft', 'submitted'] && incoming().get('locked', false) == false) ||
+          // SUBMITTED -> APPROVED (Supervisor/Owner/Admin/SuperAdmin only; non-self-approve for supervisor)
+          (existing().status == 'submitted' && existing().get('locked', false) == false && incoming().status == 'approved' && incoming().get('locked', true) == true && isSupervisorOrAbove() && (isOwnerOrAbove() || existing().createdBy != request.auth.uid)) ||
+          // SUBMITTED -> DRAFT return for correction (Supervisor+ with reason)
+          (existing().status == 'submitted' && existing().get('locked', false) == false && incoming().status == 'draft' && incoming().get('locked', false) == false && isSupervisorOrAbove() && incoming().get('rejectedReason', '') is string && incoming().get('rejectedReason', '').size() >= 3) ||
+          // APPROVED/LOCKED -> DRAFT exceptional unlock (Owner or Super Admin ONLY; Admin excluded from silent overwrite)
+          ((existing().status == 'approved' || existing().get('locked', false) == true) && incoming().status == 'draft' && incoming().get('locked', false) == false && (isSuperAdmin() || (hasUserDoc() && userDoc().role == 'owner' && userDoc().active == true)) && incoming().unlockHistory is list && incoming().unlockHistory.size() > existing().get('unlockHistory', []).size())
         );
-      allow delete: if isValidId(txId) && matchesStaffStation(existing().stationId) && (
-        isSuperAdmin() || (isStaff() && existing().status == 'draft')
-      );
+      // Approved/Locked shifts can NEVER be deleted
+      allow delete: if isValidId(txId)
+        && matchesStaffStation(existing().stationId)
+        && existing().status == 'draft'
+        && existing().get('locked', false) == false
+        && isStaff();
     }
 
-    // 12. Retail Nozzle Readings (Staff draft/submit; submitted/approved locked to Super Admin)
     match /retailNozzleReadings/{readingId} {
       allow get: if isStaff() && isValidId(readingId) && (resource == null || matchesStaffStation(existing().stationId));
       allow list: if isStaff() && matchesStaffStation(existing().stationId);
       allow create: if isStaff()
         && isValidId(readingId)
-        && isValidRetailNozzleReading(incoming())
         && matchesStaffStation(incoming().stationId)
+        && isValidDate(incoming().businessDate)
+        && incoming().productCode in ['MS', 'HSD']
+        && isNonNegNum(incoming().openingReading)
+        && isNonNegNum(incoming().closingReading)
+        && (incoming().closingReading >= incoming().openingReading || incoming().get('isRollover', false) == true)
+        && isNonNegNum(incoming().testingQty)
+        && isNonNegNum(incoming().netLitres)
+        && isNonNegNum(incoming().sellingRate)
+        && isNonNegNum(incoming().salesAmount)
+        && incoming().status in ['draft', 'submitted']
+        && incoming().get('locked', false) == false
         && incoming().createdBy == request.auth.uid
+        && incoming().updatedBy == request.auth.uid
         && incoming().createdAt == request.time
-        && existsAfter(/databases/$(database)/documents/retailTransactions/$(incoming().transactionId))
-        && (isSuperAdmin() || incoming().status in ['draft', 'submitted']);
+        && incoming().updatedAt == request.time;
       allow update: if isStaff()
         && isValidId(readingId)
-        && isValidRetailNozzleReading(incoming())
+        && matchesStaffStation(existing().stationId)
         && incoming().stationId == existing().stationId
         && incoming().transactionId == existing().transactionId
         && incoming().createdAt == existing().createdAt
         && incoming().createdBy == existing().createdBy
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && isNonNegNum(incoming().netLitres)
+        && isNonNegNum(incoming().salesAmount)
+        && (incoming().closingReading >= incoming().openingReading || incoming().get('isRollover', false) == true)
         && (
-          (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
-            'openingReading', 'closingReading', 'testingQty', 'netLitres', 'sellingRate', 'salesAmount', 'status', 'updatedAt', 'updatedBy'
-          ])) ||
-          (existing().status == 'draft' && incoming().status in ['draft', 'submitted'] && incoming().diff(existing()).affectedKeys().hasOnly([
-            'openingReading', 'closingReading', 'testingQty', 'netLitres', 'sellingRate', 'salesAmount', 'status', 'updatedAt', 'updatedBy'
-          ]))
+          // Selling rate override restricted to Super Admin only when changing sellingRate
+          (incoming().sellingRate == existing().sellingRate || isSuperAdmin())
+        )
+        && (
+          (existing().status == 'draft' && existing().get('locked', false) == false && incoming().status in ['draft', 'submitted'] && incoming().get('locked', false) == false) ||
+          (existing().status == 'submitted' && existing().get('locked', false) == false && incoming().status == 'approved' && incoming().get('locked', true) == true && isSupervisorOrAbove()) ||
+          (existing().status == 'submitted' && existing().get('locked', false) == false && incoming().status == 'draft' && incoming().get('locked', false) == false && isSupervisorOrAbove()) ||
+          ((existing().status == 'approved' || existing().get('locked', false) == true) && incoming().status == 'draft' && incoming().get('locked', false) == false && (isSuperAdmin() || (hasUserDoc() && userDoc().role == 'owner' && userDoc().active == true)))
         );
-      allow delete: if isValidId(readingId) && matchesStaffStation(existing().stationId) && (
-        isSuperAdmin() || (isStaff() && existing().status == 'draft')
-      );
+      allow delete: if isValidId(readingId)
+        && matchesStaffStation(existing().stationId)
+        && existing().status == 'draft'
+        && existing().get('locked', false) == false
+        && isStaff();
     }
 
-    // 13. Collections (Staff active CRUD; locked restricted to Super Admin)
+    // -------------------------------------------------------------------------
+    // 7. Tanker Receipts, Tank Dips & Stock Adjustments
+    // -------------------------------------------------------------------------
+    match /tankerReceipts/{receiptId} {
+      allow get: if isStaff() && isValidId(receiptId) && (resource == null || matchesStaffStation(existing().stationId));
+      allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      allow create: if isStaff()
+        && isValidId(receiptId)
+        && matchesStaffStation(incoming().stationId)
+        && isValidDate(incoming().businessDate)
+        && isNonNegNum(incoming().quantityLitres) && incoming().quantityLitres > 0
+        && incoming().status in ['draft', 'submitted', 'pending_exception_review']
+        && incoming().get('locked', false) == false
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSupervisorOrAbove()
+        && isValidId(receiptId)
+        && matchesStaffStation(existing().stationId)
+        && existing().status != 'approved'
+        && existing().get('locked', false) == false
+        && incoming().stationId == existing().stationId
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdBy == existing().createdBy
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && (!existing().get('capacityExceeded', false) || isOwnerOrAbove());
+      allow delete: if false;
+    }
+
+    match /tankDips/{dipId} {
+      allow get: if isStaff() && isValidId(dipId) && (resource == null || matchesStaffStation(existing().stationId));
+      allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      allow create: if isStaff()
+        && isValidId(dipId)
+        && matchesStaffStation(incoming().stationId)
+        && isValidDate(incoming().businessDate)
+        && isNonNegNum(incoming().physicalDipLitres)
+        && incoming().status in ['draft', 'submitted']
+        && incoming().get('locked', false) == false
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isStaff()
+        && isValidId(dipId)
+        && matchesStaffStation(existing().stationId)
+        && existing().status != 'approved'
+        && existing().get('locked', false) == false
+        && incoming().stationId == existing().stationId
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdBy == existing().createdBy
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && (
+          (existing().status == 'draft' && incoming().status in ['draft', 'submitted']) ||
+          (existing().status == 'submitted' && incoming().status in ['draft', 'approved'] && isSupervisorOrAbove())
+        );
+      allow delete: if false;
+    }
+
+    match /stockAdjustments/{adjId} {
+      allow get: if isStaff() && isValidId(adjId) && (resource == null || matchesStaffStation(existing().stationId));
+      allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      allow create: if isOwnerOrAbove()
+        && isValidId(adjId)
+        && matchesStaffStation(incoming().stationId)
+        && isValidDate(incoming().businessDate)
+        && incoming().reason is string && incoming().reason.size() >= 5
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. Collections & Idempotent UTR Registry (Never Double-Settle / Never Delete Settled)
+    // -------------------------------------------------------------------------
     match /collections/{collectionId} {
       allow get: if isStaff() && isValidId(collectionId) && (resource == null || matchesStaffStation(existing().stationId));
       allow list: if isStaff() && matchesStaffStation(existing().stationId);
       allow create: if isStaff()
         && isValidId(collectionId)
-        && isValidCollectionEntry(incoming())
         && matchesStaffStation(incoming().stationId)
+        && isValidDate(incoming().businessDate)
+        && isNonNegNum(incoming().amount) && incoming().amount > 0
+        && incoming().modeCategory in ['cash', 'digital', 'credit']
         && incoming().createdBy == request.auth.uid
         && incoming().createdAt == request.time
-        && (isSuperAdmin() || incoming().status == 'active');
+        && incoming().updatedAt == request.time
+        && (
+          // Digital collections MUST start as PENDING on create (or reversal created by Owner+)
+          (incoming().status == 'active' && (incoming().modeCategory != 'digital' || incoming().settlementStatus == 'pending')) ||
+          (incoming().status == 'reversed' && incoming().reversalOfId is string && isOwnerOrAbove())
+        );
       allow update: if isStaff()
         && isValidId(collectionId)
-        && isValidCollectionEntry(incoming())
+        && matchesStaffStation(existing().stationId)
         && incoming().stationId == existing().stationId
         && incoming().createdAt == existing().createdAt
         && incoming().createdBy == existing().createdBy
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && existing().status != 'reversed'
         && (
-          (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
-            'paymentModeId', 'paymentModeName', 'modeCategory', 'amount',
-            'referenceNumber', 'settlementStatus', 'bankSettlementRef', 'remarks', 'status', 'updatedAt', 'updatedBy'
-          ])) ||
-          (existing().status == 'active' && incoming().status == 'active' && incoming().diff(existing()).affectedKeys().hasOnly([
-            'paymentModeId', 'paymentModeName', 'modeCategory', 'amount',
-            'referenceNumber', 'settlementStatus', 'bankSettlementRef', 'remarks', 'updatedAt', 'updatedBy'
-          ]))
+          // Unsettled active update
+          (existing().status == 'active' && existing().settlementStatus != 'settled' && incoming().settlementStatus in ['na', 'pending', 'submitted']) ||
+          // Settlement sign-off (Supervisor+)
+          (existing().settlementStatus in ['pending', 'submitted'] && incoming().settlementStatus == 'settled' && incoming().status == 'locked' && isSupervisorOrAbove()) ||
+          // Reversal of payment (Owner+)
+          (incoming().status == 'reversed' && incoming().settlementStatus == 'reversed' && isOwnerOrAbove())
         );
-      allow delete: if isValidId(collectionId) && matchesStaffStation(existing().stationId) && (
-        isSuperAdmin() || (isStaff() && existing().status == 'active')
-      );
+      allow delete: if isStaff()
+        && isValidId(collectionId)
+        && matchesStaffStation(existing().stationId)
+        && existing().status == 'active'
+        && existing().settlementStatus != 'settled'
+        && existing().get('locked', false) == false;
     }
 
-    // 14. Cash Denominations (Staff draft/submit; submitted locked to Super Admin)
+    match /utrRegistry/{utrId} {
+      allow get: if isStaff() && isValidId(utrId) && (resource == null || matchesStaffStation(existing().stationId));
+      allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      // Create-only: prevents duplicate UTR settlement atomically
+      allow create: if isStaff()
+        && isValidId(utrId)
+        && matchesStaffStation(incoming().stationId)
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. Credit Customers & Immutable Credit Ledger
+    // -------------------------------------------------------------------------
+    match /creditCustomers/{customerId} {
+      allow get: if isStaff() && isValidId(customerId) && (resource == null || matchesStaffStation(existing().stationId));
+      allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      allow create: if isStaff()
+        && isValidId(customerId)
+        && matchesStaffStation(incoming().stationId)
+        && incoming().customerId == customerId
+        && incoming().normalizedName is string && incoming().normalizedName.size() >= 1
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSupervisorOrAbove()
+        && isValidId(customerId)
+        && matchesStaffStation(existing().stationId)
+        && incoming().stationId == existing().stationId
+        && incoming().customerId == existing().customerId
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid;
+      allow delete: if false;
+    }
+
+    match /creditLedger/{entryId} {
+      allow get: if isStaff() && isValidId(entryId) && (resource == null || matchesStaffStation(existing().stationId));
+      allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      allow create: if isStaff()
+        && isValidId(entryId)
+        && matchesStaffStation(incoming().stationId)
+        && isValidDate(incoming().businessDate)
+        && isNonNegNum(incoming().amount) && incoming().amount > 0
+        && incoming().entryType in ['credit_sale', 'credit_collection', 'reversal', 'adjustment']
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (incoming().entryType != 'reversal' || isOwnerOrAbove());
+      // Only marking posted -> reversed by Owner+ is allowed; never overwrite amounts or delete
+      allow update: if isOwnerOrAbove()
+        && isValidId(entryId)
+        && matchesStaffStation(existing().stationId)
+        && existing().status == 'posted'
+        && incoming().status == 'reversed'
+        && incoming().amount == existing().amount
+        && incoming().customerId == existing().customerId
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid;
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. Cash Denominations (DRAFT -> SUBMITTED -> APPROVED)
+    // -------------------------------------------------------------------------
     match /cashDenominations/{denomDocId} {
       allow get: if isStaff() && isValidId(denomDocId) && (resource == null || matchesStaffStation(existing().stationId));
       allow list: if isStaff() && matchesStaffStation(existing().stationId);
       allow create: if isStaff()
         && isValidId(denomDocId)
-        && isValidCashDenomination(incoming())
         && matchesStaffStation(incoming().stationId)
+        && isValidDate(incoming().businessDate)
+        && isValidDenomCounts(incoming().counts)
+        && isNonNegNum(incoming().physicalCashTotal)
+        && incoming().status in ['draft', 'submitted']
+        && incoming().get('locked', false) == false
         && incoming().createdBy == request.auth.uid
-        && incoming().createdAt == request.time;
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
       allow update: if isStaff()
         && isValidId(denomDocId)
-        && isValidCashDenomination(incoming())
+        && matchesStaffStation(existing().stationId)
         && incoming().stationId == existing().stationId
         && incoming().businessDate == existing().businessDate
         && incoming().createdAt == existing().createdAt
         && incoming().createdBy == existing().createdBy
+        && isValidDenomCounts(incoming().counts)
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
         && (
-          (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
-            'counts', 'physicalCashTotal', 'expectedCashSnapshot', 'differenceSnapshot', 'remarks', 'status', 'updatedAt', 'updatedBy'
-          ])) ||
-          (existing().status == 'draft' && incoming().status in ['draft', 'submitted'] && incoming().diff(existing()).affectedKeys().hasOnly([
-            'counts', 'physicalCashTotal', 'expectedCashSnapshot', 'differenceSnapshot', 'remarks', 'status', 'updatedAt', 'updatedBy'
-          ]))
+          (existing().status == 'draft' && existing().get('locked', false) == false && incoming().status in ['draft', 'submitted']) ||
+          (existing().status == 'submitted' && existing().get('locked', false) == false && incoming().status == 'approved' && isSupervisorOrAbove()) ||
+          (existing().status == 'submitted' && incoming().status == 'draft' && isSupervisorOrAbove()) ||
+          ((existing().status == 'approved' || existing().get('locked', false) == true) && incoming().status == 'draft' && isOwnerOrAbove())
         );
-      allow delete: if isSuperAdmin() && isValidId(denomDocId) && matchesStaffStation(existing().stationId);
+      allow delete: if false;
     }
 
-    // 15. Expenses (Staff active CRUD; locked restricted to Super Admin)
+    // -------------------------------------------------------------------------
+    // 11. Expenses (Approved expenses immutable; reversal record only; no delete)
+    // -------------------------------------------------------------------------
     match /expenses/{expenseId} {
       allow get: if isStaff() && isValidId(expenseId) && (resource == null || matchesStaffStation(existing().stationId));
       allow list: if isStaff() && matchesStaffStation(existing().stationId);
       allow create: if isStaff()
         && isValidId(expenseId)
-        && isValidExpenseEntry(incoming())
         && matchesStaffStation(incoming().stationId)
+        && isValidDate(incoming().businessDate)
+        && isNonNegNum(incoming().amount) && incoming().amount > 0
         && incoming().createdBy == request.auth.uid
         && incoming().createdAt == request.time
-        && (isSuperAdmin() || incoming().status == 'active');
+        && incoming().updatedAt == request.time
+        && (
+          incoming().status in ['draft', 'submitted', 'active'] ||
+          (incoming().status == 'approved' && isSupervisorOrAbove()) ||
+          (incoming().status == 'reversed' && incoming().reversalOfId is string && isOwnerOrAbove())
+        );
       allow update: if isStaff()
         && isValidId(expenseId)
-        && isValidExpenseEntry(incoming())
+        && matchesStaffStation(existing().stationId)
         && incoming().stationId == existing().stationId
         && incoming().createdAt == existing().createdAt
         && incoming().createdBy == existing().createdBy
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && existing().status != 'reversed'
+        && existing().status != 'cancelled'
         && (
-          (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
-            'categoryId', 'categoryName', 'description', 'amount',
-            'paymentModeId', 'paymentModeName', 'modeCategory',
-            'vendorName', 'billNumber', 'remarks', 'status', 'updatedAt', 'updatedBy'
-          ])) ||
-          (existing().status == 'active' && incoming().status == 'active' && incoming().diff(existing()).affectedKeys().hasOnly([
-            'categoryId', 'categoryName', 'description', 'amount',
-            'paymentModeId', 'paymentModeName', 'modeCategory',
-            'vendorName', 'billNumber', 'remarks', 'updatedAt', 'updatedBy'
-          ]))
+          (existing().status in ['draft', 'submitted', 'active'] && incoming().status in ['draft', 'submitted', 'active', 'cancelled']) ||
+          (existing().status in ['draft', 'submitted', 'active'] && incoming().status == 'approved' && isSupervisorOrAbove()) ||
+          (existing().status in ['approved', 'locked'] && incoming().status == 'reversed' && isOwnerOrAbove())
         );
-      allow delete: if isValidId(expenseId) && matchesStaffStation(existing().stationId) && (
-        isSuperAdmin() || (isStaff() && existing().status == 'active')
-      );
+      // Approved/locked/reversed expenses can NEVER be physically deleted
+      allow delete: if false;
     }
 
-    // 16. Daily Closings (Staff open/close; closed/verified locked to Super Admin)
+    // -------------------------------------------------------------------------
+    // 12. Daily Closings (OPEN -> SUBMITTED -> CLOSED -> VERIFIED)
+    // -------------------------------------------------------------------------
     match /dailyClosings/{closingId} {
       allow get: if isStaff() && isValidId(closingId) && (resource == null || matchesStaffStation(existing().stationId));
       allow list: if isStaff() && matchesStaffStation(existing().stationId);
       allow create: if isStaff()
         && isValidId(closingId)
-        && isValidDailyClosing(incoming())
         && matchesStaffStation(incoming().stationId)
+        && isValidDate(incoming().businessDate)
         && incoming().createdBy == request.auth.uid
         && incoming().createdAt == request.time
-        && (isSuperAdmin() || incoming().status in ['open', 'closed']);
+        && incoming().updatedAt == request.time
+        && (
+          incoming().status == 'open' ||
+          (incoming().status in ['submitted', 'closed'] && isSupervisorOrAbove()) ||
+          (incoming().status == 'verified' && isOwnerOrAbove())
+        );
       allow update: if isStaff()
         && isValidId(closingId)
-        && isValidDailyClosing(incoming())
+        && matchesStaffStation(existing().stationId)
         && incoming().stationId == existing().stationId
         && incoming().businessDate == existing().businessDate
         && incoming().createdAt == existing().createdAt
         && incoming().createdBy == existing().createdBy
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
         && (
-          (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
-            'status', 'msLitres', 'msAmount', 'hsdLitres', 'hsdAmount', 'totalFuelSales',
-            'cashCollections', 'digitalCollections', 'creditSales', 'totalCollections',
-            'totalExpenses', 'expectedCash', 'actualCash', 'cashDifference', 'remarks', 'updatedAt', 'updatedBy'
-          ])) ||
-          (existing().status == 'open' && incoming().status in ['open', 'closed'] && incoming().diff(existing()).affectedKeys().hasOnly([
-            'status', 'msLitres', 'msAmount', 'hsdLitres', 'hsdAmount', 'totalFuelSales',
-            'cashCollections', 'digitalCollections', 'creditSales', 'totalCollections',
-            'totalExpenses', 'expectedCash', 'actualCash', 'cashDifference', 'remarks', 'updatedAt', 'updatedBy'
-          ]))
+          (existing().status == 'open' && incoming().status == 'open') ||
+          (existing().status in ['open', 'submitted'] && incoming().status in ['submitted', 'closed'] && isSupervisorOrAbove()) ||
+          (existing().status in ['open', 'submitted', 'closed'] && incoming().status == 'verified' && isOwnerOrAbove()) ||
+          (existing().status in ['closed', 'verified'] && incoming().status == 'open' && isOwnerOrAbove())
         );
       allow delete: if false;
     }
 
-    // 17. Audit Logs (Append-only for Staff; no updates or deletes)
-    match /auditLogs/{logId} {
-      allow get: if isStaff() && isValidId(logId) && (resource == null || matchesStaffStation(existing().stationId));
+    // -------------------------------------------------------------------------
+    // 13. Lubricants Transactions & 2T Machine 1 Meter History
+    // -------------------------------------------------------------------------
+    match /lubricantTransactions/{txId} {
+      allow get: if isStaff() && isValidId(txId) && (resource == null || matchesStaffStation(existing().stationId));
       allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      allow create: if isStaff()
+        && isValidId(txId)
+        && matchesStaffStation(incoming().stationId)
+        && isValidDate(incoming().businessDate)
+        && isNonNegNum(incoming().quantity) && incoming().quantity > 0
+        && incoming().status in ['draft', 'submitted']
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isStaff()
+        && isValidId(txId)
+        && matchesStaffStation(existing().stationId)
+        && existing().status != 'approved'
+        && existing().get('locked', false) == false
+        && incoming().stationId == existing().stationId
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && (incoming().status != 'approved' || isSupervisorOrAbove());
+      allow delete: if false;
+    }
+
+    match /lubricant2TMeterReadings/{readingId} {
+      allow get: if isStaff() && isValidId(readingId) && (resource == null || matchesStaffStation(existing().stationId));
+      allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      allow create: if isStaff()
+        && isValidId(readingId)
+        && matchesStaffStation(incoming().stationId)
+        && isValidDate(incoming().businessDate)
+        && incoming().closingMeter >= incoming().openingMeter
+        && incoming().status in ['draft', 'submitted']
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isStaff()
+        && isValidId(readingId)
+        && matchesStaffStation(existing().stationId)
+        && existing().status != 'approved'
+        && existing().get('locked', false) == false
+        && incoming().stationId == existing().stationId
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && (incoming().status != 'approved' || isSupervisorOrAbove());
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // 14. Baseline References & Reference Loader History (SUPER ADMIN ONLY)
+    // -------------------------------------------------------------------------
+    match /baselineReferences/{baselineId} {
+      allow get: if isOwnerOrAbove() && isValidId(baselineId) && (resource == null || matchesStaffStation(existing().stationId));
+      allow list: if isOwnerOrAbove() && matchesStaffStation(existing().stationId);
+      allow create: if isSuperAdmin()
+        && isValidId(baselineId)
+        && matchesStaffStation(incoming().stationId)
+        && incoming().importedBy == request.auth.uid;
+      // Immutable baseline reference
+      allow update, delete: if false;
+    }
+
+    match /loaderExecutionHistory/{execId} {
+      allow get: if isSuperAdmin() && isValidId(execId) && (resource == null || matchesStaffStation(existing().stationId));
+      allow list: if isSuperAdmin() && matchesStaffStation(existing().stationId);
+      // STRICT EXCLUSION: Admin CANNOT execute or write reference loader history
+      allow create: if isSuperAdmin()
+        && isValidId(execId)
+        && matchesStaffStation(incoming().stationId)
+        && incoming().actorUid == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // 15. Immutable Append-Only Audit Logs (No Update/Delete for ANY Role)
+    // -------------------------------------------------------------------------
+    match /auditLogs/{logId} {
+      allow get: if isOwnerOrAbove() && isValidId(logId) && (resource == null || matchesStaffStation(existing().stationId));
+      allow list: if isOwnerOrAbove() && matchesStaffStation(existing().stationId);
       allow create: if isStaff()
         && isValidId(logId)
         && isValidAuditLog(incoming())

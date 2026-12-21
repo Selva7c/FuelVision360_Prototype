@@ -1,15 +1,24 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   Lock,
   Plus,
+  RotateCcw,
   Save,
   Send,
   Trash2,
+  Unlock,
 } from 'lucide-react';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { ScreenToastBar } from '../components/ScreenToastBar';
+import { useScreenToast } from '../context/ToastContext';
 import { parseFriendlyError } from '../firebase';
+import {
+  canApproveSubmittedRecord,
+  canEditProtectedField,
+  hasPermission,
+} from '../security/rbac';
 import {
   deleteRetailShift,
   saveRetailShiftEntry,
@@ -21,10 +30,13 @@ import type {
   RetailStatus,
   RetailTransaction,
   UserProfile,
+  UserRole,
 } from '../types/models';
 import {
   aggregateRetailReadings,
   calculateNozzleReading,
+  findPriorApprovedOpeningReading,
+  isRecordHardLocked,
   resolveEffectiveRate,
 } from '../utils/calculations';
 import { formatDateDDMMYYYY, formatINR, formatIndianNumber, formatTimestampIST } from '../utils/formatting';
@@ -38,9 +50,17 @@ interface DraftRow {
   nozzleNumber: string;
   productCode: 'MS' | 'HSD';
   openingReading: string;
+  suggestedOpeningReading?: number;
+  carryoverSourceShiftId?: string;
+  carryoverSourceLabel?: string;
+  openingOverrideReason: string;
   closingReading: string;
   testingQty: string;
   sellingRate: string;
+  isRollover: boolean;
+  meterCapacity: string;
+  rolloverReference: string;
+  rolloverReason: string;
 }
 
 interface RetailScreenProps {
@@ -50,7 +70,7 @@ interface RetailScreenProps {
   transactions: RetailTransaction[];
   readings: RetailNozzleReading[];
   userProfile: UserProfile;
-  isSuperAdmin: boolean;
+  effectiveRole: UserRole;
   onDataChanged: () => Promise<void>;
 }
 
@@ -61,14 +81,27 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
   transactions,
   readings,
   userProfile,
-  isSuperAdmin,
+  effectiveRole,
   onDataChanged,
 }) => {
+  const { toasts, notify, dismiss } = useScreenToast('retail');
+  const isSuperAdmin = effectiveRole === 'super_admin';
+  const canEditRate = canEditProtectedField(effectiveRole, 'retail_selling_rate');
+  const canEditMeterCap = canEditProtectedField(effectiveRole, 'meter_rollover_capacity');
+  const canUnlockApproved = hasPermission(effectiveRole, 'unlock.approvedRecord');
+  const canReturnSubmitted = hasPermission(effectiveRole, 'return.forCorrection');
+
   const activeShifts = useMemo(() => masterData.shifts.filter((s) => s.active), [masterData.shifts]);
   const activeNozzles = useMemo(() => {
     const enabledCodes = new Set(masterData.fuelProducts.filter((p) => p.active).map((p) => p.code));
     return masterData.nozzles.filter((n) => n.active && enabledCodes.has(n.productCode));
   }, [masterData.nozzles, masterData.fuelProducts]);
+
+  // Active staff from shared `staff` collection for dropdown assignment
+  const activeStaff = useMemo(
+    () => masterData.staff.filter((s) => s.isActive),
+    [masterData.staff]
+  );
 
   const dateTransactions = useMemo(
     () => transactions.filter((t) => t.businessDate === businessDate),
@@ -77,13 +110,15 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
 
   const [selectedTxId, setSelectedTxId] = useState<string | null>(null);
   const [shiftId, setShiftId] = useState<string>('');
+  const [staffId, setStaffId] = useState<string>('');
   const [operatorName, setOperatorName] = useState<string>(userProfile.displayName);
   const [remarks, setRemarks] = useState<string>('');
   const [rows, setRows] = useState<DraftRow[]>([]);
   const [saving, setSaving] = useState(false);
-  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  const [actionReason, setActionReason] = useState('');
   const [confirmAction, setConfirmAction] = useState<{
-    mode: 'submit' | 'approve' | 'delete';
+    mode: 'submit' | 'approve' | 'return' | 'unlock' | 'delete';
   } | null>(null);
 
   const selectedTx = useMemo(
@@ -91,18 +126,28 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
     [dateTransactions, selectedTxId]
   );
 
-  const isLocked = Boolean(
-    selectedTx && (selectedTx.status === 'submitted' || selectedTx.status === 'approved') && !isSuperAdmin
-  );
+  // Authoritative hard-lock status derived from persisted server state (never component-only!)
+  const isApprovedLocked = useMemo(() => isRecordHardLocked(selectedTx), [selectedTx]);
+  const isSubmittedReadOnly = Boolean(selectedTx && selectedTx.status === 'submitted');
+  // Operational inputs are read-only whenever APPROVED (hard-locked for ALL roles until audited unlock) OR SUBMITTED
+  const isFormReadOnly = isApprovedLocked || isSubmittedReadOnly;
 
-  // Build default rows using latest historical closing readings as opening readings
+  const canApproveCurrent = useMemo(() => {
+    if (!selectedTx || selectedTx.status !== 'submitted') return false;
+    return canApproveSubmittedRecord(effectiveRole, userProfile.uid, selectedTx.createdBy, 'approve.retailShift');
+  }, [selectedTx, effectiveRole, userProfile.uid]);
+
+  // Build fresh rows using ONLY prior APPROVED shifts for opening meter carryover (Section 5.4)
   const buildDefaultRows = (): DraftRow[] => {
     const productMap = new Map(masterData.fuelProducts.map((p) => [p.code, p]));
+    const defaultCap = masterData.config?.defaultMeterCapacity ?? 999999.99;
     return activeNozzles.map((noz) => {
-      const priorReadings = readings
-        .filter((r) => r.nozzleId === noz.id && r.businessDate <= businessDate)
-        .sort((a, b) => b.businessDate.localeCompare(a.businessDate));
-      const suggestedOpening = priorReadings.length > 0 ? priorReadings[0].closingReading : 0;
+      const carryover = findPriorApprovedOpeningReading({
+        nozzleId: noz.id,
+        businessDate,
+        readings,
+        transactions,
+      });
       const fallbackRate = productMap.get(noz.productCode)?.currentRate ?? 0;
       const effectiveRate = resolveEffectiveRate(
         noz.productCode,
@@ -117,19 +162,30 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
         dispenserName: noz.dispenserName,
         nozzleNumber: noz.nozzleNumber,
         productCode: noz.productCode,
-        openingReading: String(suggestedOpening),
-        closingReading: String(suggestedOpening),
+        openingReading: String(carryover.suggestedOpening),
+        suggestedOpeningReading: carryover.suggestedOpening,
+        carryoverSourceShiftId: carryover.sourceShiftId,
+        carryoverSourceLabel: carryover.sourceShiftId
+          ? `${carryover.sourceShiftName || 'Prior Shift'} (${formatDateDDMMYYYY(carryover.sourceDate || '')})`
+          : undefined,
+        openingOverrideReason: '',
+        closingReading: String(carryover.suggestedOpening),
         testingQty: '0',
         sellingRate: String(effectiveRate),
+        isRollover: false,
+        meterCapacity: String(noz.meterCapacity ?? defaultCap),
+        rolloverReference: '',
+        rolloverReason: '',
       };
     });
   };
 
-  // Load existing shift or reset form when date / selection changes
+  // Load existing shift OR cleanly initialize new shift (prevents stale form leakage!)
   useEffect(() => {
-    setFeedback(null);
     if (selectedTx) {
       setShiftId(selectedTx.shiftId);
+      setStaffId(selectedTx.staffId || '');
+      // Historical transactions ALWAYS preserve their original displayed staff name
       setOperatorName(selectedTx.operatorName);
       setRemarks(selectedTx.remarks || '');
       const txReadings = readings.filter((r) => r.transactionId === selectedTx.id);
@@ -143,23 +199,32 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
           nozzleNumber: r.nozzleNumber,
           productCode: r.productCode,
           openingReading: String(r.openingReading),
+          suggestedOpeningReading: r.suggestedOpeningReading,
+          carryoverSourceShiftId: r.carryoverSourceShiftId,
+          carryoverSourceLabel: r.carryoverSourceShiftId ? `Ref: ${r.carryoverSourceShiftId}` : undefined,
+          openingOverrideReason: r.openingOverrideReason || '',
           closingReading: String(r.closingReading),
           testingQty: String(r.testingQty),
           sellingRate: String(r.sellingRate),
+          isRollover: Boolean(r.isRollover),
+          meterCapacity: String(r.meterCapacity || masterData.config?.defaultMeterCapacity || 999999.99),
+          rolloverReference: r.rolloverReference || '',
+          rolloverReason: r.rolloverReason || '',
         }))
       );
     } else {
       const usedShiftIds = new Set(dateTransactions.map((t) => t.shiftId));
       const nextShift = activeShifts.find((s) => !usedShiftIds.has(s.id)) ?? activeShifts[0];
       setShiftId(nextShift?.id || '');
-      setOperatorName(userProfile.displayName);
+      const defaultStaff = activeStaff.find((s) => s.linkedUserUid === userProfile.uid) ?? activeStaff[0];
+      setStaffId(defaultStaff?.staffId || '');
+      setOperatorName(defaultStaff?.staffName || userProfile.displayName);
       setRemarks('');
       setRows(buildDefaultRows());
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [businessDate, selectedTxId, masterData.nozzles.length, activeShifts.length]);
 
-  // Reset selected shift when switching business date
   useEffect(() => {
     const firstForDate = transactions.find((t) => t.businessDate === businessDate);
     setSelectedTxId(firstForDate ? firstForDate.id : null);
@@ -167,17 +232,20 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
 
   const evaluatedRows = useMemo(() => {
     return rows.map((row) => {
-      const opening = Number(row.openingReading);
-      const closing = Number(row.closingReading);
-      const testing = Number(row.testingQty);
-      const rate = Number(row.sellingRate);
       const calc = calculateNozzleReading({
-        openingReading: opening,
-        closingReading: closing,
-        testingQty: testing,
-        sellingRate: rate,
+        openingReading: Number(row.openingReading),
+        closingReading: Number(row.closingReading),
+        testingQty: Number(row.testingQty),
+        sellingRate: Number(row.sellingRate),
+        isRollover: row.isRollover,
+        meterCapacity: Number(row.meterCapacity),
+        requirePositiveRate: true,
       });
-      return { row, calc };
+      const isOpeningOverridden =
+        row.carryoverSourceShiftId !== undefined &&
+        typeof row.suggestedOpeningReading === 'number' &&
+        Math.abs(Number(row.openingReading) - row.suggestedOpeningReading) > 0.001;
+      return { row, calc, isOpeningOverridden };
     });
   }, [rows]);
 
@@ -194,21 +262,33 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
   const validationErrors = useMemo(() => {
     const errs: string[] = [];
     if (!shiftId) errs.push('Please select a shift.');
-    if (!operatorName.trim()) errs.push('Operator name is required.');
+    if (!operatorName.trim()) errs.push('Shift operator is required.');
     if (rows.length === 0) errs.push('Add at least one nozzle reading row.');
+    const nozzleSet = new Set<string>();
     evaluatedRows.forEach((item, idx) => {
+      if (nozzleSet.has(item.row.nozzleId)) {
+        errs.push(`Duplicate nozzle selected on Row ${idx + 1} (${item.row.nozzleNumber}).`);
+      }
+      nozzleSet.add(item.row.nozzleId);
       item.calc.errors.forEach((e) => {
         errs.push(`Row ${idx + 1} (${item.row.nozzleNumber}): ${e}`);
       });
+      if (item.isOpeningOverridden && !item.row.openingOverrideReason.trim()) {
+        errs.push(`Row ${idx + 1} (${item.row.nozzleNumber}): Opening carryover was overridden — enter an override reason.`);
+      }
+      if (item.row.isRollover && (!item.row.rolloverReference.trim() || !item.row.rolloverReason.trim())) {
+        errs.push(`Row ${idx + 1} (${item.row.nozzleNumber}): Meter rollover requires both a rollover reference and reason.`);
+      }
     });
     return errs;
   }, [shiftId, operatorName, rows.length, evaluatedRows]);
 
-  const handleRowChange = (localId: string, field: keyof DraftRow, value: string) => {
+  const handleRowChange = (localId: string, field: keyof DraftRow, value: string | boolean) => {
+    if (isFormReadOnly) return;
     setRows((prev) =>
       prev.map((r) => {
         if (r.localId !== localId) return r;
-        if (field === 'nozzleId') {
+        if (field === 'nozzleId' && typeof value === 'string') {
           const found = activeNozzles.find((n) => n.id === value);
           if (!found) return r;
           const productMap = new Map(masterData.fuelProducts.map((p) => [p.code, p]));
@@ -218,6 +298,12 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
             masterData.rateHistory,
             productMap.get(found.productCode)?.currentRate ?? 0
           );
+          const carryover = findPriorApprovedOpeningReading({
+            nozzleId: found.id,
+            businessDate,
+            readings,
+            transactions,
+          });
           return {
             ...r,
             nozzleId: found.id,
@@ -225,6 +311,12 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
             dispenserName: found.dispenserName,
             nozzleNumber: found.nozzleNumber,
             productCode: found.productCode,
+            openingReading: String(carryover.suggestedOpening),
+            suggestedOpeningReading: carryover.suggestedOpening,
+            carryoverSourceShiftId: carryover.sourceShiftId,
+            carryoverSourceLabel: carryover.sourceShiftId
+              ? `${carryover.sourceShiftName || 'Prior Shift'} (${formatDateDDMMYYYY(carryover.sourceDate || '')})`
+              : undefined,
             sellingRate: String(rate),
           };
         }
@@ -234,58 +326,78 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
   };
 
   const handleAddRow = () => {
-    const fallbackNozzle = activeNozzles[0];
-    if (!fallbackNozzle) return;
+    if (isFormReadOnly) return;
+    const usedIds = new Set(rows.map((r) => r.nozzleId));
+    const nextNozzle = activeNozzles.find((n) => !usedIds.has(n.id)) ?? activeNozzles[0];
+    if (!nextNozzle) return;
     const productMap = new Map(masterData.fuelProducts.map((p) => [p.code, p]));
     const rate = resolveEffectiveRate(
-      fallbackNozzle.productCode,
+      nextNozzle.productCode,
       businessDate,
       masterData.rateHistory,
-      productMap.get(fallbackNozzle.productCode)?.currentRate ?? 0
+      productMap.get(nextNozzle.productCode)?.currentRate ?? 0
     );
+    const carryover = findPriorApprovedOpeningReading({
+      nozzleId: nextNozzle.id,
+      businessDate,
+      readings,
+      transactions,
+    });
     setRows((prev) => [
       ...prev,
       {
         localId: `row_extra_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        nozzleId: fallbackNozzle.id,
-        dispenserId: fallbackNozzle.dispenserId,
-        dispenserName: fallbackNozzle.dispenserName,
-        nozzleNumber: fallbackNozzle.nozzleNumber,
-        productCode: fallbackNozzle.productCode,
-        openingReading: '0',
-        closingReading: '0',
+        nozzleId: nextNozzle.id,
+        dispenserId: nextNozzle.dispenserId,
+        dispenserName: nextNozzle.dispenserName,
+        nozzleNumber: nextNozzle.nozzleNumber,
+        productCode: nextNozzle.productCode,
+        openingReading: String(carryover.suggestedOpening),
+        suggestedOpeningReading: carryover.suggestedOpening,
+        carryoverSourceShiftId: carryover.sourceShiftId,
+        carryoverSourceLabel: carryover.sourceShiftId
+          ? `${carryover.sourceShiftName || 'Prior Shift'} (${formatDateDDMMYYYY(carryover.sourceDate || '')})`
+          : undefined,
+        openingOverrideReason: '',
+        closingReading: String(carryover.suggestedOpening),
         testingQty: '0',
         sellingRate: String(rate),
+        isRollover: false,
+        meterCapacity: String(nextNozzle.meterCapacity ?? masterData.config?.defaultMeterCapacity ?? 999999.99),
+        rolloverReference: '',
+        rolloverReason: '',
       },
     ]);
   };
 
   const handleRemoveRow = (localId: string) => {
+    if (isFormReadOnly) return;
     setRows((prev) => prev.filter((r) => r.localId !== localId));
   };
 
-  const persistShift = async (targetStatus: RetailStatus) => {
-    setFeedback(null);
-    if (validationErrors.length > 0) {
-      setFeedback({ type: 'error', text: validationErrors[0] });
+  const persistShift = async (
+    targetStatus: RetailStatus,
+    opts?: { isReturnForCorrection?: boolean; isExceptionalUnlock?: boolean; reason?: string }
+  ) => {
+    if (!opts?.isExceptionalUnlock && !opts?.isReturnForCorrection && validationErrors.length > 0) {
+      notify('error', validationErrors[0]);
       return;
     }
 
-    // Prevent accidental duplicate shift for same date when creating new
     if (!selectedTx) {
       const duplicate = dateTransactions.find((t) => t.shiftId === shiftId);
       if (duplicate) {
-        setFeedback({
-          type: 'error',
-          text: `A retail entry for ${duplicate.shiftName} already exists on ${formatDateDDMMYYYY(businessDate)}. Select it above to edit instead of creating a duplicate.`,
-        });
+        notify(
+          'error',
+          `A retail entry for ${duplicate.shiftName} already exists on ${formatDateDDMMYYYY(businessDate)}. Select it above instead of creating a duplicate.`
+        );
         return;
       }
     }
 
     const shiftObj = masterData.shifts.find((s) => s.id === shiftId);
     if (!shiftObj) {
-      setFeedback({ type: 'error', text: 'Selected shift not found in station configuration.' });
+      notify('error', 'Selected shift not found in station configuration.');
       return;
     }
 
@@ -302,6 +414,13 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
       netLitres: calc.netLitres,
       sellingRate: Number(row.sellingRate),
       salesAmount: calc.salesAmount,
+      carryoverSourceShiftId: row.carryoverSourceShiftId,
+      suggestedOpeningReading: row.suggestedOpeningReading,
+      openingOverrideReason: row.openingOverrideReason,
+      isRollover: row.isRollover,
+      meterCapacity: Number(row.meterCapacity),
+      rolloverReference: row.rolloverReference,
+      rolloverReason: row.rolloverReason,
     }));
 
     const existingReadingIds = selectedTx
@@ -317,27 +436,36 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
         businessDate,
         shiftId: shiftObj.id,
         shiftName: shiftObj.name,
+        staffId: staffId || undefined,
         operatorName: operatorName.trim(),
         status: targetStatus,
         remarks,
+        reason: opts?.reason,
+        isReturnForCorrection: opts?.isReturnForCorrection,
+        isExceptionalUnlock: opts?.isExceptionalUnlock,
         totals: liveTotals,
         readings: readingPayload,
         actorUid: userProfile.uid,
         actorName: userProfile.displayName,
+        actorRole: effectiveRole,
       });
       await onDataChanged();
       setSelectedTxId(savedTxId);
-      setFeedback({
-        type: 'success',
-        text:
-          targetStatus === 'draft'
-            ? 'Retail shift saved as Draft in Firestore.'
-            : targetStatus === 'approved'
-            ? 'Retail shift approved and locked.'
-            : 'Retail shift submitted to Firestore. Submitted entries are protected from silent edits.',
-      });
+      setActionReason('');
+      notify(
+        'success',
+        opts?.isExceptionalUnlock
+          ? 'Approved shift unlocked with full audit history. Re-submission and re-approval are required.'
+          : opts?.isReturnForCorrection
+          ? 'Submitted shift returned to DRAFT for correction with recorded reason.'
+          : targetStatus === 'draft'
+          ? 'Retail shift saved as DRAFT in Cloud Firestore.'
+          : targetStatus === 'approved'
+          ? 'Retail shift APPROVED and hard-locked in Cloud Firestore.'
+          : 'Retail shift SUBMITTED for supervisor review.'
+      );
     } catch (err) {
-      setFeedback({ type: 'error', text: parseFriendlyError(err) });
+      notify('error', parseFriendlyError(err));
     } finally {
       setSaving(false);
       setConfirmAction(null);
@@ -347,15 +475,21 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
   const handleDeleteShift = async () => {
     if (!selectedTx) return;
     setSaving(true);
-    setFeedback(null);
     try {
       const rIds = readings.filter((r) => r.transactionId === selectedTx.id).map((r) => r.id);
-      await deleteRetailShift(selectedTx, rIds, userProfile.uid, userProfile.displayName);
+      await deleteRetailShift(
+        selectedTx,
+        rIds,
+        userProfile.uid,
+        userProfile.displayName,
+        effectiveRole,
+        actionReason || 'Draft shift removed'
+      );
       setSelectedTxId(null);
       await onDataChanged();
-      setFeedback({ type: 'success', text: 'Retail shift entry deleted.' });
+      notify('success', 'Draft retail shift deleted.');
     } catch (err) {
-      setFeedback({ type: 'error', text: parseFriendlyError(err) });
+      notify('error', parseFriendlyError(err));
     } finally {
       setSaving(false);
       setConfirmAction(null);
@@ -367,7 +501,7 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
       <div className="bg-white border border-slate-200 rounded-lg p-8 text-center max-w-xl mx-auto">
         <h2 className="font-display text-lg font-semibold text-slate-900">Station Setup Required</h2>
         <p className="mt-2 text-sm text-slate-600">
-          Configure at least one active Fuel Product (MS/HSD), Dispenser, Nozzle, and Shift in Super Admin Configuration before recording retail meter readings.
+          Configure at least one active Fuel Product (MS/HSD), Dispenser, Nozzle, and Shift in Admin / Super Admin Configuration before recording retail meter readings.
         </p>
       </div>
     );
@@ -375,7 +509,9 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Shift Selector Strip for Business Date */}
+      <ScreenToastBar toasts={toasts} onDismiss={dismiss} />
+
+      {/* Shift Selector Strip */}
       <div className="bg-white border border-slate-200 rounded-lg p-5">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
@@ -383,14 +519,13 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
               Combined MS &amp; HSD Sales — {formatDateDDMMYYYY(businessDate)}
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Net Litres = Closing Reading − Opening Reading − Testing Quantity · Sales Amount = Net Litres × Selling Rate
+              Net Litres = Closing Meter − Opening Meter − Testing · Amount = Net Litres × Applicable Rate · Lifecycle: DRAFT → SUBMITTED → APPROVED
             </p>
           </div>
           <button
             type="button"
             onClick={() => {
               setSelectedTxId(null);
-              setFeedback(null);
             }}
             className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 transition-colors whitespace-nowrap"
           >
@@ -407,6 +542,7 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
             <div className="flex flex-wrap gap-2">
               {dateTransactions.map((tx) => {
                 const active = tx.id === selectedTxId;
+                const locked = isRecordHardLocked(tx);
                 return (
                   <button
                     key={tx.id}
@@ -418,9 +554,12 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
                         : 'bg-slate-50 text-slate-800 border-slate-200 hover:bg-slate-100'
                     }`}
                   >
-                    <div className="font-semibold">{tx.shiftName}</div>
+                    <div className="font-semibold flex items-center gap-1.5">
+                      {locked && <Lock className="w-3 h-3 text-emerald-500" aria-hidden="true" />}
+                      {tx.shiftName}
+                    </div>
                     <div className={`font-num mt-0.5 ${active ? 'text-slate-300' : 'text-slate-500'}`}>
-                      {formatINR(tx.totalAmount)} · {tx.status.toUpperCase()}
+                      {formatINR(tx.totalAmount)} · {tx.status.toUpperCase()} (v{tx.recordVersion ?? 1})
                     </div>
                   </button>
                 );
@@ -430,31 +569,84 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
         )}
       </div>
 
-      {/* Feedback Banner */}
-      {feedback && (
-        <div
-          role="status"
-          className={`p-3.5 rounded-md border flex items-start gap-2.5 text-sm ${
-            feedback.type === 'success'
-              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-              : 'bg-red-50 border-red-200 text-red-800'
-          }`}
-        >
-          {feedback.type === 'success' ? (
-            <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" aria-hidden="true" />
-          ) : (
-            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" aria-hidden="true" />
+      {/* Hard-Lock & Submitted Status Banners */}
+      {isApprovedLocked && (
+        <div className="p-4 rounded-md border border-emerald-300 bg-emerald-50 flex flex-wrap items-center justify-between gap-4 text-sm text-emerald-950">
+          <div className="flex items-start gap-2.5">
+            <Lock className="w-4 h-4 shrink-0 mt-0.5 text-emerald-700" aria-hidden="true" />
+            <div>
+              <div className="font-semibold">
+                APPROVED &amp; HARD-LOCKED (Ref: {selectedTx?.approvalReference || selectedTx?.id})
+              </div>
+              <p className="text-xs text-emerald-900 mt-0.5">
+                All operational inputs, nozzle rows, rates, and deletion controls are permanently read-only after approval.
+                {selectedTx?.approvedByName ? ` Approved by ${selectedTx.approvedByName} (${formatTimestampIST(selectedTx.approvedAt)}).` : ''}
+              </p>
+            </div>
+          </div>
+          {canUnlockApproved && (
+            <button
+              type="button"
+              onClick={() => {
+                setActionReason('');
+                setConfirmAction({ mode: 'unlock' });
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-amber-900 bg-amber-100 border border-amber-300 rounded-md hover:bg-amber-200 whitespace-nowrap"
+            >
+              <Unlock className="w-3.5 h-3.5" aria-hidden="true" />
+              Exceptional Unlock (Audited)
+            </button>
           )}
-          <span>{feedback.text}</span>
         </div>
       )}
 
-      {isLocked && (
-        <div className="p-3.5 rounded-md border border-amber-200 bg-amber-50 flex items-start gap-2.5 text-sm text-amber-900">
-          <Lock className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" aria-hidden="true" />
-          <span>
-            This shift is <strong>{selectedTx?.status.toUpperCase()}</strong> and locked for Operator accounts. Contact Super Admin if an audited correction is required.
-          </span>
+      {isSubmittedReadOnly && (
+        <div className="p-4 rounded-md border border-amber-200 bg-amber-50 flex flex-wrap items-center justify-between gap-4 text-sm text-amber-950">
+          <div className="flex items-start gap-2.5">
+            <Lock className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" aria-hidden="true" />
+            <div>
+              <div className="font-semibold">SUBMITTED — Pending Supervisor / Owner Review</div>
+              <p className="text-xs text-amber-900 mt-0.5">
+                Ordinary editing is disabled while submitted. Authorized reviewers can approve &amp; lock or return to DRAFT with a mandatory reason.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            {canReturnSubmitted && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActionReason('');
+                  setConfirmAction({ mode: 'return' });
+                }}
+                disabled={saving}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-amber-900 bg-white border border-amber-300 rounded-md hover:bg-amber-100 whitespace-nowrap"
+              >
+                <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                Return for Correction
+              </button>
+            )}
+            {canApproveCurrent && (
+              <button
+                type="button"
+                onClick={() => setConfirmAction({ mode: 'approve' })}
+                disabled={saving}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-emerald-700 rounded-md hover:bg-emerald-800 whitespace-nowrap"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                Approve &amp; Lock
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {selectedTx?.rejectedReason && selectedTx.status === 'draft' && (
+        <div className="p-3.5 rounded-md border border-amber-200 bg-amber-50 text-xs text-amber-900 flex items-start gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" aria-hidden="true" />
+          <div>
+            <strong>Returned for Correction:</strong> {selectedTx.rejectedReason}
+          </div>
         </div>
       )}
 
@@ -469,8 +661,8 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
               id="retail-shift"
               value={shiftId}
               onChange={(e) => setShiftId(e.target.value)}
-              disabled={isLocked || Boolean(selectedTx)}
-              className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-slate-900/15 focus:border-slate-900 disabled:bg-slate-100"
+              disabled={isFormReadOnly || Boolean(selectedTx)}
+              className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-md focus:outline-none disabled:bg-slate-100"
             >
               {activeShifts.map((s) => (
                 <option key={s.id} value={s.id}>
@@ -482,17 +674,37 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
 
           <div>
             <label htmlFor="retail-operator" className="block text-xs font-medium text-slate-700 mb-1">
-              Shift Operator / Staff
+              Shift Operator (Shared Staff Directory)
             </label>
-            <input
-              id="retail-operator"
-              type="text"
-              value={operatorName}
-              onChange={(e) => setOperatorName(e.target.value)}
-              disabled={isLocked}
-              placeholder="Operator full name"
-              className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-slate-900/15 focus:border-slate-900 disabled:bg-slate-100"
-            />
+            {activeStaff.length > 0 && !selectedTx ? (
+              <select
+                id="retail-operator"
+                value={staffId}
+                disabled={isFormReadOnly}
+                onChange={(e) => {
+                  const chosen = activeStaff.find((s) => s.staffId === e.target.value);
+                  setStaffId(e.target.value);
+                  if (chosen) setOperatorName(chosen.staffName);
+                }}
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-md focus:outline-none disabled:bg-slate-100"
+              >
+                {activeStaff.map((s) => (
+                  <option key={s.staffId} value={s.staffId}>
+                    {s.staffName} ({s.staffCode})
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input
+                id="retail-operator"
+                type="text"
+                value={operatorName}
+                onChange={(e) => setOperatorName(e.target.value)}
+                disabled={isFormReadOnly}
+                placeholder="Operator full name"
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-md focus:outline-none disabled:bg-slate-100"
+              />
+            )}
           </div>
 
           <div className="sm:col-span-2">
@@ -504,9 +716,9 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
               type="text"
               value={remarks}
               onChange={(e) => setRemarks(e.target.value)}
-              disabled={isLocked}
+              disabled={isFormReadOnly}
               placeholder="e.g., Tanker decanting completed, meter seal verified"
-              className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-slate-900/15 focus:border-slate-900 disabled:bg-slate-100"
+              className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-md focus:outline-none disabled:bg-slate-100"
             />
           </div>
         </div>
@@ -516,10 +728,24 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
             <span>
               Status: <strong className="text-slate-900">{selectedTx.status.toUpperCase()}</strong>
             </span>
-            <span aria-hidden="true">·</span>
-            <span>Created: {formatTimestampIST(selectedTx.createdAt)}</span>
-            <span aria-hidden="true">·</span>
-            <span>Last Updated: {formatTimestampIST(selectedTx.updatedAt)}</span>
+            <span>·</span>
+            <span>Version: <strong className="font-num text-slate-900">v{selectedTx.recordVersion ?? 1}</strong></span>
+            {selectedTx.staffId && (
+              <>
+                <span>·</span>
+                <span>Staff ID: <strong className="font-num">{selectedTx.staffId}</strong></span>
+              </>
+            )}
+            <span>·</span>
+            <span>Updated: {formatTimestampIST(selectedTx.updatedAt)}</span>
+            {selectedTx.unlockHistory && selectedTx.unlockHistory.length > 0 && (
+              <>
+                <span>·</span>
+                <span className="text-amber-700 font-medium">
+                  Unlocked {selectedTx.unlockHistory.length} time(s) (audited)
+                </span>
+              </>
+            )}
           </div>
         )}
       </div>
@@ -530,7 +756,7 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
           <h3 className="font-display text-sm font-semibold text-slate-900">
             Nozzle-Wise Meter Readings (MS &amp; HSD Combined)
           </h3>
-          {!isLocked && (
+          {!isFormReadOnly && (
             <button
               type="button"
               onClick={handleAddRow}
@@ -543,133 +769,206 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse min-w-[920px]">
+          <table className="w-full text-left border-collapse min-w-[980px]">
             <thead>
               <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
                 <th className="py-3 px-4">Dispenser &amp; Nozzle</th>
-                <th className="py-3 px-3">Product</th>
+                <th className="py-3 px-2">Fuel</th>
                 <th className="py-3 px-3 text-right">Opening Meter</th>
                 <th className="py-3 px-3 text-right">Closing Meter</th>
+                <th className="py-3 px-2 text-center">Rollover</th>
                 <th className="py-3 px-3 text-right">Testing (L)</th>
                 <th className="py-3 px-3 text-right">Net Litres</th>
                 <th className="py-3 px-3 text-right">Rate (₹/L)</th>
                 <th className="py-3 px-4 text-right">Sales Amount (₹)</th>
-                {!isLocked && <th className="py-3 px-3 text-center w-12">Action</th>}
+                {!isFormReadOnly && <th className="py-3 px-3 text-center w-12">Action</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 text-sm">
-              {evaluatedRows.map(({ row, calc }) => {
+              {evaluatedRows.map(({ row, calc, isOpeningOverridden }) => {
                 const hasError = calc.errors.length > 0;
                 return (
-                  <tr
-                    key={row.localId}
-                    className={hasError ? 'bg-red-50/40' : 'hover:bg-slate-50/60'}
-                  >
-                    <td className="py-2.5 px-4">
-                      <select
-                        aria-label={`Select nozzle for ${row.nozzleNumber}`}
-                        value={row.nozzleId}
-                        disabled={isLocked}
-                        onChange={(e) => handleRowChange(row.localId, 'nozzleId', e.target.value)}
-                        className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-slate-900 disabled:bg-slate-100"
-                      >
-                        {activeNozzles.map((n) => (
-                          <option key={n.id} value={n.id}>
-                            {n.dispenserName} — {n.nozzleNumber}
-                          </option>
-                        ))}
-                      </select>
-                      {hasError && (
-                        <div className="mt-1 text-xs text-red-700">{calc.errors[0]}</div>
-                      )}
-                    </td>
-                    <td className="py-2.5 px-3 whitespace-nowrap">
-                      <span
-                        className={`text-xs font-semibold ${
-                          row.productCode === 'MS' ? 'text-emerald-700' : 'text-amber-700'
-                        }`}
-                      >
-                        {row.productCode}
-                      </span>
-                    </td>
-                    <td className="py-2.5 px-3">
-                      <input
-                        type="number"
-                        step="0.01"
-                        min="0"
-                        aria-label={`Opening reading for ${row.nozzleNumber}`}
-                        value={row.openingReading}
-                        disabled={isLocked}
-                        onChange={(e) => handleRowChange(row.localId, 'openingReading', e.target.value)}
-                        className="w-28 ml-auto block text-right font-num text-xs px-2 py-1.5 bg-white border border-slate-300 rounded focus:outline-none focus:border-slate-900 disabled:bg-slate-100"
-                      />
-                    </td>
-                    <td className="py-2.5 px-3">
-                      <input
-                        type="number"
-                        step="0.01"
-                        min="0"
-                        aria-label={`Closing reading for ${row.nozzleNumber}`}
-                        value={row.closingReading}
-                        disabled={isLocked}
-                        onChange={(e) => handleRowChange(row.localId, 'closingReading', e.target.value)}
-                        className={`w-28 ml-auto block text-right font-num text-xs px-2 py-1.5 bg-white border rounded focus:outline-none disabled:bg-slate-100 ${
-                          hasError ? 'border-red-400 focus:border-red-600' : 'border-slate-300 focus:border-slate-900'
-                        }`}
-                      />
-                    </td>
-                    <td className="py-2.5 px-3">
-                      <input
-                        type="number"
-                        step="0.01"
-                        min="0"
-                        aria-label={`Testing quantity for ${row.nozzleNumber}`}
-                        value={row.testingQty}
-                        disabled={isLocked}
-                        onChange={(e) => handleRowChange(row.localId, 'testingQty', e.target.value)}
-                        className="w-20 ml-auto block text-right font-num text-xs px-2 py-1.5 bg-white border border-slate-300 rounded focus:outline-none focus:border-slate-900 disabled:bg-slate-100"
-                      />
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-num text-xs font-medium text-slate-900 whitespace-nowrap">
-                      {formatIndianNumber(calc.netLitres, 2)}
-                    </td>
-                    <td className="py-2.5 px-3">
-                      <input
-                        type="number"
-                        step="0.01"
-                        min="0"
-                        aria-label={`Selling rate for ${row.nozzleNumber}`}
-                        value={row.sellingRate}
-                        disabled={isLocked || !isSuperAdmin}
-                        title={isSuperAdmin ? 'Editable by Super Admin' : 'Auto-populated from Super Admin Fuel Rates'}
-                        onChange={(e) => handleRowChange(row.localId, 'sellingRate', e.target.value)}
-                        className="w-24 ml-auto block text-right font-num text-xs px-2 py-1.5 bg-white border border-slate-300 rounded focus:outline-none focus:border-slate-900 disabled:bg-slate-100 disabled:text-slate-600"
-                      />
-                    </td>
-                    <td className="py-2.5 px-4 text-right font-num text-xs font-semibold text-slate-900 whitespace-nowrap">
-                      {formatINR(calc.salesAmount)}
-                    </td>
-                    {!isLocked && (
-                      <td className="py-2.5 px-3 text-center">
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveRow(row.localId)}
-                          disabled={rows.length <= 1}
-                          aria-label={`Remove row ${row.nozzleNumber}`}
-                          className="p-1 text-slate-400 hover:text-red-600 disabled:opacity-30"
+                  <React.Fragment key={row.localId}>
+                    <tr className={hasError ? 'bg-red-50/40' : 'hover:bg-slate-50/60'}>
+                      <td className="py-2.5 px-4">
+                        <select
+                          aria-label={`Select nozzle for ${row.nozzleNumber}`}
+                          value={row.nozzleId}
+                          disabled={isFormReadOnly}
+                          onChange={(e) => handleRowChange(row.localId, 'nozzleId', e.target.value)}
+                          className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded focus:outline-none disabled:bg-slate-100"
                         >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                          {activeNozzles.map((n) => (
+                            <option key={n.id} value={n.id}>
+                              {n.dispenserName} — {n.nozzleNumber}
+                            </option>
+                          ))}
+                        </select>
+                        {row.carryoverSourceLabel && (
+                          <div className="mt-1 text-[11px] text-emerald-700">
+                            Carryover from approved: {row.carryoverSourceLabel}
+                          </div>
+                        )}
+                        {hasError && <div className="mt-1 text-xs text-red-700">{calc.errors[0]}</div>}
                       </td>
+                      <td className="py-2.5 px-2 whitespace-nowrap">
+                        <span
+                          className={`text-xs font-semibold ${
+                            row.productCode === 'MS' ? 'text-emerald-700' : 'text-amber-700'
+                          }`}
+                        >
+                          {row.productCode}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3">
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          aria-label={`Opening reading for ${row.nozzleNumber}`}
+                          value={row.openingReading}
+                          disabled={isFormReadOnly}
+                          onChange={(e) => handleRowChange(row.localId, 'openingReading', e.target.value)}
+                          className={`w-28 ml-auto block text-right font-num text-xs px-2 py-1.5 bg-white border rounded focus:outline-none disabled:bg-slate-100 ${
+                            isOpeningOverridden ? 'border-amber-400' : 'border-slate-300'
+                          }`}
+                        />
+                      </td>
+                      <td className="py-2.5 px-3">
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          aria-label={`Closing reading for ${row.nozzleNumber}`}
+                          value={row.closingReading}
+                          disabled={isFormReadOnly}
+                          onChange={(e) => handleRowChange(row.localId, 'closingReading', e.target.value)}
+                          className={`w-28 ml-auto block text-right font-num text-xs px-2 py-1.5 bg-white border rounded focus:outline-none disabled:bg-slate-100 ${
+                            hasError ? 'border-red-400' : 'border-slate-300'
+                          }`}
+                        />
+                      </td>
+                      <td className="py-2.5 px-2 text-center">
+                        <input
+                          type="checkbox"
+                          checked={row.isRollover}
+                          disabled={isFormReadOnly}
+                          aria-label={`Meter rollover flag for ${row.nozzleNumber}`}
+                          onChange={(e) => handleRowChange(row.localId, 'isRollover', e.target.checked)}
+                          className="accent-slate-900"
+                        />
+                      </td>
+                      <td className="py-2.5 px-3">
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          aria-label={`Testing quantity for ${row.nozzleNumber}`}
+                          value={row.testingQty}
+                          disabled={isFormReadOnly}
+                          onChange={(e) => handleRowChange(row.localId, 'testingQty', e.target.value)}
+                          className="w-20 ml-auto block text-right font-num text-xs px-2 py-1.5 bg-white border border-slate-300 rounded focus:outline-none disabled:bg-slate-100"
+                        />
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-num text-xs font-medium text-slate-900 whitespace-nowrap">
+                        {formatIndianNumber(calc.netLitres, 2)}
+                      </td>
+                      <td className="py-2.5 px-3">
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          aria-label={`Selling rate for ${row.nozzleNumber}`}
+                          value={row.sellingRate}
+                          disabled={isFormReadOnly || !canEditRate}
+                          title={
+                            canEditRate
+                              ? 'Editable by Super Admin only'
+                              : 'Locked: Rate field is editable by Super Admin only (auto-populated from Fuel Rates)'
+                          }
+                          onChange={(e) => handleRowChange(row.localId, 'sellingRate', e.target.value)}
+                          className="w-24 ml-auto block text-right font-num text-xs px-2 py-1.5 bg-white border border-slate-300 rounded focus:outline-none disabled:bg-slate-100 disabled:text-slate-600"
+                        />
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-num text-xs font-semibold text-slate-900 whitespace-nowrap">
+                        {formatINR(calc.salesAmount)}
+                      </td>
+                      {!isFormReadOnly && (
+                        <td className="py-2.5 px-3 text-center">
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveRow(row.localId)}
+                            disabled={rows.length <= 1}
+                            aria-label={`Remove row ${row.nozzleNumber}`}
+                            className="p-1 text-slate-400 hover:text-red-600 disabled:opacity-30"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </td>
+                      )}
+                    </tr>
+
+                    {(isOpeningOverridden || row.isRollover) && (
+                      <tr className="bg-amber-50/70">
+                        <td colSpan={isFormReadOnly ? 9 : 10} className="px-4 py-2.5 text-xs space-y-2">
+                          {isOpeningOverridden && (
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-semibold text-amber-900">
+                                Opening Override Warning (Suggested: {row.suggestedOpeningReading}):
+                              </span>
+                              <input
+                                type="text"
+                                disabled={isFormReadOnly}
+                                value={row.openingOverrideReason}
+                                onChange={(e) =>
+                                  handleRowChange(row.localId, 'openingOverrideReason', e.target.value)
+                                }
+                                placeholder="Mandatory reason for overriding carried-over opening meter"
+                                className="flex-1 min-w-[260px] px-2.5 py-1 text-xs border border-amber-300 rounded bg-white"
+                              />
+                            </div>
+                          )}
+                          {row.isRollover && (
+                            <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                              <input
+                                type="number"
+                                step="0.01"
+                                disabled={isFormReadOnly || !canEditMeterCap}
+                                title={canEditMeterCap ? 'Meter Capacity (Super Admin editable)' : 'Configured meter capacity (Super Admin only)'}
+                                value={row.meterCapacity}
+                                onChange={(e) => handleRowChange(row.localId, 'meterCapacity', e.target.value)}
+                                placeholder="Meter Capacity (e.g., 999999.99)"
+                                className="px-2.5 py-1 text-xs font-num border border-amber-300 rounded bg-white disabled:bg-slate-100"
+                              />
+                              <input
+                                type="text"
+                                disabled={isFormReadOnly}
+                                value={row.rolloverReference}
+                                onChange={(e) => handleRowChange(row.localId, 'rolloverReference', e.target.value)}
+                                placeholder="Rollover authorization reference *"
+                                className="px-2.5 py-1 text-xs border border-amber-300 rounded bg-white"
+                              />
+                              <input
+                                type="text"
+                                disabled={isFormReadOnly}
+                                value={row.rolloverReason}
+                                onChange={(e) => handleRowChange(row.localId, 'rolloverReason', e.target.value)}
+                                placeholder="Rollover explanation / calibration note *"
+                                className="px-2.5 py-1 text-xs border border-amber-300 rounded bg-white"
+                              />
+                            </div>
+                          )}
+                        </td>
+                      </tr>
                     )}
-                  </tr>
+                  </React.Fragment>
                 );
               })}
             </tbody>
           </table>
         </div>
 
-        {/* Automatic MS, HSD & Combined Totals Footer */}
+        {/* Totals Footer */}
         <div className="bg-slate-50 border-t border-slate-200 px-5 py-4 grid grid-cols-1 md:grid-cols-3 gap-4">
           <div className="bg-white border border-slate-200 rounded-md p-3.5">
             <div className="text-xs font-medium text-emerald-700">Total MS (Petrol)</div>
@@ -708,11 +1007,11 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
           </div>
         </div>
 
-        {/* Action Bar */}
-        {!isLocked && (
+        {/* Action Bar (DRAFT only) */}
+        {!isFormReadOnly && (
           <div className="px-5 py-4 border-t border-slate-200 bg-white flex flex-wrap items-center justify-between gap-3">
             <div>
-              {selectedTx && (selectedTx.status === 'draft' || isSuperAdmin) && (
+              {selectedTx && selectedTx.status === 'draft' && (
                 <button
                   type="button"
                   onClick={() => setConfirmAction({ mode: 'delete' })}
@@ -720,7 +1019,7 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
                   className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-red-700 bg-white border border-red-200 rounded-md hover:bg-red-50 transition-colors whitespace-nowrap"
                 >
                   <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                  Delete Shift
+                  Delete Draft Shift
                 </button>
               )}
             </div>
@@ -733,7 +1032,7 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap disabled:opacity-50"
               >
                 <Save className="w-3.5 h-3.5" aria-hidden="true" />
-                Save Draft
+                {saving ? 'Saving...' : 'Save Draft'}
               </button>
 
               <button
@@ -743,46 +1042,83 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 transition-colors whitespace-nowrap disabled:opacity-50"
               >
                 <Send className="w-3.5 h-3.5" aria-hidden="true" />
-                {selectedTx?.status === 'submitted' ? 'Update Submitted Entry' : 'Submit Shift'}
+                Submit for Review
               </button>
-
-              {isSuperAdmin && selectedTx && selectedTx.status !== 'approved' && (
-                <button
-                  type="button"
-                  onClick={() => setConfirmAction({ mode: 'approve' })}
-                  disabled={saving || validationErrors.length > 0}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-emerald-700 rounded-md hover:bg-emerald-800 transition-colors whitespace-nowrap disabled:opacity-50"
-                >
-                  <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
-                  Approve &amp; Lock
-                </button>
-              )}
             </div>
           </div>
         )}
       </div>
 
+      {/* Reason Modal for Return / Unlock */}
+      {(confirmAction?.mode === 'return' || confirmAction?.mode === 'unlock') && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4" role="dialog" aria-modal="true">
+          <div className="bg-white border border-slate-200 rounded-lg max-w-md w-full p-6 shadow-lg space-y-4">
+            <h3 className="font-display text-base font-bold text-slate-900">
+              {confirmAction.mode === 'unlock'
+                ? 'Exceptional Unlock of Approved Shift'
+                : 'Return Submitted Shift for Correction'}
+            </h3>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              {confirmAction.mode === 'unlock'
+                ? 'Original approval history will be preserved. Enter a mandatory audit reason (min 5 characters); re-approval will be required after correction.'
+                : 'Enter a mandatory reason explaining what the Shift Operator must correct before resubmitting.'}
+            </p>
+            <textarea
+              rows={3}
+              value={actionReason}
+              onChange={(e) => setActionReason(e.target.value)}
+              placeholder="Enter mandatory audit reason..."
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmAction(null)}
+                disabled={saving}
+                className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={saving || actionReason.trim().length < 5}
+                onClick={() =>
+                  void persistShift('draft', {
+                    isReturnForCorrection: confirmAction.mode === 'return',
+                    isExceptionalUnlock: confirmAction.mode === 'unlock',
+                    reason: actionReason.trim(),
+                  })
+                }
+                className="px-4 py-2 text-xs font-semibold text-white bg-amber-700 rounded-md hover:bg-amber-800 disabled:opacity-50"
+              >
+                {saving ? 'Processing...' : confirmAction.mode === 'unlock' ? 'Confirm Audited Unlock' : 'Return to Draft'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <ConfirmDialog
-        open={confirmAction !== null}
+        open={confirmAction !== null && confirmAction.mode !== 'return' && confirmAction.mode !== 'unlock'}
         title={
           confirmAction?.mode === 'delete'
-            ? 'Delete Retail Shift Entry?'
+            ? 'Delete Draft Retail Shift?'
             : confirmAction?.mode === 'approve'
-            ? 'Approve and Lock Retail Shift?'
-            : 'Submit Retail Shift Readings?'
+            ? 'Approve & Hard-Lock Retail Shift?'
+            : 'Submit Retail Shift for Review?'
         }
         description={
           confirmAction?.mode === 'delete'
-            ? 'This permanently removes the shift header and all linked nozzle readings from Firestore. An audit log entry will be recorded.'
+            ? 'This removes the unsubmitted DRAFT shift header and nozzle readings from Firestore. An audit entry will be recorded.'
             : confirmAction?.mode === 'approve'
-            ? `Approve ${formatINR(liveTotals.totalAmount)} (${formatIndianNumber(liveTotals.totalLitres, 2)} L) for ${formatDateDDMMYYYY(businessDate)}? Operators will not be able to edit approved records.`
-            : `Submit ${formatINR(liveTotals.totalAmount)} (${formatIndianNumber(liveTotals.totalLitres, 2)} L) for ${formatDateDDMMYYYY(businessDate)}? Once submitted, Operators cannot modify this shift.`
+            ? `Approve and permanently hard-lock ${formatINR(liveTotals.totalAmount)} (${formatIndianNumber(liveTotals.totalLitres, 2)} L) for ${formatDateDDMMYYYY(businessDate)}?`
+            : `Submit ${formatINR(liveTotals.totalAmount)} (${formatIndianNumber(liveTotals.totalLitres, 2)} L) for ${formatDateDDMMYYYY(businessDate)}? Ordinary editing will be disabled until reviewed.`
         }
         confirmLabel={
           confirmAction?.mode === 'delete'
-            ? 'Delete Permanently'
+            ? 'Delete Draft'
             : confirmAction?.mode === 'approve'
-            ? 'Approve Shift'
+            ? 'Approve & Hard-Lock'
             : 'Submit Shift'
         }
         variant={confirmAction?.mode === 'delete' ? 'danger' : 'default'}
@@ -794,6 +1130,12 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
           else void persistShift('submitted');
         }}
       />
+
+      {!isSuperAdmin && (
+        <p className="text-[11px] text-slate-500">
+          Note: Selling Rate (₹/L) and Meter Rollover Capacity are protected fields editable by Super Admin only.
+        </p>
+      )}
     </div>
   );
 };

@@ -1,25 +1,32 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  AlertCircle,
-  CheckCircle2,
   ClipboardCheck,
   Lock,
+  Send,
   ShieldCheck,
+  Unlock,
 } from 'lucide-react';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { ScreenToastBar } from '../components/ScreenToastBar';
+import { useScreenToast } from '../context/ToastContext';
 import { parseFriendlyError } from '../firebase';
+import { hasPermission } from '../security/rbac';
 import { saveDailyClosingRecord } from '../services/firestoreService';
 import type {
   CashDenomination,
   CollectionEntry,
+  CreditLedgerEntry,
   DailyClosing,
   DailyClosingStatus,
   ExpenseEntry,
+  Lubricant2TMeterReading,
+  LubricantTransaction,
   RetailNozzleReading,
   RetailTransaction,
   UserProfile,
+  UserRole,
 } from '../types/models';
-import { buildDailySummary } from '../utils/calculations';
+import { buildDailySummary, DEFAULT_PETTY_CASH_FLOAT } from '../utils/calculations';
 import {
   formatDateDDMMYYYY,
   formatINR,
@@ -30,32 +37,46 @@ import {
 interface DailySummaryScreenProps {
   stationId: string;
   businessDate: string;
+  pettyCashFloat?: number;
   onSelectBusinessDate: (date: string) => void;
   transactions: RetailTransaction[];
   readings: RetailNozzleReading[];
   collections: CollectionEntry[];
+  creditLedger: CreditLedgerEntry[];
   expenses: ExpenseEntry[];
   denominations: CashDenomination[];
   closings: DailyClosing[];
+  lubricantTransactions: LubricantTransaction[];
+  lubricant2TReadings: Lubricant2TMeterReading[];
   userProfile: UserProfile;
-  isSuperAdmin: boolean;
+  effectiveRole: UserRole;
   onDataChanged: () => Promise<void>;
 }
 
 export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
   stationId,
   businessDate,
+  pettyCashFloat = DEFAULT_PETTY_CASH_FLOAT,
   onSelectBusinessDate,
   transactions,
   readings,
   collections,
+  creditLedger,
   expenses,
   denominations,
   closings,
+  lubricantTransactions,
+  lubricant2TReadings,
   userProfile,
-  isSuperAdmin,
+  effectiveRole,
   onDataChanged,
 }) => {
+  const { toasts, notify, dismiss } = useScreenToast('dailySummary');
+  const canSubmit = hasPermission(effectiveRole, 'submit.dailyClosing');
+  const canClose = hasPermission(effectiveRole, 'approve.dailyClose');
+  const canVerify = hasPermission(effectiveRole, 'approve.dailyVerify');
+  const canReopen = hasPermission(effectiveRole, 'reopen.closedBusinessDay');
+
   const existingClosing = useMemo(
     () => closings.find((c) => c.businessDate === businessDate) ?? null,
     [closings, businessDate]
@@ -70,6 +91,10 @@ export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
       expenses: expenses.filter((e) => e.businessDate === businessDate),
       denomination: denominations.find((d) => d.businessDate === businessDate) ?? null,
       closing: existingClosing,
+      creditLedger,
+      lubricantTransactions,
+      lubricant2TReadings,
+      pettyCashFloat,
     });
   }, [
     businessDate,
@@ -79,27 +104,28 @@ export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
     expenses,
     denominations,
     existingClosing,
+    creditLedger,
+    lubricantTransactions,
+    lubricant2TReadings,
+    pettyCashFloat,
   ]);
 
   const [remarks, setRemarks] = useState('');
   const [saving, setSaving] = useState(false);
   const [confirmTargetStatus, setConfirmTargetStatus] = useState<DailyClosingStatus | null>(null);
-  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [reopenModalOpen, setReopenModalOpen] = useState(false);
+  const [reopenReason, setReopenReason] = useState('');
 
   useEffect(() => {
-    setFeedback(null);
     setRemarks(existingClosing?.remarks || '');
   }, [businessDate, existingClosing]);
 
-  const isLocked = Boolean(
-    existingClosing &&
-      (existingClosing.status === 'closed' || existingClosing.status === 'verified') &&
-      !isSuperAdmin
+  const isClosedOrVerified = Boolean(
+    existingClosing && (existingClosing.status === 'closed' || existingClosing.status === 'verified')
   );
 
-  const handleSaveClosing = async (targetStatus: DailyClosingStatus) => {
+  const handleSaveClosing = async (targetStatus: DailyClosingStatus, reason?: string) => {
     setSaving(true);
-    setFeedback(null);
     try {
       await saveDailyClosingRecord({
         existing: existingClosing,
@@ -113,23 +139,38 @@ export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
         totalFuelSales: consolidated.retail.totalAmount,
         cashCollections: consolidated.collections.cashTotal,
         digitalCollections: consolidated.collections.digitalTotal,
+        upiCollections: consolidated.collections.paytmUpiTotal,
+        cardPosCollections: consolidated.collections.cardTotal,
         creditSales: consolidated.collections.creditReceivablesTotal,
+        creditCollections: consolidated.creditCollectionsReceived,
+        lubricantsCash: consolidated.lubricantsCash,
+        lubricantsSales: consolidated.lubricantsSales,
         totalCollections: consolidated.collections.overallRecordedTotal,
         totalExpenses: consolidated.expenses.totalExpenses,
+        cashDrawerExpenses: consolidated.expenses.cashExpenses,
+        pettyCashExpenses: consolidated.expenses.pettyCashExpenses,
+        bankDigitalExpenses: consolidated.expenses.bankExpenses + consolidated.expenses.digitalExpenses,
+        pettyCashFloat,
         expectedCash: consolidated.expectedCashInHand,
         actualCash: consolidated.actualPhysicalCash,
         cashDifference: consolidated.cashDifference,
         remarks,
+        reason,
         actorUid: userProfile.uid,
         actorName: userProfile.displayName,
+        actorRole: effectiveRole,
       });
       await onDataChanged();
-      setFeedback({
-        type: 'success',
-        text: `Daily closing statement for ${formatDateDDMMYYYY(businessDate)} saved as ${targetStatus.toUpperCase()}.`,
-      });
+      notify(
+        'success',
+        reason
+          ? `Business day ${formatDateDDMMYYYY(businessDate)} reopened with full audit trail.`
+          : `Daily closing statement for ${formatDateDDMMYYYY(businessDate)} saved as ${targetStatus.toUpperCase()}.`
+      );
+      setReopenModalOpen(false);
+      setReopenReason('');
     } catch (err) {
-      setFeedback({ type: 'error', text: parseFriendlyError(err) });
+      notify('error', parseFriendlyError(err));
     } finally {
       setSaving(false);
       setConfirmTargetStatus(null);
@@ -138,6 +179,8 @@ export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
 
   return (
     <div className="space-y-6">
+      <ScreenToastBar toasts={toasts} onDismiss={dismiss} />
+
       {/* Header Status Strip */}
       <div className="bg-white border border-slate-200 rounded-lg p-5 flex flex-wrap items-center justify-between gap-4">
         <div>
@@ -145,12 +188,12 @@ export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
             Consolidated Daily Closing Statement — {formatDateDDMMYYYY(businessDate)}
           </h2>
           <p className="mt-0.5 text-xs text-slate-500">
-            Calculated directly from saved Firestore retail readings, payment collections, cash denominations, and daily expenses.
+            Single authoritative financial reconciliation · Lifecycle: OPEN → SUBMITTED → CLOSED → VERIFIED
           </p>
         </div>
-        <div className="flex items-center gap-4 text-xs">
+        <div className="flex flex-wrap items-center gap-3 text-xs">
           <div>
-            <span className="text-slate-500">Closing Status: </span>
+            <span className="text-slate-500">Day Status: </span>
             <strong
               className={
                 consolidated.closingStatus === 'verified'
@@ -163,7 +206,7 @@ export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
               {consolidated.closingStatus.toUpperCase()}
             </strong>
           </div>
-          <span aria-hidden="true" className="text-slate-300">|</span>
+          <span className="text-slate-300">|</span>
           <div>
             <span className="text-slate-500">Reconciliation: </span>
             <strong
@@ -181,190 +224,171 @@ export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
         </div>
       </div>
 
-      {feedback && (
-        <div
-          role="status"
-          className={`p-3.5 rounded-md border flex items-start gap-2.5 text-sm ${
-            feedback.type === 'success'
-              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-              : 'bg-red-50 border-red-200 text-red-800'
-          }`}
-        >
-          {feedback.type === 'success' ? (
-            <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" aria-hidden="true" />
-          ) : (
-            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" aria-hidden="true" />
-          )}
-          <span>{feedback.text}</span>
+      {isClosedOrVerified && (
+        <div className="p-4 rounded-md border border-emerald-200 bg-emerald-50 flex flex-wrap items-center justify-between gap-3 text-xs text-emerald-950">
+          <div className="flex items-start gap-2">
+            <Lock className="w-4 h-4 shrink-0 mt-0.5 text-emerald-700" />
+            <span>
+              Business date <strong>{formatDateDDMMYYYY(businessDate)}</strong> is{' '}
+              <strong>{existingClosing?.status.toUpperCase()}</strong> and protected from ordinary editing.
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            {existingClosing?.status === 'closed' && canVerify && (
+              <button
+                type="button"
+                onClick={() => setConfirmTargetStatus('verified')}
+                className="inline-flex items-center gap-1 px-3 py-1.5 font-semibold text-white bg-emerald-700 rounded hover:bg-emerald-800"
+              >
+                <ShieldCheck className="w-3.5 h-3.5" /> Mark Verified
+              </button>
+            )}
+            {canReopen && (
+              <button
+                type="button"
+                onClick={() => setReopenModalOpen(true)}
+                className="inline-flex items-center gap-1 px-3 py-1.5 font-semibold text-amber-900 bg-amber-100 border border-amber-300 rounded hover:bg-amber-200"
+              >
+                <Unlock className="w-3.5 h-3.5" /> Reopen Business Day (Audited)
+              </button>
+            )}
+          </div>
         </div>
       )}
 
-      {isLocked && (
-        <div className="p-3.5 rounded-md border border-amber-200 bg-amber-50 flex items-start gap-2.5 text-sm text-amber-900">
-          <Lock className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" aria-hidden="true" />
-          <span>
-            This business date is marked <strong>{existingClosing?.status.toUpperCase()}</strong>. Only Super Admin can modify or re-verify closed statements.
-          </span>
+      {/* Separated Custody Balances Summary (Retail Cash vs Lubes Cash vs Petty Cash vs Digital vs Credit) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+        <div className="bg-white border border-slate-200 rounded-lg p-3.5">
+          <div className="text-[11px] text-slate-500">Retail Cash Drawer</div>
+          <div className="mt-1 font-num text-base font-bold text-slate-900">{formatINR(consolidated.custody.cashDrawerExpected)}</div>
+          <div className="text-[11px] text-slate-500">Retail cash − Drawer expenses</div>
         </div>
-      )}
+        <div className="bg-amber-50 border border-amber-200 rounded-lg p-3.5">
+          <div className="text-[11px] font-semibold text-amber-900">Petty Cash Float (Separate)</div>
+          <div className="mt-1 font-num text-base font-bold text-amber-950">{formatINR(consolidated.custody.pettyCashFloatRemaining)}</div>
+          <div className="text-[11px] text-amber-800 font-num">Opening {formatINR(pettyCashFloat)}</div>
+        </div>
+        <div className="bg-sky-50 border border-sky-200 rounded-lg p-3.5">
+          <div className="text-[11px] font-semibold text-sky-900">Lubricants Cash (Separate)</div>
+          <div className="mt-1 font-num text-base font-bold text-sky-950">{formatINR(consolidated.custody.lubricantsCashSeparate)}</div>
+          <div className="text-[11px] text-sky-800">Never merged into Retail cash</div>
+        </div>
+        <div className="bg-white border border-slate-200 rounded-lg p-3.5">
+          <div className="text-[11px] text-slate-500">UPI / Card POS</div>
+          <div className="mt-1 font-num text-base font-bold text-slate-900">{formatINR(consolidated.collections.digitalTotal)}</div>
+          <div className="text-[11px] text-slate-500 font-num">
+            UPI {formatINR(consolidated.collections.paytmUpiTotal)} · POS {formatINR(consolidated.collections.cardTotal)}
+          </div>
+        </div>
+        <div className="bg-white border border-slate-200 rounded-lg p-3.5">
+          <div className="text-[11px] text-slate-500">Credit Issued / Collected</div>
+          <div className="mt-1 font-num text-base font-bold text-slate-900">{formatINR(consolidated.collections.creditReceivablesTotal)}</div>
+          <div className="text-[11px] text-emerald-700 font-num">Collected: {formatINR(consolidated.creditCollectionsReceived)}</div>
+        </div>
+      </div>
 
-      {/* Statement Grid: 4 Distinct Accounting Categories (Sales, Collections/Receivables, Expenses, Cash Custody) */}
+      {/* 4 Authoritative Statement Sections */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* 1. Fuel Sales */}
         <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
           <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50">
-            <h3 className="font-display text-sm font-semibold text-slate-900">
-              1. Fuel Sales (Nozzle Meter Totals)
-            </h3>
+            <h3 className="font-display text-sm font-semibold text-slate-900">1. Fuel Sales (Nozzle Meter Totals)</h3>
           </div>
           <div className="p-5">
             <dl className="space-y-3 text-sm">
               <div className="flex items-center justify-between">
-                <dt className="text-slate-600">
-                  MS (Petrol) — <span className="font-num">{formatIndianNumber(consolidated.retail.msLitres, 2)} L</span>
-                </dt>
-                <dd className="font-num font-semibold text-slate-900">
-                  {formatINR(consolidated.retail.msAmount)}
-                </dd>
+                <dt className="text-slate-600">MS (Petrol) — <span className="font-num">{formatIndianNumber(consolidated.retail.msLitres, 2)} L</span></dt>
+                <dd className="font-num font-semibold text-slate-900">{formatINR(consolidated.retail.msAmount)}</dd>
               </div>
               <div className="flex items-center justify-between">
-                <dt className="text-slate-600">
-                  HSD (Diesel) — <span className="font-num">{formatIndianNumber(consolidated.retail.hsdLitres, 2)} L</span>
-                </dt>
-                <dd className="font-num font-semibold text-slate-900">
-                  {formatINR(consolidated.retail.hsdAmount)}
-                </dd>
+                <dt className="text-slate-600">HSD (Diesel) — <span className="font-num">{formatIndianNumber(consolidated.retail.hsdLitres, 2)} L</span></dt>
+                <dd className="font-num font-semibold text-slate-900">{formatINR(consolidated.retail.hsdAmount)}</dd>
               </div>
               <div className="pt-3 border-t border-slate-200 flex items-center justify-between text-base">
-                <dt className="font-semibold text-slate-900">
-                  Total Fuel Sales ({formatIndianNumber(consolidated.retail.totalLitres, 2)} L)
-                </dt>
-                <dd className="font-num font-bold text-slate-900">
-                  {formatINR(consolidated.retail.totalAmount)}
-                </dd>
+                <dt className="font-semibold text-slate-900">Total Fuel Sales ({formatIndianNumber(consolidated.retail.totalLitres, 2)} L)</dt>
+                <dd className="font-num font-bold text-slate-900">{formatINR(consolidated.retail.totalAmount)}</dd>
               </div>
             </dl>
           </div>
         </section>
 
-        {/* 2. Collections & Receivables */}
         <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
           <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50">
-            <h3 className="font-display text-sm font-semibold text-slate-900">
-              2. Collections &amp; Credit Receivables
-            </h3>
+            <h3 className="font-display text-sm font-semibold text-slate-900">2. Collections &amp; Credit Receivables</h3>
           </div>
           <div className="p-5">
             <dl className="space-y-2.5 text-sm">
-              {consolidated.collections.byMode.length === 0 ? (
-                <div className="text-slate-500 text-xs">No payment entries recorded for this date.</div>
-              ) : (
-                consolidated.collections.byMode.map((m) => (
-                  <div key={m.paymentModeId} className="flex items-center justify-between">
-                    <dt className="text-slate-600">
-                      {m.paymentModeName}{' '}
-                      <span className="text-xs text-slate-400">
-                        ({m.modeCategory === 'credit' ? 'Receivable' : m.modeCategory})
-                      </span>
-                    </dt>
-                    <dd className="font-num font-medium text-slate-900">{formatINR(m.totalAmount)}</dd>
-                  </div>
-                ))
-              )}
-
-              <div className="pt-3 border-t border-slate-200 flex items-center justify-between">
-                <dt className="text-slate-700 font-medium">Received Collections (Cash + Digital)</dt>
-                <dd className="font-num font-semibold text-slate-900">
-                  {formatINR(consolidated.collections.receivedCollectionsTotal)}
-                </dd>
+              <div className="flex items-center justify-between">
+                <dt className="text-slate-600">Retail Cash Collections</dt>
+                <dd className="font-num font-medium text-slate-900">{formatINR(consolidated.collections.cashTotal)}</dd>
+              </div>
+              <div className="flex items-center justify-between">
+                <dt className="text-slate-600">UPI / Digital Wallet Collections</dt>
+                <dd className="font-num font-medium text-slate-900">{formatINR(consolidated.collections.paytmUpiTotal)}</dd>
+              </div>
+              <div className="flex items-center justify-between">
+                <dt className="text-slate-600">Card / POS Collections</dt>
+                <dd className="font-num font-medium text-slate-900">{formatINR(consolidated.collections.cardTotal)}</dd>
               </div>
               <div className="flex items-center justify-between">
                 <dt className="text-amber-800 font-medium">Credit Sales (Receivables — Not Cash)</dt>
-                <dd className="font-num font-semibold text-amber-800">
-                  {formatINR(consolidated.collections.creditReceivablesTotal)}
-                </dd>
+                <dd className="font-num font-semibold text-amber-800">{formatINR(consolidated.collections.creditReceivablesTotal)}</dd>
               </div>
-              <div className="pt-2 border-t border-slate-100 flex items-center justify-between">
-                <dt className="text-xs text-slate-500">Fuel Sales − (Collections + Credit)</dt>
-                <dd className="font-num text-xs font-semibold text-slate-700">
-                  {formatINR(consolidated.salesVsAccountedDifference)}
-                </dd>
+              <div className="pt-2 border-t border-slate-200 flex items-center justify-between text-xs">
+                <dt className="text-slate-500">Fuel Sales − (Cash + Digital + Credit)</dt>
+                <dd className="font-num font-semibold text-slate-800">{formatINR(consolidated.salesVsAccountedDifference)}</dd>
               </div>
             </dl>
           </div>
         </section>
 
-        {/* 3. Operational Expenses */}
         <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
           <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50">
-            <h3 className="font-display text-sm font-semibold text-slate-900">
-              3. Daily Operational Expenses
-            </h3>
+            <h3 className="font-display text-sm font-semibold text-slate-900">3. Operational Expenses (Custody-Separated)</h3>
           </div>
-          <div className="p-5 space-y-3 text-sm">
-            <dl className="space-y-2.5">
+          <div className="p-5">
+            <dl className="space-y-2.5 text-sm">
               <div className="flex items-center justify-between">
                 <dt className="text-slate-600">Paid from Cash Drawer</dt>
-                <dd className="font-num font-medium text-slate-900">
-                  {formatINR(consolidated.expenses.cashExpenses)}
-                </dd>
+                <dd className="font-num font-medium text-slate-900">{formatINR(consolidated.expenses.cashExpenses)}</dd>
               </div>
               <div className="flex items-center justify-between">
-                <dt className="text-slate-600">Paid via Digital / Credit</dt>
+                <dt className="text-amber-800">Paid from Petty Cash Float (Separate)</dt>
+                <dd className="font-num font-medium text-amber-800">{formatINR(consolidated.expenses.pettyCashExpenses)}</dd>
+              </div>
+              <div className="flex items-center justify-between">
+                <dt className="text-slate-600">Paid via Bank / Digital / Credit</dt>
                 <dd className="font-num font-medium text-slate-900">
-                  {formatINR(consolidated.expenses.digitalExpenses + consolidated.expenses.creditExpenses)}
+                  {formatINR(consolidated.expenses.bankExpenses + consolidated.expenses.digitalExpenses + consolidated.expenses.creditExpenses)}
                 </dd>
               </div>
               <div className="pt-3 border-t border-slate-200 flex items-center justify-between text-base">
                 <dt className="font-semibold text-slate-900">Total Expenses</dt>
-                <dd className="font-num font-bold text-slate-900">
-                  {formatINR(consolidated.expenses.totalExpenses)}
-                </dd>
+                <dd className="font-num font-bold text-slate-900">{formatINR(consolidated.expenses.totalExpenses)}</dd>
               </div>
             </dl>
-            <p className="text-xs text-slate-500 leading-relaxed pt-1">
-              Note: Sales minus collections or expenses does not represent accounting profit. Fuel purchase cost, stock evaporation/dip variance, and taxes are outside daily shift cash reconciliation.
-            </p>
           </div>
         </section>
 
-        {/* 4. Cash Custody Reconciliation */}
         <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
           <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50">
-            <h3 className="font-display text-sm font-semibold text-slate-900">
-              4. Cash Custody &amp; Reconciliation
-            </h3>
+            <h3 className="font-display text-sm font-semibold text-slate-900">4. Cash Reconciliation (Actual − Expected)</h3>
           </div>
-          <div className="p-5 space-y-3 text-sm">
-            <dl className="space-y-2.5">
+          <div className="p-5">
+            <dl className="space-y-2.5 text-sm">
               <div className="flex items-center justify-between">
-                <dt className="text-slate-600">Cash Collections Received</dt>
-                <dd className="font-num font-medium text-slate-900">
-                  {formatINR(consolidated.collections.cashTotal)}
-                </dd>
+                <dt className="text-slate-600">Expected Cash (Retail Cash − Drawer Expenses)</dt>
+                <dd className="font-num font-semibold text-slate-900">{formatINR(consolidated.expectedCashInHand)}</dd>
               </div>
               <div className="flex items-center justify-between">
-                <dt className="text-slate-600">Less: Cash Expenses Paid</dt>
-                <dd className="font-num font-medium text-slate-900">
-                  {formatINR(consolidated.expenses.cashExpenses)}
+                <dt className="text-slate-600">Actual Cash (Physical Denomination Tally)</dt>
+                <dd className="font-num font-semibold text-slate-900">
+                  {consolidated.hasDenominationRecord ? formatINR(consolidated.actualPhysicalCash) : 'Not Counted Yet'}
                 </dd>
               </div>
-              <div className="flex items-center justify-between font-medium text-slate-900">
-                <dt>Expected Cash in Hand</dt>
-                <dd className="font-num font-semibold">{formatINR(consolidated.expectedCashInHand)}</dd>
-              </div>
-              <div className="flex items-center justify-between font-medium text-slate-900">
-                <dt>Actual Cash (Denomination Tally)</dt>
-                <dd className="font-num font-semibold">
-                  {consolidated.hasDenominationRecord
-                    ? formatINR(consolidated.actualPhysicalCash)
-                    : 'Not Counted Yet'}
-                </dd>
-              </div>
-              <div className="pt-3 border-t border-slate-200 flex items-center justify-between text-base">
-                <dt className="font-semibold text-slate-900">Reconciliation Difference</dt>
+              <div className="pt-3 border-t border-slate-200 flex items-center justify-between">
+                <dt className="font-semibold text-slate-900 text-xs">{consolidated.cashDifferenceLabel}</dt>
                 <dd
-                  className={`font-num font-bold ${
+                  className={`font-num text-base font-bold ${
                     !consolidated.hasDenominationRecord
                       ? 'text-amber-700'
                       : Math.abs(consolidated.cashDifference) < 0.01
@@ -384,145 +408,158 @@ export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
         </section>
       </div>
 
-      {/* Closing Sign-off Controls */}
+      {/* Daily Closing Controls */}
       <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="font-display text-sm font-semibold text-slate-900">
-            Daily Closing Sign-Off
-          </h3>
+          <h3 className="font-display text-sm font-semibold text-slate-900">Business-Day Closure Sign-Off</h3>
           {existingClosing && (
             <span className="text-xs text-slate-500">
-              Last Updated: {formatTimestampIST(existingClosing.updatedAt)}
+              Last Updated: {formatTimestampIST(existingClosing.updatedAt)} (v{existingClosing.recordVersion ?? 1})
             </span>
           )}
         </div>
-
-        <div>
-          <label htmlFor="closing-remarks" className="block text-xs font-medium text-slate-700 mb-1">
-            Closing Remarks / Reconciliation Notes
-          </label>
-          <textarea
-            id="closing-remarks"
-            rows={2}
-            disabled={isLocked}
-            value={remarks}
-            onChange={(e) => setRemarks(e.target.value)}
-            placeholder="Record cash deposit status, unresolved variance notes, or supervisor sign-off remarks"
-            className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-slate-900/15 focus:border-slate-900 disabled:bg-slate-100"
-          />
-        </div>
-
-        {!isLocked && (
-          <div className="flex flex-wrap items-center justify-end gap-3">
+        <textarea
+          rows={2}
+          disabled={isClosedOrVerified}
+          value={remarks}
+          onChange={(e) => setRemarks(e.target.value)}
+          placeholder="Record cash deposit reference, variance explanation, or supervisor sign-off remarks"
+          className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-md disabled:bg-slate-100"
+        />
+        {!isClosedOrVerified && (
+          <div className="flex flex-wrap items-center justify-end gap-2.5">
             <button
               type="button"
               onClick={() => void handleSaveClosing('open')}
               disabled={saving}
-              className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap"
+              className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md"
             >
-              Save as Open
+              Save Open
             </button>
-            <button
-              type="button"
-              onClick={() => setConfirmTargetStatus('closed')}
-              disabled={saving}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 transition-colors whitespace-nowrap"
-            >
-              <ClipboardCheck className="w-3.5 h-3.5" aria-hidden="true" />
-              Close Business Day
-            </button>
-            {isSuperAdmin && (
+            {canSubmit && (
+              <button
+                type="button"
+                onClick={() => setConfirmTargetStatus('submitted')}
+                disabled={saving}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-sky-700 rounded-md hover:bg-sky-800"
+              >
+                <Send className="w-3.5 h-3.5" /> Submit Day
+              </button>
+            )}
+            {canClose && (
+              <button
+                type="button"
+                onClick={() => setConfirmTargetStatus('closed')}
+                disabled={saving}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800"
+              >
+                <ClipboardCheck className="w-3.5 h-3.5" /> Close Business Day
+              </button>
+            )}
+            {canVerify && (
               <button
                 type="button"
                 onClick={() => setConfirmTargetStatus('verified')}
                 disabled={saving}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-emerald-700 rounded-md hover:bg-emerald-800 transition-colors whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-emerald-700 rounded-md hover:bg-emerald-800"
               >
-                <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
-                Mark Audit Verified
+                <ShieldCheck className="w-3.5 h-3.5" /> Verify &amp; Lock
               </button>
             )}
           </div>
         )}
       </div>
 
-      {/* Previous Business Dates Closing History */}
+      {/* Saved Daily Closings History */}
       <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
         <div className="px-5 py-3.5 border-b border-slate-200">
           <h3 className="font-display text-sm font-semibold text-slate-900">
             Saved Daily Closings History ({closings.length})
           </h3>
         </div>
-        {closings.length === 0 ? (
-          <div className="p-6 text-sm text-slate-500 text-center">
-            No daily closings saved yet. Complete the day&apos;s entries and click &ldquo;Close Business Day&rdquo;.
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse min-w-[780px]">
-              <thead>
-                <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
-                  <th className="py-2.5 px-4">Business Date</th>
-                  <th className="py-2.5 px-3 text-right">Total Fuel Sales</th>
-                  <th className="py-2.5 px-3 text-right">Cash + Digital</th>
-                  <th className="py-2.5 px-3 text-right">Credit</th>
-                  <th className="py-2.5 px-3 text-right">Expenses</th>
-                  <th className="py-2.5 px-3 text-right">Cash Diff</th>
-                  <th className="py-2.5 px-3">Status</th>
-                  <th className="py-2.5 px-4 text-right">View</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200 text-sm">
-                {closings.slice(0, 31).map((c) => (
-                  <tr
-                    key={c.id}
-                    className={c.businessDate === businessDate ? 'bg-slate-50' : 'hover:bg-slate-50/70'}
-                  >
-                    <td className="py-2.5 px-4 font-num font-medium text-slate-900">
-                      {formatDateDDMMYYYY(c.businessDate)}
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-num">{formatINR(c.totalFuelSales)}</td>
-                    <td className="py-2.5 px-3 text-right font-num">
-                      {formatINR(c.cashCollections + c.digitalCollections)}
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-num">{formatINR(c.creditSales)}</td>
-                    <td className="py-2.5 px-3 text-right font-num">{formatINR(c.totalExpenses)}</td>
-                    <td
-                      className={`py-2.5 px-3 text-right font-num font-medium ${
-                        Math.abs(c.cashDifference) < 0.01 ? 'text-emerald-700' : 'text-red-700'
-                      }`}
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse min-w-[780px] text-xs">
+            <thead>
+              <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                <th className="py-2.5 px-4">Business Date</th>
+                <th className="py-2.5 px-3 text-right">Fuel Sales</th>
+                <th className="py-2.5 px-3 text-right">Cash + Digital</th>
+                <th className="py-2.5 px-3 text-right">Credit</th>
+                <th className="py-2.5 px-3 text-right">Expenses</th>
+                <th className="py-2.5 px-3 text-right">Cash Diff</th>
+                <th className="py-2.5 px-3">Status</th>
+                <th className="py-2.5 px-4 text-right">Open</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200">
+              {closings.slice(0, 31).map((c) => (
+                <tr key={c.id} className={c.businessDate === businessDate ? 'bg-slate-50' : ''}>
+                  <td className="py-2 px-4 font-num font-medium text-slate-900">{formatDateDDMMYYYY(c.businessDate)}</td>
+                  <td className="py-2 px-3 text-right font-num">{formatINR(c.totalFuelSales)}</td>
+                  <td className="py-2 px-3 text-right font-num">{formatINR(c.cashCollections + c.digitalCollections)}</td>
+                  <td className="py-2 px-3 text-right font-num">{formatINR(c.creditSales)}</td>
+                  <td className="py-2 px-3 text-right font-num">{formatINR(c.totalExpenses)}</td>
+                  <td className={`py-2 px-3 text-right font-num font-semibold ${Math.abs(c.cashDifference) < 0.01 ? 'text-emerald-700' : 'text-red-700'}`}>
+                    {formatINR(c.cashDifference)}
+                  </td>
+                  <td className="py-2 px-3 font-semibold">{c.status.toUpperCase()}</td>
+                  <td className="py-2 px-4 text-right">
+                    <button
+                      type="button"
+                      onClick={() => onSelectBusinessDate(c.businessDate)}
+                      className="underline text-slate-700 hover:text-slate-900"
                     >
-                      {formatINR(c.cashDifference)}
-                    </td>
-                    <td className="py-2.5 px-3 text-xs font-semibold text-slate-700">
-                      {c.status.toUpperCase()}
-                    </td>
-                    <td className="py-2.5 px-4 text-right">
-                      <button
-                        type="button"
-                        onClick={() => onSelectBusinessDate(c.businessDate)}
-                        className="text-xs font-medium text-slate-700 hover:text-slate-900 underline"
-                      >
-                        Open Date
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
+                      Open Date
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       </div>
+
+      {/* Reopen Modal */}
+      {reopenModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4" role="dialog" aria-modal="true">
+          <div className="bg-white border border-slate-200 rounded-lg max-w-md w-full p-6 shadow-lg space-y-4">
+            <h3 className="font-display text-base font-bold text-slate-900">Reopen Closed/Verified Business Day</h3>
+            <p className="text-xs text-slate-600">
+              Reopening {formatDateDDMMYYYY(businessDate)} requires Owner/Admin/Super Admin authorization and a mandatory audit reason (min 5 chars).
+            </p>
+            <textarea
+              rows={3}
+              value={reopenReason}
+              onChange={(e) => setReopenReason(e.target.value)}
+              placeholder="Mandatory reason for reopening business day..."
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setReopenModalOpen(false)}
+                className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={saving || reopenReason.trim().length < 5}
+                onClick={() => void handleSaveClosing('open', reopenReason.trim())}
+                className="px-4 py-2 text-xs font-semibold text-white bg-amber-700 rounded-md disabled:opacity-50"
+              >
+                Confirm Reopen
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <ConfirmDialog
         open={confirmTargetStatus !== null}
-        title={
-          confirmTargetStatus === 'verified'
-            ? 'Mark Daily Closing as Audit Verified?'
-            : 'Close Business Day?'
-        }
-        description={`Save consolidated statement for ${formatDateDDMMYYYY(businessDate)} (Fuel Sales: ${formatINR(consolidated.retail.totalAmount)}, Cash Difference: ${formatINR(consolidated.cashDifference)}) as ${confirmTargetStatus?.toUpperCase()}?`}
-        confirmLabel={confirmTargetStatus === 'verified' ? 'Verify & Lock' : 'Close Day'}
+        title={`Transition Business Day to ${confirmTargetStatus?.toUpperCase()}?`}
+        description={`Save consolidated statement for ${formatDateDDMMYYYY(businessDate)} (Fuel Sales: ${formatINR(consolidated.retail.totalAmount)}, ${consolidated.cashDifferenceLabel}: ${formatINR(consolidated.cashDifference)}) as ${confirmTargetStatus?.toUpperCase()}?`}
+        confirmLabel={`Mark ${confirmTargetStatus?.toUpperCase()}`}
         busy={saving}
         onCancel={() => setConfirmTargetStatus(null)}
         onConfirm={() => {

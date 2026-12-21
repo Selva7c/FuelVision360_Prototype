@@ -1,0 +1,536 @@
+import React, { useMemo, useState } from 'react';
+import { AlertTriangle, CheckCircle2, Droplets, Edit2, Lock, Plus, X } from 'lucide-react';
+import { ScreenToastBar } from '../components/ScreenToastBar';
+import { useScreenToast } from '../context/ToastContext';
+import { parseFriendlyError } from '../firebase';
+import { canEditProtectedField, hasPermission } from '../security/rbac';
+import { save2TMeterReading, saveLubricantTransaction } from '../services/extendedModulesService';
+import type {
+  Lubricant2TMeterReading,
+  LubricantTransaction,
+  MasterDataBundle,
+  UserProfile,
+  UserRole,
+} from '../types/models';
+import { calculateLubricantsSummary } from '../utils/calculations';
+import { formatDateDDMMYYYY, formatINR, formatIndianNumber } from '../utils/formatting';
+
+interface LubricantsScreenProps {
+  stationId: string;
+  businessDate: string;
+  masterData: MasterDataBundle;
+  lubricantTransactions: LubricantTransaction[];
+  lubricant2TReadings: Lubricant2TMeterReading[];
+  userProfile: UserProfile;
+  effectiveRole: UserRole;
+  onDataChanged: () => Promise<void>;
+}
+
+export const LubricantsScreen: React.FC<LubricantsScreenProps> = ({
+  stationId,
+  businessDate,
+  masterData,
+  lubricantTransactions,
+  lubricant2TReadings,
+  userProfile,
+  effectiveRole,
+  onDataChanged,
+}) => {
+  const { toasts, notify, dismiss } = useScreenToast('lubricants');
+  const canEditRate = canEditProtectedField(effectiveRole, 'lubricant_unit_rate');
+  const canApprove = hasPermission(effectiveRole, 'approve.lubricantEntry');
+
+  const activeProducts = useMemo(
+    () => masterData.lubricantProducts.filter((p) => p.active),
+    [masterData.lubricantProducts]
+  );
+
+  const summary = useMemo(
+    () =>
+      calculateLubricantsSummary({
+        products: masterData.lubricantProducts,
+        transactions: lubricantTransactions,
+        twoTReadings: lubricant2TReadings,
+        businessDate,
+      }),
+    [masterData.lubricantProducts, lubricantTransactions, lubricant2TReadings, businessDate]
+  );
+
+  // SKU Transaction Form — Strictly avoids stale defaults like HP Koolgard / ₹295!
+  const [editingTx, setEditingTx] = useState<LubricantTransaction | null>(null);
+  const [productId, setProductId] = useState<string>('');
+  const [entryType, setEntryType] = useState<LubricantTransaction['entryType']>('sale');
+  const [quantity, setQuantity] = useState('');
+  const [unitRate, setUnitRate] = useState('');
+  const [paymentChannel, setPaymentChannel] = useState<LubricantTransaction['paymentChannel']>('cash');
+  const [invoiceRef, setInvoiceRef] = useState('');
+  const [remarks, setRemarks] = useState('');
+
+  // 2T Machine 1 Meter Form
+  const [m2tOpening, setM2tOpening] = useState('');
+  const [m2tClosing, setM2tClosing] = useState('');
+  const [m2tTesting, setM2tTesting] = useState('0');
+  const [m2tRate, setM2tRate] = useState('');
+  const [m2tChannel, setM2tChannel] = useState<Lubricant2TMeterReading['paymentChannel']>('cash');
+  const [m2tRemarks, setM2tRemarks] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  const selectedProduct = useMemo(
+    () => masterData.lubricantProducts.find((p) => p.id === productId) ?? null,
+    [masterData.lubricantProducts, productId]
+  );
+
+  const resetTxForm = () => {
+    setEditingTx(null);
+    setProductId('');
+    setEntryType('sale');
+    setQuantity('');
+    setUnitRate('');
+    setPaymentChannel('cash');
+    setInvoiceRef('');
+    setRemarks('');
+  };
+
+  // Load ACTUAL stored product, rate, and values on edit — NEVER override with generic form defaults!
+  const startEditTx = (tx: LubricantTransaction) => {
+    setEditingTx(tx);
+    setProductId(tx.productId);
+    setEntryType(tx.entryType);
+    setQuantity(String(tx.quantity));
+    setUnitRate(String(tx.unitRate));
+    setPaymentChannel(tx.paymentChannel);
+    setInvoiceRef(tx.invoiceOrReceiptRef || '');
+    setRemarks(tx.remarks || '');
+  };
+
+  const handleSelectProduct = (newId: string) => {
+    setProductId(newId);
+    const prod = masterData.lubricantProducts.find((p) => p.id === newId);
+    if (prod) {
+      setUnitRate(String(prod.mrp));
+    } else {
+      setUnitRate('');
+    }
+  };
+
+  const handleSaveTx = async (e: React.FormEvent, targetStatus: 'draft' | 'submitted' = 'submitted') => {
+    e.preventDefault();
+    if (!selectedProduct) {
+      notify('error', 'Select an explicit lubricant SKU before saving.');
+      return;
+    }
+    setSaving(true);
+    try {
+      await saveLubricantTransaction({
+        existing: editingTx,
+        stationId,
+        businessDate,
+        product: selectedProduct,
+        entryType,
+        quantity: Number(quantity),
+        unitRate: Number(unitRate || selectedProduct.mrp),
+        paymentChannel: entryType === 'sale' ? paymentChannel : 'na',
+        invoiceOrReceiptRef: invoiceRef,
+        targetStatus,
+        remarks,
+        actorUid: userProfile.uid,
+        actorName: userProfile.displayName,
+        actorRole: effectiveRole,
+      });
+      await onDataChanged();
+      resetTxForm();
+      notify('success', `Lubricant ${entryType} recorded for ${selectedProduct.name}.`);
+    } catch (err) {
+      notify('error', parseFriendlyError(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleApproveTx = async (tx: LubricantTransaction) => {
+    const prod = masterData.lubricantProducts.find((p) => p.id === tx.productId);
+    if (!prod) return;
+    setSaving(true);
+    try {
+      await saveLubricantTransaction({
+        existing: tx,
+        stationId,
+        businessDate: tx.businessDate,
+        product: prod,
+        entryType: tx.entryType,
+        quantity: tx.quantity,
+        unitRate: tx.unitRate,
+        paymentChannel: tx.paymentChannel,
+        invoiceOrReceiptRef: tx.invoiceOrReceiptRef,
+        targetStatus: 'approved',
+        remarks: tx.remarks,
+        actorUid: userProfile.uid,
+        actorName: userProfile.displayName,
+        actorRole: effectiveRole,
+      });
+      await onDataChanged();
+      notify('success', `Approved and locked lubricant entry for ${tx.productName}.`);
+    } catch (err) {
+      notify('error', parseFriendlyError(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSave2TMeter = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      await save2TMeterReading({
+        existing: null,
+        stationId,
+        businessDate,
+        machineName: '2T Machine 1',
+        openingMeter: Number(m2tOpening),
+        closingMeter: Number(m2tClosing),
+        testingQty: Number(m2tTesting),
+        ratePerLitre: Number(m2tRate),
+        paymentChannel: m2tChannel,
+        targetStatus: 'submitted',
+        remarks: m2tRemarks,
+        actorUid: userProfile.uid,
+        actorName: userProfile.displayName,
+        actorRole: effectiveRole,
+      });
+      await onDataChanged();
+      setM2tOpening('');
+      setM2tClosing('');
+      setM2tRemarks('');
+      notify('success', '2T Machine 1 meter entry submitted.');
+    } catch (err) {
+      notify('error', parseFriendlyError(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <ScreenToastBar toasts={toasts} onDismiss={dismiss} />
+
+      {/* 14-12-2026 & 17-12-2026 Baseline Integrity Notice */}
+      <div className="p-4 rounded-md border border-amber-200 bg-amber-50 text-xs text-amber-950 flex items-start gap-2.5">
+        <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
+        <div>
+          <div className="font-semibold">Historical Baseline Preservation &amp; HP SKUTEX 800 ML Notice</div>
+          <p className="mt-0.5 leading-relaxed">
+            Closing Stock = Opening Stock + Purchases − Sales − Approved Write-offs ± Approved Adjustments. Daily Lubricants Cash is strictly separated from Retail Fuel Cash custody. Any historical 14-12-2026 / 17-12-2026 workbook variance (including HP SKUTEX 800 ML opening stock 10 vs 9 / 14.00 references) is flagged as unverified without silent alteration because the external source workbook is not attached in this session.
+          </p>
+        </div>
+      </div>
+
+      {/* Separated Lubes Custody KPIs */}
+      <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
+        <div className="bg-white border border-slate-200 rounded-lg p-4">
+          <div className="text-xs text-slate-500">Total Lubes Sales ({formatDateDDMMYYYY(businessDate)})</div>
+          <div className="mt-1 font-num text-xl font-bold text-slate-900">{formatINR(summary.totalSalesAmount)}</div>
+        </div>
+        <div className="bg-sky-50 border border-sky-200 rounded-lg p-4">
+          <div className="text-xs font-semibold text-sky-900">Lubes Cash (Separate Custody)</div>
+          <div className="mt-1 font-num text-xl font-bold text-sky-950">{formatINR(summary.lubesCashAmount)}</div>
+          <div className="text-[11px] text-sky-800">Not merged with Retail cash</div>
+        </div>
+        <div className="bg-white border border-slate-200 rounded-lg p-4">
+          <div className="text-xs text-slate-500">Lubes Digital / Credit</div>
+          <div className="mt-1 font-num text-xl font-bold text-slate-900">
+            {formatINR(summary.lubesDigitalAmount + summary.lubesCreditAmount)}
+          </div>
+        </div>
+        <div className="bg-white border border-slate-200 rounded-lg p-4">
+          <div className="text-xs text-slate-500">2T Machine 1 Sales</div>
+          <div className="mt-1 font-num text-xl font-bold text-slate-900">{formatINR(summary.twoTMachineSalesAmount)}</div>
+        </div>
+      </div>
+
+      {/* Entry Forms */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+        <form onSubmit={(e) => void handleSaveTx(e, 'submitted')} className="bg-white border border-slate-200 rounded-lg p-5 space-y-3 text-xs">
+          <div className="flex items-center justify-between">
+            <h2 className="font-display text-sm font-bold text-slate-900 flex items-center gap-2">
+              <Droplets className="w-4 h-4 text-sky-600" />
+              {editingTx ? `Edit Stored Entry (${editingTx.productName})` : 'Record Lubricant Sale / Purchase / Adjustment'}
+            </h2>
+            {editingTx && (
+              <button type="button" onClick={resetTxForm} className="inline-flex items-center gap-1 text-slate-500">
+                <X className="w-3.5 h-3.5" /> Cancel
+              </button>
+            )}
+          </div>
+
+          <select
+            required
+            value={productId}
+            onChange={(e) => handleSelectProduct(e.target.value)}
+            className="w-full px-3 py-2 border border-slate-300 rounded-md"
+          >
+            <option value="">— Select Lubricant SKU (No silent default) —</option>
+            {activeProducts.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.skuCode} · {p.name} ({p.packSize}) — MRP {formatINR(p.mrp)}
+              </option>
+            ))}
+          </select>
+
+          <div className="grid grid-cols-3 gap-2">
+            <select
+              value={entryType}
+              onChange={(e) => setEntryType(e.target.value as LubricantTransaction['entryType'])}
+              className="px-2.5 py-2 border border-slate-300 rounded-md"
+            >
+              <option value="sale">Daily Sale</option>
+              <option value="purchase">Purchase</option>
+              <option value="write_off">Write-Off</option>
+              <option value="adjustment">Adjustment</option>
+            </select>
+            <input
+              type="number"
+              step="0.01"
+              min="0.01"
+              required
+              value={quantity}
+              onChange={(e) => setQuantity(e.target.value)}
+              placeholder="Quantity *"
+              className="px-2.5 py-2 border border-slate-300 rounded-md font-num"
+            />
+            <input
+              type="number"
+              step="0.01"
+              min="0"
+              required
+              disabled={!canEditRate}
+              title={canEditRate ? 'Editable by Super Admin only' : 'Auto-populated from SKU MRP (Super Admin only override)'}
+              value={unitRate}
+              onChange={(e) => setUnitRate(e.target.value)}
+              placeholder="Rate / MRP"
+              className="px-2.5 py-2 border border-slate-300 rounded-md font-num disabled:bg-slate-100"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <select
+              value={paymentChannel}
+              onChange={(e) => setPaymentChannel(e.target.value as LubricantTransaction['paymentChannel'])}
+              disabled={entryType !== 'sale'}
+              className="px-2.5 py-2 border border-slate-300 rounded-md disabled:bg-slate-100"
+            >
+              <option value="cash">Lubes Cash (Separate)</option>
+              <option value="upi">UPI / Digital</option>
+              <option value="card_pos">Card / POS</option>
+              <option value="credit">Credit</option>
+            </select>
+            <input
+              type="text"
+              value={invoiceRef}
+              onChange={(e) => setInvoiceRef(e.target.value)}
+              placeholder="Invoice / Receipt Ref"
+              className="px-2.5 py-2 border border-slate-300 rounded-md font-num"
+            />
+          </div>
+
+          <input
+            type="text"
+            value={remarks}
+            onChange={(e) => setRemarks(e.target.value)}
+            placeholder="Remarks"
+            className="w-full px-3 py-2 border border-slate-300 rounded-md"
+          />
+
+          <button
+            type="submit"
+            disabled={saving || !selectedProduct}
+            className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 font-semibold text-white bg-slate-900 rounded-md hover:bg-slate-800 disabled:opacity-50"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            {editingTx ? 'Update Entry' : 'Submit Lubricant Entry'}
+          </button>
+        </form>
+
+        {/* 2T Machine 1 Meter Entry */}
+        <form onSubmit={handleSave2TMeter} className="bg-white border border-slate-200 rounded-lg p-5 space-y-3 text-xs">
+          <h2 className="font-display text-sm font-bold text-slate-900">2T Machine 1 — Meter Reading Entry</h2>
+          <div className="grid grid-cols-2 gap-2">
+            <input
+              type="number"
+              step="0.01"
+              min="0"
+              required
+              value={m2tOpening}
+              onChange={(e) => setM2tOpening(e.target.value)}
+              placeholder="Opening Meter *"
+              className="px-2.5 py-2 border border-slate-300 rounded-md font-num"
+            />
+            <input
+              type="number"
+              step="0.01"
+              min="0"
+              required
+              value={m2tClosing}
+              onChange={(e) => setM2tClosing(e.target.value)}
+              placeholder="Closing Meter *"
+              className="px-2.5 py-2 border border-slate-300 rounded-md font-num"
+            />
+          </div>
+          <div className="grid grid-cols-3 gap-2">
+            <input
+              type="number"
+              step="0.01"
+              min="0"
+              value={m2tTesting}
+              onChange={(e) => setM2tTesting(e.target.value)}
+              placeholder="Testing (L)"
+              className="px-2.5 py-2 border border-slate-300 rounded-md font-num"
+            />
+            <input
+              type="number"
+              step="0.01"
+              min="0.01"
+              required
+              value={m2tRate}
+              onChange={(e) => setM2tRate(e.target.value)}
+              placeholder="Rate (₹/L) *"
+              className="px-2.5 py-2 border border-slate-300 rounded-md font-num"
+            />
+            <select
+              value={m2tChannel}
+              onChange={(e) => setM2tChannel(e.target.value as Lubricant2TMeterReading['paymentChannel'])}
+              className="px-2.5 py-2 border border-slate-300 rounded-md"
+            >
+              <option value="cash">Lubes Cash</option>
+              <option value="upi">UPI</option>
+              <option value="card_pos">Card / POS</option>
+              <option value="credit">Credit</option>
+            </select>
+          </div>
+          <input
+            type="text"
+            value={m2tRemarks}
+            onChange={(e) => setM2tRemarks(e.target.value)}
+            placeholder="2T Machine 1 remarks"
+            className="w-full px-3 py-2 border border-slate-300 rounded-md"
+          />
+          <button
+            type="submit"
+            disabled={saving}
+            className="w-full px-4 py-2 font-semibold text-white bg-slate-900 rounded-md hover:bg-slate-800"
+          >
+            Submit 2T Machine 1 Reading
+          </button>
+        </form>
+      </div>
+
+      {/* Independent Stock Ledger Table */}
+      <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-slate-200">
+          <h3 className="font-display text-sm font-semibold text-slate-900">
+            Independent SKU Stock Ledger ({summary.skuLedgers.length} Products)
+          </h3>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                <th className="py-2.5 px-4">SKU &amp; Product</th>
+                <th className="py-2.5 px-3 text-right">MRP</th>
+                <th className="py-2.5 px-3 text-right">Opening</th>
+                <th className="py-2.5 px-3 text-right">+ Purchases</th>
+                <th className="py-2.5 px-3 text-right">− Sales</th>
+                <th className="py-2.5 px-3 text-right">Write-Off / Adj</th>
+                <th className="py-2.5 px-4 text-right">Closing Stock</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200">
+              {summary.skuLedgers.map((row) => (
+                <tr key={row.productId}>
+                  <td className="py-2 px-4">
+                    <div className="font-semibold text-slate-900">{row.productName}</div>
+                    <div className="text-[11px] text-slate-500 font-num">{row.skuCode} · {row.packSize}</div>
+                  </td>
+                  <td className="py-2 px-3 text-right font-num">{formatINR(row.mrp)}</td>
+                  <td className="py-2 px-3 text-right font-num">{formatIndianNumber(row.openingStock, 2)}</td>
+                  <td className="py-2 px-3 text-right font-num text-emerald-700">{formatIndianNumber(row.purchasesQty, 2)}</td>
+                  <td className="py-2 px-3 text-right font-num text-amber-700">{formatIndianNumber(row.salesQty, 2)}</td>
+                  <td className="py-2 px-3 text-right font-num">
+                    −{formatIndianNumber(row.approvedWriteOffsQty, 2)} / {formatIndianNumber(row.approvedAdjustmentsQty, 2)}
+                  </td>
+                  <td className="py-2 px-4 text-right font-num font-bold text-slate-900">{formatIndianNumber(row.closingStock, 2)}</td>
+                </tr>
+              ))}
+              {summary.skuLedgers.length === 0 && (
+                <tr>
+                  <td colSpan={7} className="py-6 text-center text-slate-500">
+                    Add Lubricant SKUs in Admin / Super Admin → Lubricants Catalog.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Recent Lubricant Transactions */}
+      <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-slate-200">
+          <h3 className="font-display text-sm font-semibold text-slate-900">
+            Lubricant Transactions ({lubricantTransactions.length})
+          </h3>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                <th className="py-2.5 px-4">Date</th>
+                <th className="py-2.5 px-3">Product</th>
+                <th className="py-2.5 px-3">Type</th>
+                <th className="py-2.5 px-3 text-right">Qty × Rate</th>
+                <th className="py-2.5 px-3 text-right">Amount</th>
+                <th className="py-2.5 px-3">Status</th>
+                <th className="py-2.5 px-4 text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200">
+              {lubricantTransactions.slice(0, 30).map((tx) => {
+                const locked = tx.status === 'approved' || tx.locked;
+                return (
+                  <tr key={tx.id}>
+                    <td className="py-2 px-4 font-num">{formatDateDDMMYYYY(tx.businessDate)}</td>
+                    <td className="py-2 px-3 font-medium text-slate-900">{tx.productName}</td>
+                    <td className="py-2 px-3">{tx.entryType.toUpperCase()}</td>
+                    <td className="py-2 px-3 text-right font-num">{tx.quantity} × {formatINR(tx.unitRate)}</td>
+                    <td className="py-2 px-3 text-right font-num font-semibold">{formatINR(tx.totalAmount)}</td>
+                    <td className="py-2 px-3">
+                      <span className="inline-flex items-center gap-1 font-semibold">
+                        {locked && <Lock className="w-3 h-3 text-emerald-700" />}
+                        {tx.status.toUpperCase()}
+                      </span>
+                    </td>
+                    <td className="py-2 px-4 text-right space-x-2">
+                      {!locked && (
+                        <button type="button" onClick={() => startEditTx(tx)} className="text-slate-600 hover:text-slate-900">
+                          <Edit2 className="w-3.5 h-3.5 inline" />
+                        </button>
+                      )}
+                      {!locked && canApprove && (
+                        <button
+                          type="button"
+                          onClick={() => void handleApproveTx(tx)}
+                          className="inline-flex items-center gap-1 text-emerald-700 font-semibold underline"
+                        >
+                          <CheckCircle2 className="w-3 h-3" /> Approve
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+};

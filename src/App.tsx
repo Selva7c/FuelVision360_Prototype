@@ -4,30 +4,38 @@ import { AlertCircle, Database, Loader2 } from 'lucide-react';
 import { AppShell } from './components/AppShell';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoginScreen } from './components/LoginScreen';
+import { ThemeProvider } from './context/ThemeContext';
+import { ToastProvider } from './context/ToastContext';
 import {
   auth,
-  BOOTSTRAPPED_SUPER_ADMIN_EMAIL,
   DEFAULT_STATION_ID,
   isFirebaseConfigured,
   parseFriendlyError,
 } from './firebase';
 import { CashDenominationsScreen } from './screens/CashDenominationsScreen';
 import { CollectionsScreen } from './screens/CollectionsScreen';
+import { CreditLedgerScreen } from './screens/CreditLedgerScreen';
 import { DailySummaryScreen } from './screens/DailySummaryScreen';
 import { DashboardScreen } from './screens/DashboardScreen';
 import { ExpensesScreen } from './screens/ExpensesScreen';
+import { LubricantsScreen } from './screens/LubricantsScreen';
 import { ReportsScreen } from './screens/ReportsScreen';
 import { RetailScreen } from './screens/RetailScreen';
 import { SuperAdminScreen } from './screens/SuperAdminScreen';
+import { TankStockScreen } from './screens/TankStockScreen';
+import { canAccessScreen, resolveEffectiveRole } from './security/rbac';
+import { buildDefaultReportConfigMap } from './config/reportRegistry';
 import {
   DEFAULT_MODULE_CONFIG,
   ensureUserProfile,
   fetchMasterData,
   fetchStationOperationalData,
   initializeDefaultStationMasterData,
+  subscribeToStationStaff,
   type StationOperationalBundle,
 } from './services/firestoreService';
 import type { AppScreenId, MasterDataBundle, UserProfile } from './types/models';
+import { DEFAULT_PETTY_CASH_FLOAT } from './utils/calculations';
 import { getTodayISO } from './utils/formatting';
 
 const EMPTY_MASTER: MasterDataBundle = {
@@ -37,18 +45,30 @@ const EMPTY_MASTER: MasterDataBundle = {
   rateHistory: [],
   dispensers: [],
   nozzles: [],
+  tanks: [],
   shifts: [],
   paymentModes: [],
   expenseCategories: [],
+  lubricantProducts: [],
+  staff: [],
+  creditCustomers: [],
+  reportConfigurations: buildDefaultReportConfigMap(DEFAULT_STATION_ID),
+  baselineReference: null,
 };
 
 const EMPTY_OPS: StationOperationalBundle = {
   transactions: [],
   readings: [],
+  tankerReceipts: [],
+  tankDips: [],
+  stockAdjustments: [],
   collections: [],
+  creditLedger: [],
   denominations: [],
   expenses: [],
   closings: [],
+  lubricantTransactions: [],
+  lubricant2TReadings: [],
 };
 
 function FuelVisionApp() {
@@ -108,38 +128,45 @@ function FuelVisionApp() {
     }
   }, [authReady, fbUser, loadAllStationData]);
 
-  const isSuperAdmin = useMemo(() => {
-    if (!fbUser || !fbUser.emailVerified) return false;
-    if (fbUser.email?.toLowerCase() === BOOTSTRAPPED_SUPER_ADMIN_EMAIL.toLowerCase()) return true;
-    return userProfile?.role === 'super_admin' && userProfile.active;
-  }, [fbUser, userProfile]);
+  // Real-time Firestore listener for shared `staff` collection (immediately syncs across Admin, Super Admin & dropdowns)
+  const stationId = userProfile?.stationId || DEFAULT_STATION_ID;
+  useEffect(() => {
+    if (!authReady || !fbUser || !fbUser.emailVerified) return;
+    const unsub = subscribeToStationStaff(stationId, (liveStaff) => {
+      setMasterData((prev) => ({ ...prev, staff: liveStaff }));
+    });
+    return unsub;
+  }, [authReady, fbUser, stationId]);
+
+  const effectiveRole = useMemo(
+    () => resolveEffectiveRole(fbUser, userProfile),
+    [fbUser, userProfile]
+  );
+  const isSuperAdmin = effectiveRole === 'super_admin';
 
   const modules = useMemo(
     () => ({ ...DEFAULT_MODULE_CONFIG, ...(masterData.config?.modules || {}) }),
     [masterData.config]
   );
 
-  // Redirect away from a disabled module or unauthorized Super Admin screen
+  // Route guard: redirect away from disabled modules or unauthorized Admin/Super Admin screens
   useEffect(() => {
-    if (activeScreen === 'superAdmin' && !isSuperAdmin) {
+    if (!canAccessScreen(effectiveRole, activeScreen)) {
       setActiveScreen('dashboard');
       return;
     }
-    if (activeScreen !== 'superAdmin' && !modules[activeScreen]) {
-      const fallbackOrder: Array<Exclude<AppScreenId, 'superAdmin'>> = [
-        'dashboard',
-        'retail',
-        'collections',
-        'cashDenominations',
-        'expenses',
-        'dailySummary',
-        'reports',
-      ];
-      const next = fallbackOrder.find((s) => modules[s]);
-      if (next) setActiveScreen(next);
-      else if (isSuperAdmin) setActiveScreen('superAdmin');
+    if (activeScreen === 'admin' && effectiveRole === 'super_admin') {
+      setActiveScreen('superAdmin');
+      return;
     }
-  }, [activeScreen, modules, isSuperAdmin]);
+    if (
+      activeScreen !== 'superAdmin' &&
+      activeScreen !== 'admin' &&
+      modules[activeScreen as keyof typeof modules] === false
+    ) {
+      setActiveScreen('dashboard');
+    }
+  }, [activeScreen, modules, effectiveRole]);
 
   const handleSignOut = async () => {
     if (auth) await signOut(auth);
@@ -155,14 +182,15 @@ function FuelVisionApp() {
   };
 
   const handleQuickInitialize = async () => {
-    if (!fbUser || !userProfile) return;
+    if (!fbUser || !userProfile || !isSuperAdmin) return;
     setBootstrapping(true);
     setLoadError(null);
     try {
       await initializeDefaultStationMasterData(
         userProfile.uid,
         userProfile.displayName,
-        userProfile.stationId || DEFAULT_STATION_ID
+        stationId,
+        effectiveRole
       );
       await loadAllStationData(fbUser);
     } catch (err) {
@@ -177,7 +205,7 @@ function FuelVisionApp() {
       <div className="min-h-screen bg-slate-50 flex items-center justify-center">
         <div className="flex items-center gap-2.5 text-sm text-slate-600">
           <Loader2 className="w-4 h-4 animate-spin text-slate-900" aria-hidden="true" />
-          Connecting to FuelVision 360...
+          Connecting to FuelVision 360 — DURAI ENERGY FUELS...
         </div>
       </div>
     );
@@ -209,11 +237,11 @@ function FuelVisionApp() {
     stationId: DEFAULT_STATION_ID,
     displayName: fbUser.displayName || fbUser.email || 'Staff',
     email: fbUser.email || '',
-    role: isSuperAdmin ? 'super_admin' : 'operator',
+    role: effectiveRole,
     active: true,
   };
 
-  const stationId = effectiveProfile.stationId || DEFAULT_STATION_ID;
+  const pettyCashFloat = masterData.config?.pettyCashFloatAmount ?? DEFAULT_PETTY_CASH_FLOAT;
 
   return (
     <AppShell
@@ -224,13 +252,13 @@ function FuelVisionApp() {
       modules={modules}
       station={masterData.station}
       userProfile={effectiveProfile}
-      isSuperAdmin={isSuperAdmin}
+      effectiveRole={effectiveRole}
       refreshing={loadingData}
       onRefresh={() => void loadAllStationData(fbUser)}
       onSignOut={() => void handleSignOut()}
     >
       {loadError && (
-        <div className="mb-6 p-4 bg-red-50 border border-red-200 rounded-lg flex items-start gap-3 text-sm text-red-800">
+        <div className="mb-6 p-4 bg-red-50 border border-red-200 rounded-lg flex items-start gap-3 text-sm text-red-800 no-print">
           <AlertCircle className="w-5 h-5 shrink-0 mt-0.5 text-red-600" aria-hidden="true" />
           <div>
             <div className="font-semibold">Firestore Operation Error</div>
@@ -240,14 +268,14 @@ function FuelVisionApp() {
       )}
 
       {!loadingData && !masterData.station && activeScreen !== 'superAdmin' && (
-        <div className="mb-6 bg-amber-50 border border-amber-200 rounded-lg p-5 flex flex-wrap items-center justify-between gap-4">
+        <div className="mb-6 bg-amber-50 border border-amber-200 rounded-lg p-5 flex flex-wrap items-center justify-between gap-4 no-print">
           <div className="space-y-1 max-w-2xl">
             <h2 className="font-display text-sm font-bold text-amber-950">
-              First-Time Station Setup Required
+              First-Time Station Setup Required — DURAI ENERGY FUELS
             </h2>
             <p className="text-xs text-amber-900 leading-relaxed">
               {isSuperAdmin
-                ? 'Initialize your station master records (MS/HSD products, dispensers, nozzles, shifts, payment modes, expense categories, and default module settings with Lubricants disabled) to begin entering daily shifts.'
+                ? 'Initialize your station master records (MS/HSD products, tanks, dispensers, nozzles, shifts, payment modes, expense categories, and 16-report registry with Lubricants disabled by default).'
                 : 'Your station master configuration has not been initialized yet. Please ask your Super Admin to complete the initial station setup.'}
             </p>
           </div>
@@ -287,7 +315,22 @@ function FuelVisionApp() {
           transactions={opsData.transactions}
           readings={opsData.readings}
           userProfile={effectiveProfile}
-          isSuperAdmin={isSuperAdmin}
+          effectiveRole={effectiveRole}
+          onDataChanged={() => loadAllStationData(fbUser)}
+        />
+      )}
+
+      {activeScreen === 'tankStock' && modules.tankStock !== false && (
+        <TankStockScreen
+          stationId={stationId}
+          businessDate={businessDate}
+          masterData={masterData}
+          readings={opsData.readings}
+          tankerReceipts={opsData.tankerReceipts}
+          tankDips={opsData.tankDips}
+          stockAdjustments={opsData.stockAdjustments}
+          userProfile={effectiveProfile}
+          effectiveRole={effectiveRole}
           onDataChanged={() => loadAllStationData(fbUser)}
         />
       )}
@@ -300,7 +343,19 @@ function FuelVisionApp() {
           collections={opsData.collections}
           readings={opsData.readings}
           userProfile={effectiveProfile}
-          isSuperAdmin={isSuperAdmin}
+          effectiveRole={effectiveRole}
+          onDataChanged={() => loadAllStationData(fbUser)}
+        />
+      )}
+
+      {activeScreen === 'creditLedger' && modules.creditLedger !== false && (
+        <CreditLedgerScreen
+          stationId={stationId}
+          businessDate={businessDate}
+          masterData={masterData}
+          creditLedger={opsData.creditLedger}
+          userProfile={effectiveProfile}
+          effectiveRole={effectiveRole}
           onDataChanged={() => loadAllStationData(fbUser)}
         />
       )}
@@ -309,11 +364,12 @@ function FuelVisionApp() {
         <CashDenominationsScreen
           stationId={stationId}
           businessDate={businessDate}
+          pettyCashFloat={pettyCashFloat}
           denominations={opsData.denominations}
           collections={opsData.collections}
           expenses={opsData.expenses}
           userProfile={effectiveProfile}
-          isSuperAdmin={isSuperAdmin}
+          effectiveRole={effectiveRole}
           onDataChanged={() => loadAllStationData(fbUser)}
         />
       )}
@@ -324,8 +380,9 @@ function FuelVisionApp() {
           businessDate={businessDate}
           masterData={masterData}
           expenses={opsData.expenses}
+          closings={opsData.closings}
           userProfile={effectiveProfile}
-          isSuperAdmin={isSuperAdmin}
+          effectiveRole={effectiveRole}
           onDataChanged={() => loadAllStationData(fbUser)}
         />
       )}
@@ -334,36 +391,75 @@ function FuelVisionApp() {
         <DailySummaryScreen
           stationId={stationId}
           businessDate={businessDate}
+          pettyCashFloat={pettyCashFloat}
           onSelectBusinessDate={setBusinessDate}
           transactions={opsData.transactions}
           readings={opsData.readings}
           collections={opsData.collections}
+          creditLedger={opsData.creditLedger}
           expenses={opsData.expenses}
           denominations={opsData.denominations}
           closings={opsData.closings}
+          lubricantTransactions={opsData.lubricantTransactions}
+          lubricant2TReadings={opsData.lubricant2TReadings}
           userProfile={effectiveProfile}
-          isSuperAdmin={isSuperAdmin}
+          effectiveRole={effectiveRole}
+          onDataChanged={() => loadAllStationData(fbUser)}
+        />
+      )}
+
+      {activeScreen === 'lubricants' && modules.lubricants && (
+        <LubricantsScreen
+          stationId={stationId}
+          businessDate={businessDate}
+          masterData={masterData}
+          lubricantTransactions={opsData.lubricantTransactions}
+          lubricant2TReadings={opsData.lubricant2TReadings}
+          userProfile={effectiveProfile}
+          effectiveRole={effectiveRole}
           onDataChanged={() => loadAllStationData(fbUser)}
         />
       )}
 
       {activeScreen === 'reports' && modules.reports && (
         <ReportsScreen
+          stationId={stationId}
           masterData={masterData}
           transactions={opsData.transactions}
           readings={opsData.readings}
+          tankerReceipts={opsData.tankerReceipts}
+          tankDips={opsData.tankDips}
+          stockAdjustments={opsData.stockAdjustments}
           collections={opsData.collections}
+          creditLedger={opsData.creditLedger}
           expenses={opsData.expenses}
           denominations={opsData.denominations}
           closings={opsData.closings}
+          lubricantTransactions={opsData.lubricantTransactions}
+          lubricant2TReadings={opsData.lubricant2TReadings}
+          userProfile={effectiveProfile}
+          effectiveRole={effectiveRole}
+        />
+      )}
+
+      {activeScreen === 'admin' && canAccessScreen(effectiveRole, 'admin') && !isSuperAdmin && (
+        <SuperAdminScreen
+          panelMode="admin"
+          stationId={stationId}
+          masterData={masterData}
+          userProfile={effectiveProfile}
+          effectiveRole={effectiveRole}
+          onDataChanged={() => loadAllStationData(fbUser)}
         />
       )}
 
       {activeScreen === 'superAdmin' && isSuperAdmin && (
         <SuperAdminScreen
+          panelMode="super_admin"
           stationId={stationId}
           masterData={masterData}
           userProfile={effectiveProfile}
+          effectiveRole={effectiveRole}
           onDataChanged={() => loadAllStationData(fbUser)}
         />
       )}
@@ -374,7 +470,11 @@ function FuelVisionApp() {
 export default function App() {
   return (
     <ErrorBoundary>
-      <FuelVisionApp />
+      <ThemeProvider>
+        <ToastProvider>
+          <FuelVisionApp />
+        </ToastProvider>
+      </ThemeProvider>
     </ErrorBoundary>
   );
 }
