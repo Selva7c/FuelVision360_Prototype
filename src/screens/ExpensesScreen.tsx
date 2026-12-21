@@ -1,9 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import { CheckCircle2, Edit2, Lock, Plus, RotateCcw, X } from 'lucide-react';
-import { ScreenToastBar } from '../components/ScreenToastBar';
-import { useScreenToast } from '../context/ToastContext';
+import { ScreenToastBar, useScreenToast } from '../components/AppShell';
 import { parseFriendlyError } from '../firebase';
-import { hasPermission } from '../security/rbac';
+import { hasPermission } from '../utils/calculations';
 import {
   reverseOrCancelExpense,
   saveExpenseEntry,

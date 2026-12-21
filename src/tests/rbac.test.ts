@@ -9,8 +9,8 @@ import {
   canEditProtectedField,
   hasPermission,
   normalizeRole,
-} from '../security/rbac';
-import { assertStaffRoleMutationAllowed, AuthorizationError } from '../services/transactionGuards';
+} from '../utils/calculations';
+import { assertStaffRoleMutationAllowed, AuthorizationError } from '../utils/calculations';
 
 test('RBAC: defines exact 5 roles and maps legacy operator safely', () => {
   assert.deepEqual(ALL_ROLES, [

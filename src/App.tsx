@@ -1,11 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import { AlertCircle, Database, Loader2 } from 'lucide-react';
-import { AppShell } from './components/AppShell';
+import { AppShell, ThemeProvider, ToastProvider } from './components/AppShell';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoginScreen } from './components/LoginScreen';
-import { ThemeProvider } from './context/ThemeContext';
-import { ToastProvider } from './context/ToastContext';
 import {
   auth,
   DEFAULT_STATION_ID,
@@ -13,18 +11,16 @@ import {
   parseFriendlyError,
 } from './firebase';
 import { CashDenominationsScreen } from './screens/CashDenominationsScreen';
-import { CollectionsScreen } from './screens/CollectionsScreen';
-import { CreditLedgerScreen } from './screens/CreditLedgerScreen';
+import { CollectionsScreen, CreditLedgerScreen } from './screens/CollectionsScreen';
 import { DailySummaryScreen } from './screens/DailySummaryScreen';
 import { DashboardScreen } from './screens/DashboardScreen';
 import { ExpensesScreen } from './screens/ExpensesScreen';
 import { LubricantsScreen } from './screens/LubricantsScreen';
 import { ReportsScreen } from './screens/ReportsScreen';
-import { RetailScreen } from './screens/RetailScreen';
 import { SuperAdminScreen } from './screens/SuperAdminScreen';
-import { TankStockScreen } from './screens/TankStockScreen';
-import { canAccessScreen, resolveEffectiveRole } from './security/rbac';
-import { buildDefaultReportConfigMap } from './config/reportRegistry';
+import { RetailScreen, TankStockScreen } from './screens/RetailScreen';
+import { canAccessScreen, resolveEffectiveRole } from './utils/calculations';
+import { buildDefaultReportConfigMap } from './utils/exportReports';
 import {
   DEFAULT_MODULE_CONFIG,
   ensureUserProfile,

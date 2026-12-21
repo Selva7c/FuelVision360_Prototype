@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { normalizeIdentifier, normalizeVoucherNumber } from '../utils/calculations';
-import { canAssignRole } from '../security/rbac';
+import { canAssignRole } from '../utils/calculations';
 import type { StaffMember, RetailTransaction } from '../types/models';
 
 test('Staff: Admin and Super Admin share one canonical staff model with normalized duplicate prevention', () => {

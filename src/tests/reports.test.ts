@@ -5,7 +5,7 @@ import {
   DEFAULT_REPORT_CONFIGURATIONS,
   evaluateReportExportEligibility,
   resolveReportConfigurations,
-} from '../config/reportRegistry';
+} from '../utils/exportReports';
 import { buildCSVContent, buildExcelWorkbook, type ExportTablePayload } from '../utils/exportReports';
 
 test('Reports: registry contains EXACTLY 16 reports with exact original names preserved', () => {

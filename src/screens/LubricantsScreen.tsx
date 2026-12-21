@@ -1,10 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Droplets, Edit2, Lock, Plus, X } from 'lucide-react';
-import { ScreenToastBar } from '../components/ScreenToastBar';
-import { useScreenToast } from '../context/ToastContext';
+import { ScreenToastBar, useScreenToast } from '../components/AppShell';
 import { parseFriendlyError } from '../firebase';
-import { canEditProtectedField, hasPermission } from '../security/rbac';
-import { save2TMeterReading, saveLubricantTransaction } from '../services/extendedModulesService';
+import { canEditProtectedField, hasPermission } from '../utils/calculations';
+import { save2TMeterReading, saveLubricantTransaction } from '../services/firestoreService';
 import type {
   Lubricant2TMeterReading,
   LubricantTransaction,

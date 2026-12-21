@@ -1,6 +1,10 @@
-import React, { useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import {
+  AlertCircle,
+  AlertTriangle,
   Banknote,
+  CheckCircle2,
+  Info,
   BookOpen,
   Calendar,
   ClipboardCheck,
@@ -20,8 +24,7 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { useTheme } from '../context/ThemeContext';
-import { canAccessScreen, ROLE_LABELS } from '../security/rbac';
+import { canAccessScreen, ROLE_LABELS } from '../utils/calculations';
 import type { AppScreenId, ModuleConfig, Station, UserProfile, UserRole } from '../types/models';
 import { formatDateDDMMYYYY } from '../utils/formatting';
 
@@ -265,6 +268,213 @@ export const AppShell: React.FC<AppShellProps> = ({
           {children}
         </main>
       </div>
+    </div>
+  );
+};
+
+
+// ===========================================================================
+// Light / Dark Theme Context (Print Always White Paper)
+// ===========================================================================
+export type AppTheme = 'light' | 'dark';
+
+interface ThemeContextValue {
+  theme: AppTheme;
+  toggleTheme: () => void;
+  setTheme: (theme: AppTheme) => void;
+}
+
+const STORAGE_KEY = 'fuelvision360_theme';
+
+const ThemeContext = createContext<ThemeContextValue>({
+  theme: 'light',
+  toggleTheme: () => {},
+  setTheme: () => {},
+});
+
+export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const [theme, setThemeState] = useState<AppTheme>(() => {
+    try {
+      const saved = window.localStorage.getItem(STORAGE_KEY);
+      if (saved === 'dark' || saved === 'light') return saved;
+    } catch {
+      // Ignore storage access errors
+    }
+    return 'light';
+  });
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    try {
+      window.localStorage.setItem(STORAGE_KEY, theme);
+    } catch {
+      // Ignore storage write errors
+    }
+  }, [theme]);
+
+  const setTheme = useCallback((next: AppTheme) => {
+    setThemeState(next);
+  }, []);
+
+  const toggleTheme = useCallback(() => {
+    setThemeState((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
+
+  return (
+    <ThemeContext.Provider value={{ theme, toggleTheme, setTheme }}>
+      {children}
+    </ThemeContext.Provider>
+  );
+};
+
+export function useTheme(): ThemeContextValue {
+  return useContext(ThemeContext);
+}
+
+// ===========================================================================
+// Screen-Scoped Toast Context & Banner
+// ===========================================================================
+export type ToastScope = AppScreenId | 'global';
+export type ToastType = 'success' | 'error' | 'warning' | 'info';
+
+export interface ScopedToast {
+  id: string;
+  scope: ToastScope;
+  type: ToastType;
+  text: string;
+  createdAt: number;
+}
+
+interface ToastContextValue {
+  toastsByScope: Partial<Record<ToastScope, ScopedToast[]>>;
+  pushToast: (scope: ToastScope, type: ToastType, text: string) => void;
+  dismissToast: (scope: ToastScope, id: string) => void;
+  clearScope: (scope: ToastScope) => void;
+}
+
+const ToastContext = createContext<ToastContextValue | null>(null);
+
+export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const [toastsByScope, setToastsByScope] = useState<Partial<Record<ToastScope, ScopedToast[]>>>({});
+
+  const dismissToast = useCallback((scope: ToastScope, id: string) => {
+    setToastsByScope((prev) => ({
+      ...prev,
+      [scope]: (prev[scope] || []).filter((t) => t.id !== id),
+    }));
+  }, []);
+
+  const clearScope = useCallback((scope: ToastScope) => {
+    setToastsByScope((prev) => ({
+      ...prev,
+      [scope]: [],
+    }));
+  }, []);
+
+  const pushToast = useCallback(
+    (scope: ToastScope, type: ToastType, text: string) => {
+      const id = `toast_${scope}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const toast: ScopedToast = {
+        id,
+        scope,
+        type,
+        text,
+        createdAt: Date.now(),
+      };
+      setToastsByScope((prev) => ({
+        ...prev,
+        [scope]: [toast, ...(prev[scope] || [])].slice(0, 3),
+      }));
+    },
+    []
+  );
+
+  const value = useMemo(
+    () => ({ toastsByScope, pushToast, dismissToast, clearScope }),
+    [toastsByScope, pushToast, dismissToast, clearScope]
+  );
+
+  return <ToastContext.Provider value={value}>{children}</ToastContext.Provider>;
+};
+
+/**
+ * Screen-isolated toast hook.
+ * Toasts emitted on one screen NEVER leak onto another screen.
+ */
+export function useScreenToast(scope: ToastScope) {
+  const ctx = useContext(ToastContext);
+  if (!ctx) {
+    throw new Error('useScreenToast must be used within ToastProvider');
+  }
+  const toasts = ctx.toastsByScope[scope] || [];
+  const notify = useCallback(
+    (type: ToastType, text: string) => ctx.pushToast(scope, type, text),
+    [ctx, scope]
+  );
+  const dismiss = useCallback(
+    (id: string) => ctx.dismissToast(scope, id),
+    [ctx, scope]
+  );
+  const clear = useCallback(() => ctx.clearScope(scope), [ctx, scope]);
+
+  return { toasts, notify, dismiss, clear };
+}
+
+interface ScreenToastBarProps {
+  toasts: ScopedToast[];
+  onDismiss: (id: string) => void;
+}
+
+export const ScreenToastBar: React.FC<ScreenToastBarProps> = ({ toasts, onDismiss }) => {
+  if (toasts.length === 0) return null;
+
+  return (
+    <div className="space-y-2 no-print" aria-live="polite">
+      {toasts.map((toast) => {
+        const styles =
+          toast.type === 'success'
+            ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-100'
+            : toast.type === 'error'
+            ? 'bg-red-50 dark:bg-red-950/60 border-red-200 dark:border-red-800 text-red-800 dark:text-red-100'
+            : toast.type === 'warning'
+            ? 'bg-amber-50 dark:bg-amber-950/60 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-100'
+            : 'bg-sky-50 dark:bg-sky-950/60 border-sky-200 dark:border-sky-800 text-sky-900 dark:text-sky-100';
+
+        const Icon =
+          toast.type === 'success'
+            ? CheckCircle2
+            : toast.type === 'error'
+            ? AlertCircle
+            : toast.type === 'warning'
+            ? AlertTriangle
+            : Info;
+
+        return (
+          <div
+            key={toast.id}
+            role="status"
+            className={`p-3.5 rounded-md border flex items-start justify-between gap-3 text-sm ${styles}`}
+          >
+            <div className="flex items-start gap-2.5 min-w-0">
+              <Icon className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+              <span className="leading-relaxed">{toast.text}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => onDismiss(toast.id)}
+              aria-label="Dismiss notification"
+              className="p-0.5 opacity-70 hover:opacity-100 shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        );
+      })}
     </div>
   );
 };

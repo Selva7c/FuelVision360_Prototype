@@ -7,10 +7,9 @@ import {
   Unlock,
 } from 'lucide-react';
 import { ConfirmDialog } from '../components/ConfirmDialog';
-import { ScreenToastBar } from '../components/ScreenToastBar';
-import { useScreenToast } from '../context/ToastContext';
+import { ScreenToastBar, useScreenToast } from '../components/AppShell';
 import { parseFriendlyError } from '../firebase';
-import { hasPermission } from '../security/rbac';
+import { hasPermission } from '../utils/calculations';
 import { saveDailyClosingRecord } from '../services/firestoreService';
 import type {
   CashDenomination,
