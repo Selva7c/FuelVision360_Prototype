@@ -64,6 +64,10 @@ export const CollectionsScreen: React.FC<CollectionsScreenProps> = ({
   const canSettle = hasPermission(effectiveRole, 'approve.settlement');
   const canReverse = hasPermission(effectiveRole, 'reversal.payment');
 
+  const [colSearch, setColSearch] = useState('');
+  const [colModeFilter, setColModeFilter] = useState<string>('all');
+  const [colStatusFilter, setColStatusFilter] = useState<string>('all');
+
   const activeModes = useMemo(
     () => masterData.paymentModes.filter((m) => m.active),
     [masterData.paymentModes]
@@ -453,33 +457,110 @@ export const CollectionsScreen: React.FC<CollectionsScreenProps> = ({
         </div>
 
         {/* Right Side: Register */}
-        <div className="lg:col-span-7 bg-white border border-slate-200 rounded-lg overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
-            <h3 className="font-display text-sm font-semibold text-slate-900">
-              Collection &amp; UTR Settlement Register ({dayEntries.length})
-            </h3>
-            <span className="font-num text-xs font-semibold text-slate-700">
-              Net Active: {formatINR(summary.overallRecordedTotal)}
-            </span>
-          </div>
+        {(() => {
+          const colQ = colSearch.trim().toLowerCase();
+          const filteredDayEntries = dayEntries.filter((e) => {
+            if (colModeFilter !== 'all' && e.paymentModeName !== colModeFilter) return false;
+            const effectiveStatus =
+              e.status === 'reversed' || e.settlementStatus === 'reversed'
+                ? 'reversed'
+                : e.modeCategory === 'digital'
+                  ? e.settlementStatus
+                  : e.modeCategory;
+            if (colStatusFilter !== 'all' && effectiveStatus !== colStatusFilter) return false;
+            if (!colQ) return true;
+            return (
+              (e.paymentModeName || '').toLowerCase().includes(colQ) ||
+              (e.referenceNumber || '').toLowerCase().includes(colQ) ||
+              (e.bankSettlementRef || '').toLowerCase().includes(colQ) ||
+              (e.normalizedUtr || '').toLowerCase().includes(colQ) ||
+              (e.reversalReason || '').toLowerCase().includes(colQ)
+            );
+          });
+          const modeOptions = Array.from(new Set(dayEntries.map((e) => e.paymentModeName))).sort();
+          return (
+            <div className="lg:col-span-7 bg-white border border-slate-200 rounded-lg overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-200 space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <h3 className="font-display text-sm font-semibold text-slate-900">
+                    Collection &amp; UTR Settlement Register ({filteredDayEntries.length} / {dayEntries.length})
+                  </h3>
+                  <span className="font-num text-xs font-semibold text-slate-700">
+                    Net Active: {formatINR(summary.overallRecordedTotal)}
+                  </span>
+                </div>
+                {dayEntries.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={colSearch}
+                      onChange={(e) => setColSearch(e.target.value)}
+                      placeholder="Filter ref, UTR, mode, notes..."
+                      className="px-2.5 py-1 text-xs border border-slate-300 rounded-md w-48"
+                    />
+                    <select
+                      value={colModeFilter}
+                      onChange={(e) => setColModeFilter(e.target.value)}
+                      className="px-2 py-1 text-xs border border-slate-300 rounded-md bg-white"
+                    >
+                      <option value="all">All Modes</option>
+                      {modeOptions.map((m) => (
+                        <option key={m} value={m}>{m}</option>
+                      ))}
+                    </select>
+                    <select
+                      value={colStatusFilter}
+                      onChange={(e) => setColStatusFilter(e.target.value)}
+                      className="px-2 py-1 text-xs border border-slate-300 rounded-md bg-white"
+                    >
+                      <option value="all">All Statuses</option>
+                      <option value="cash">Cash Received</option>
+                      <option value="pending">Digital Pending</option>
+                      <option value="settled">Digital Settled</option>
+                      <option value="credit">Credit Receivable</option>
+                      <option value="reversed">Reversed</option>
+                    </select>
+                    {(colSearch || colModeFilter !== 'all' || colStatusFilter !== 'all') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setColSearch('');
+                          setColModeFilter('all');
+                          setColStatusFilter('all');
+                        }}
+                        className="px-2 py-1 text-xs text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-md"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
 
-          {dayEntries.length === 0 ? (
-            <div className="p-8 text-sm text-slate-500 text-center">
-              No collections recorded for {formatDateDDMMYYYY(businessDate)}.
-            </div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
-                    <th className="py-2.5 px-4">Mode &amp; Status</th>
-                    <th className="py-2.5 px-3">Ref / UTR</th>
-                    <th className="py-2.5 px-3 text-right">Amount</th>
-                    <th className="py-2.5 px-3 text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200 text-xs">
-                  {dayEntries.map((entry) => {
+              {dayEntries.length === 0 ? (
+                <div className="p-8 text-sm text-slate-500 text-center">
+                  No collections recorded for {formatDateDDMMYYYY(businessDate)}.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                        <th className="py-2.5 px-4">Mode &amp; Status</th>
+                        <th className="py-2.5 px-3">Ref / UTR</th>
+                        <th className="py-2.5 px-3 text-right">Amount</th>
+                        <th className="py-2.5 px-3 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 text-xs">
+                      {filteredDayEntries.length === 0 ? (
+                        <tr>
+                          <td colSpan={4} className="py-6 text-center text-slate-500">
+                            No collections match the current filter.
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredDayEntries.map((entry) => {
                     const isReversed = entry.status === 'reversed' || entry.settlementStatus === 'reversed';
                     const isSettled = entry.settlementStatus === 'settled';
                     const isLocked = isSettled || isReversed || entry.status === 'locked' || entry.locked;
@@ -566,12 +647,15 @@ export const CollectionsScreen: React.FC<CollectionsScreenProps> = ({
                         </td>
                       </tr>
                     );
-                  })}
-                </tbody>
-              </table>
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
-          )}
-        </div>
+          );
+        })()}
       </div>
 
       {/* UTR Settlement Modal */}
@@ -694,6 +778,11 @@ export const CreditLedgerScreen: React.FC<CreditLedgerScreenProps> = ({
   const { toasts, notify, dismiss } = useScreenToast('creditLedger');
   const canReverse = hasPermission(effectiveRole, 'reversal.credit');
   const canAuthorizeOverCollection = hasPermission(effectiveRole, 'adjustment.financial');
+
+  const [custSearch, setCustSearch] = useState('');
+  const [custBalFilter, setCustBalFilter] = useState<'all' | 'due' | 'settled'>('all');
+  const [ledgerSearch, setLedgerSearch] = useState('');
+  const [ledgerTypeFilter, setLedgerTypeFilter] = useState<string>('all');
 
   // Customer balances derived strictly from immutable ledger entries (Section 8.2)
   const customerBalances = useMemo(
@@ -988,106 +1077,180 @@ export const CreditLedgerScreen: React.FC<CreditLedgerScreenProps> = ({
         </div>
 
         {/* Right: Customer Balances + Ledger Entries */}
-        <div className="lg:col-span-7 space-y-5">
-          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-slate-200">
-              <h3 className="font-display text-sm font-semibold text-slate-900">
-                Customer Balances Derived From Ledger ({customerBalances.length})
-              </h3>
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
-                    <th className="py-2.5 px-4">Customer</th>
-                    <th className="py-2.5 px-3 text-right">Credit Sales</th>
-                    <th className="py-2.5 px-3 text-right">Collections</th>
-                    <th className="py-2.5 px-4 text-right">Outstanding</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200">
-                  {customerBalances.map((c) => (
-                    <tr key={c.customerId}>
-                      <td className="py-2 px-4">
-                        <div className="font-semibold text-slate-900">{c.displayName}</div>
-                        <div className="text-[11px] text-slate-500 font-num">{c.customerId}</div>
-                      </td>
-                      <td className="py-2 px-3 text-right font-num">{formatINR(c.totalCreditSales)}</td>
-                      <td className="py-2 px-3 text-right font-num text-emerald-700">{formatINR(c.totalCreditCollections)}</td>
-                      <td className="py-2 px-4 text-right font-num font-bold text-slate-900">{formatINR(c.outstandingBalance)}</td>
-                    </tr>
-                  ))}
-                  {customerBalances.length === 0 && (
-                    <tr>
-                      <td colSpan={4} className="py-6 text-center text-slate-500">
-                        No credit customers registered yet.
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
+        {(() => {
+          const cq = custSearch.trim().toLowerCase();
+          const filteredCustomers = customerBalances.filter((c) => {
+            if (custBalFilter === 'due' && c.outstandingBalance <= 0.005) return false;
+            if (custBalFilter === 'settled' && c.outstandingBalance > 0.005) return false;
+            if (!cq) return true;
+            return (
+              c.displayName.toLowerCase().includes(cq) ||
+              c.customerId.toLowerCase().includes(cq)
+            );
+          });
 
-          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-slate-200">
-              <h3 className="font-display text-sm font-semibold text-slate-900">
-                Immutable Credit Ledger Register ({creditLedger.length})
-              </h3>
+          const lq = ledgerSearch.trim().toLowerCase();
+          const filteredLedger = creditLedger.filter((e) => {
+            if (ledgerTypeFilter !== 'all' && e.entryType !== ledgerTypeFilter) return false;
+            if (!lq) return true;
+            return (
+              (e.customerName || '').toLowerCase().includes(lq) ||
+              (e.receiptReference || '').toLowerCase().includes(lq) ||
+              (e.normalizedUtr || '').toLowerCase().includes(lq) ||
+              (e.businessDate || '').toLowerCase().includes(lq)
+            );
+          });
+
+          return (
+            <div className="lg:col-span-7 space-y-5">
+              <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="font-display text-sm font-semibold text-slate-900">
+                    Customer Balances Derived From Ledger ({filteredCustomers.length} / {customerBalances.length})
+                  </h3>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={custSearch}
+                      onChange={(e) => setCustSearch(e.target.value)}
+                      placeholder="Filter customer name..."
+                      className="px-2.5 py-1 text-xs border border-slate-300 rounded-md w-44"
+                    />
+                    <select
+                      value={custBalFilter}
+                      onChange={(e) => setCustBalFilter(e.target.value as 'all' | 'due' | 'settled')}
+                      className="px-2 py-1 text-xs border border-slate-300 rounded-md bg-white"
+                    >
+                      <option value="all">All Balances</option>
+                      <option value="due">Outstanding &gt; ₹0</option>
+                      <option value="settled">Settled (₹0)</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="overflow-x-auto max-h-72 overflow-y-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="sticky top-0 bg-slate-50 border-b border-slate-200">
+                      <tr className="text-slate-600 font-semibold">
+                        <th className="py-2.5 px-4">Customer</th>
+                        <th className="py-2.5 px-3 text-right">Credit Sales</th>
+                        <th className="py-2.5 px-3 text-right">Collections</th>
+                        <th className="py-2.5 px-4 text-right">Outstanding</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {filteredCustomers.map((c) => (
+                        <tr key={c.customerId} className="hover:bg-slate-50/70">
+                          <td className="py-2 px-4">
+                            <div className="font-semibold text-slate-900">{c.displayName}</div>
+                            <div className="text-[11px] text-slate-500 font-num">{c.customerId}</div>
+                          </td>
+                          <td className="py-2 px-3 text-right font-num">{formatINR(c.totalCreditSales)}</td>
+                          <td className="py-2 px-3 text-right font-num text-emerald-700">{formatINR(c.totalCreditCollections)}</td>
+                          <td className="py-2 px-4 text-right font-num font-bold text-slate-900">{formatINR(c.outstandingBalance)}</td>
+                        </tr>
+                      ))}
+                      {filteredCustomers.length === 0 && (
+                        <tr>
+                          <td colSpan={4} className="py-6 text-center text-slate-500">
+                            {customerBalances.length === 0
+                              ? 'No credit customers registered yet.'
+                              : 'No customers match the current filter.'}
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="font-display text-sm font-semibold text-slate-900">
+                    Immutable Credit Ledger Register ({filteredLedger.length} / {creditLedger.length})
+                  </h3>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={ledgerSearch}
+                      onChange={(e) => setLedgerSearch(e.target.value)}
+                      placeholder="Filter customer, ref, UTR..."
+                      className="px-2.5 py-1 text-xs border border-slate-300 rounded-md w-44"
+                    />
+                    <select
+                      value={ledgerTypeFilter}
+                      onChange={(e) => setLedgerTypeFilter(e.target.value)}
+                      className="px-2 py-1 text-xs border border-slate-300 rounded-md bg-white"
+                    >
+                      <option value="all">All Entry Types</option>
+                      <option value="credit_sale">Credit Sale</option>
+                      <option value="credit_collection">Credit Collection</option>
+                      <option value="reversal">Reversal</option>
+                      <option value="adjustment">Adjustment</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="overflow-x-auto max-h-96 overflow-y-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="sticky top-0 bg-slate-50 border-b border-slate-200">
+                      <tr className="text-slate-600 font-semibold">
+                        <th className="py-2.5 px-4">Business Date</th>
+                        <th className="py-2.5 px-3">Customer / Ref</th>
+                        <th className="py-2.5 px-3">Type</th>
+                        <th className="py-2.5 px-3 text-right">Amount</th>
+                        <th className="py-2.5 px-4 text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {filteredLedger.slice(0, 60).map((e) => (
+                        <tr key={e.id} className={e.status === 'reversed' ? 'opacity-60 bg-red-50/30' : 'hover:bg-slate-50/70'}>
+                          <td className="py-2 px-4 font-num">
+                            <div>{formatDateDDMMYYYY(e.businessDate)}</div>
+                            {e.settlementDate && e.settlementDate !== e.businessDate && (
+                              <div className="text-[10px] text-slate-500">Settled: {formatDateDDMMYYYY(e.settlementDate)}</div>
+                            )}
+                          </td>
+                          <td className="py-2 px-3">
+                            <div className="font-medium text-slate-900">{e.customerName}</div>
+                            <div className="font-num text-[11px] text-slate-500">
+                              Ref: {e.receiptReference}
+                              {e.normalizedUtr ? ` · UTR: ${e.normalizedUtr}` : ''}
+                            </div>
+                          </td>
+                          <td className="py-2 px-3">
+                            <span className="font-semibold">{e.entryType.replace('_', ' ').toUpperCase()}</span>
+                            {e.status === 'reversed' && <div className="text-[10px] text-red-700">REVERSED</div>}
+                          </td>
+                          <td className="py-2 px-3 text-right font-num font-semibold">{formatINR(e.amount)}</td>
+                          <td className="py-2 px-4 text-right">
+                            {e.status === 'posted' && e.entryType !== 'reversal' && canReverse && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setReverseTarget(e);
+                                  setReverseReason('');
+                                }}
+                                className="inline-flex items-center gap-1 text-red-700 underline"
+                              >
+                                <RotateCcw className="w-3 h-3" /> Reverse
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                      {filteredLedger.length === 0 && (
+                        <tr>
+                          <td colSpan={5} className="py-6 text-center text-slate-500">
+                            No credit ledger entries match the current filter.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
             </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
-                    <th className="py-2.5 px-4">Business Date</th>
-                    <th className="py-2.5 px-3">Customer / Ref</th>
-                    <th className="py-2.5 px-3">Type</th>
-                    <th className="py-2.5 px-3 text-right">Amount</th>
-                    <th className="py-2.5 px-4 text-right">Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200">
-                  {creditLedger.slice(0, 40).map((e) => (
-                    <tr key={e.id} className={e.status === 'reversed' ? 'opacity-60 bg-red-50/30' : ''}>
-                      <td className="py-2 px-4 font-num">
-                        <div>{formatDateDDMMYYYY(e.businessDate)}</div>
-                        {e.settlementDate && e.settlementDate !== e.businessDate && (
-                          <div className="text-[10px] text-slate-500">Settled: {formatDateDDMMYYYY(e.settlementDate)}</div>
-                        )}
-                      </td>
-                      <td className="py-2 px-3">
-                        <div className="font-medium text-slate-900">{e.customerName}</div>
-                        <div className="font-num text-[11px] text-slate-500">
-                          Ref: {e.receiptReference}
-                          {e.normalizedUtr ? ` · UTR: ${e.normalizedUtr}` : ''}
-                        </div>
-                      </td>
-                      <td className="py-2 px-3">
-                        <span className="font-semibold">{e.entryType.replace('_', ' ').toUpperCase()}</span>
-                        {e.status === 'reversed' && <div className="text-[10px] text-red-700">REVERSED</div>}
-                      </td>
-                      <td className="py-2 px-3 text-right font-num font-semibold">{formatINR(e.amount)}</td>
-                      <td className="py-2 px-4 text-right">
-                        {e.status === 'posted' && e.entryType !== 'reversal' && canReverse && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setReverseTarget(e);
-                              setReverseReason('');
-                            }}
-                            className="inline-flex items-center gap-1 text-red-700 underline"
-                          >
-                            <RotateCcw className="w-3 h-3" /> Reverse
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
+          );
+        })()}
       </div>
 
       {reverseTarget && (

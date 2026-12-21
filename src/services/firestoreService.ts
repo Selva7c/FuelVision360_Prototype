@@ -27,7 +27,12 @@ import {
   buildDefaultReportConfigMap,
   resolveReportConfigurations,
 } from '../utils/exportReports';
-import { canAssignRole, hasPermission, normalizeRole } from '../utils/calculations';
+import {
+  canAssignRole,
+  extractAdminTabVisibilityFromRoleMatrix,
+  hasPermission,
+  normalizeRole,
+} from '../utils/calculations';
 import type {
   AdminTabVisibilityMap,
   AuditLog,
@@ -62,6 +67,7 @@ import type {
   RetailNozzleReading,
   RetailStatus,
   RetailTransaction,
+  RoleModuleAccessMap,
   SettlementStatus,
   Shift,
   StaffMember,
@@ -1038,12 +1044,39 @@ export async function fetchMasterData(stationId = DEFAULT_STATION_ID): Promise<M
     const persistedReportConfigs = reportCfgSnap.docs.map((d) => d.data() as ReportConfiguration);
 
     const localAdminTabVis = loadLocalAdminTabVisibility(stationId);
+    const localRoleAccess = loadLocalRoleModuleAccess(stationId);
     const rawConfig = configSnap.exists() ? ({ id: configSnap.id, ...(configSnap.data() as Omit<StationConfig, 'id'>) }) : null;
+    const mergedRoleAccess: RoleModuleAccessMap = {
+      shift_operator: {
+        ...(localRoleAccess.shift_operator || {}),
+        ...(rawConfig?.roleModuleAccess?.shift_operator || {}),
+      },
+      supervisor_manager: {
+        ...(localRoleAccess.supervisor_manager || {}),
+        ...(rawConfig?.roleModuleAccess?.supervisor_manager || {}),
+      },
+      owner: {
+        ...(localRoleAccess.owner || {}),
+        ...(rawConfig?.roleModuleAccess?.owner || {}),
+      },
+      admin: {
+        ...(localRoleAccess.admin || {}),
+        ...(rawConfig?.roleModuleAccess?.admin || {}),
+      },
+    };
+    const mergedAdminTabVis: AdminTabVisibilityMap = extractAdminTabVisibilityFromRoleMatrix(
+      mergedRoleAccess,
+      { ...localAdminTabVis, ...(rawConfig?.adminTabVisibility || {}) }
+    );
 
     return {
       station: stationSnap.exists() ? ({ id: stationSnap.id, ...(stationSnap.data() as Omit<Station, 'id'>) }) : null,
       config: rawConfig
-        ? { ...rawConfig, adminTabVisibility: { ...localAdminTabVis, ...(rawConfig.adminTabVisibility || {}) } }
+        ? {
+            ...rawConfig,
+            adminTabVisibility: mergedAdminTabVis,
+            roleModuleAccess: mergedRoleAccess,
+          }
         : null,
       fuelProducts: productsSnap.docs
         .map((d) => {
@@ -1307,19 +1340,65 @@ export async function saveStationConfig(
         const existing = snap.exists() ? (snap.data() as StationConfig) : null;
         const nextVersion = (existing?.configVersion ?? 0) + 1;
         const safeModules = buildSafeModules(existing?.modules);
+        const existingRoleAccess: RoleModuleAccessMap = existing?.roleModuleAccess || {};
+        const incomingRoleAccess: RoleModuleAccessMap = config.roleModuleAccess || {};
+        const safeRoleModuleAccess: RoleModuleAccessMap =
+          actorRole === 'super_admin'
+            ? {
+                shift_operator: {
+                  ...(existingRoleAccess.shift_operator || {}),
+                  ...(incomingRoleAccess.shift_operator || {}),
+                },
+                supervisor_manager: {
+                  ...(existingRoleAccess.supervisor_manager || {}),
+                  ...(incomingRoleAccess.supervisor_manager || {}),
+                },
+                owner: {
+                  ...(existingRoleAccess.owner || {}),
+                  ...(incomingRoleAccess.owner || {}),
+                },
+                admin: {
+                  ...(existingRoleAccess.admin || {}),
+                  ...(incomingRoleAccess.admin || {}),
+                },
+              }
+            : {
+                shift_operator: {
+                  ...(existingRoleAccess.shift_operator || {}),
+                  ...(incomingRoleAccess.shift_operator || {}),
+                },
+                supervisor_manager: {
+                  ...(existingRoleAccess.supervisor_manager || {}),
+                  ...(incomingRoleAccess.supervisor_manager || {}),
+                },
+                owner: {
+                  ...(existingRoleAccess.owner || {}),
+                  ...(incomingRoleAccess.owner || {}),
+                },
+                // Admin NEVER modifies Admin's own column
+                ...(existingRoleAccess.admin ? { admin: existingRoleAccess.admin } : {}),
+              };
+
         const safeAdminTabVis: AdminTabVisibilityMap =
           actorRole === 'super_admin'
-            ? { ...(existing?.adminTabVisibility || {}), ...(config.adminTabVisibility || {}) }
+            ? extractAdminTabVisibilityFromRoleMatrix(safeRoleModuleAccess, {
+                ...(existing?.adminTabVisibility || {}),
+                ...(config.adminTabVisibility || {}),
+              })
             : existing?.adminTabVisibility || {};
 
-        if (actorRole === 'super_admin' && config.adminTabVisibility) {
+        if (actorRole === 'super_admin' && (config.adminTabVisibility || config.roleModuleAccess)) {
           saveLocalAdminTabVisibility(config.stationId, safeAdminTabVis);
+        }
+        if (config.roleModuleAccess) {
+          saveLocalRoleModuleAccess(config.stationId, safeRoleModuleAccess);
         }
 
         tx.set(ref, {
           stationId: config.stationId,
           modules: safeModules,
           adminTabVisibility: safeAdminTabVis,
+          roleModuleAccess: safeRoleModuleAccess,
           currency: clampStr(config.currency, 10) || 'INR',
           currencySymbol: clampStr(config.currencySymbol, 6) || '₹',
           dateFormat: clampStr(config.dateFormat, 20) || 'DD-MM-YYYY',
@@ -1342,8 +1421,8 @@ export async function saveStationConfig(
             entityType: 'stationConfig',
             entityId: config.stationId,
             summary: isModuleUpdate
-              ? `Updated H. Modules / Admin Tab Visibility (Lubricants: ${safeModules.lubricants ? 'ENABLED' : 'DISABLED'})`
-              : `Updated general station settings (v${nextVersion})`,
+              ? `Updated H. Modules / Roles × Modules Access Matrix (Lubricants: ${safeModules.lubricants ? 'ENABLED' : 'DISABLED'})`
+              : `Updated station settings / Role × Module Access Matrix (v${nextVersion})`,
             actorUid,
             actorName,
             actorRole,
@@ -1357,6 +1436,25 @@ export async function saveStationConfig(
       // Fallback for earlier deployed rules with strict legacy modules/stationConfig keys
       if (actorRole === 'super_admin' && config.adminTabVisibility) {
         saveLocalAdminTabVisibility(config.stationId, config.adminTabVisibility);
+      }
+      if (config.roleModuleAccess) {
+        const localExisting = loadLocalRoleModuleAccess(config.stationId);
+        const safeLocal: RoleModuleAccessMap =
+          actorRole === 'super_admin'
+            ? config.roleModuleAccess
+            : {
+                shift_operator: config.roleModuleAccess.shift_operator || localExisting.shift_operator,
+                supervisor_manager: config.roleModuleAccess.supervisor_manager || localExisting.supervisor_manager,
+                owner: config.roleModuleAccess.owner || localExisting.owner,
+                ...(localExisting.admin ? { admin: localExisting.admin } : {}),
+              };
+        saveLocalRoleModuleAccess(config.stationId, safeLocal);
+        if (actorRole === 'super_admin') {
+          saveLocalAdminTabVisibility(
+            config.stationId,
+            extractAdminTabVisibilityFromRoleMatrix(safeLocal, config.adminTabVisibility)
+          );
+        }
       }
       const snap = await getDoc(ref);
       const existing = snap.exists() ? (snap.data() as StationConfig) : null;
@@ -3521,6 +3619,7 @@ export async function logAuditEvent(params: LogAuditEventParams): Promise<string
 // ===========================================================================
 const ERROR_LOG_STORAGE_KEY = 'fv360_system_error_logs_v1';
 const ADMIN_TAB_VIS_STORAGE_PREFIX = 'fv360_admin_tab_visibility_';
+const ROLE_MODULE_ACCESS_STORAGE_PREFIX = 'fv360_role_module_access_';
 const errorLogListeners = new Set<() => void>();
 
 export function loadLocalAdminTabVisibility(stationId: string): AdminTabVisibilityMap {
@@ -3539,6 +3638,27 @@ export function saveLocalAdminTabVisibility(stationId: string, map: AdminTabVisi
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.setItem(`${ADMIN_TAB_VIS_STORAGE_PREFIX}${stationId}`, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadLocalRoleModuleAccess(stationId: string): RoleModuleAccessMap {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(`${ROLE_MODULE_ACCESS_STORAGE_PREFIX}${stationId}`);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as RoleModuleAccessMap;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveLocalRoleModuleAccess(stationId: string, map: RoleModuleAccessMap): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(`${ROLE_MODULE_ACCESS_STORAGE_PREFIX}${stationId}`, JSON.stringify(map));
   } catch {
     // Ignore storage quota errors
   }

@@ -4,10 +4,12 @@ import {
   ALL_ROLES,
   canAccessAdminTab,
   canAccessScreen,
+  canActorEditModuleForRole,
   canApproveSubmittedRecord,
   canAssignRole,
   canEditProtectedField,
   hasPermission,
+  isModuleEnabledForRole,
   normalizeRole,
 } from '../utils/calculations';
 import { assertStaffRoleMutationAllowed, AuthorizationError } from '../utils/calculations';
@@ -142,4 +144,58 @@ test('RBAC: Super Admin has full access and exclusive editability on protected f
     assert.equal(canEditProtectedField('supervisor_manager', field), false);
     assert.equal(canEditProtectedField('shift_operator', field), false);
   }
+});
+
+test('RBAC: Modules x Roles Matrix controls all roles and enforces Super Admin vs Admin edit boundaries', () => {
+  const customMatrix = {
+    shift_operator: {
+      'screen:reports': false,
+      'screen:expenses': false,
+      'adminTab:productGuide': true,
+    },
+    supervisor_manager: {
+      'screen:lubricants': false,
+    },
+    owner: {
+      'adminTab:screenFlow': true,
+    },
+    admin: {
+      'adminTab:products': false,
+      'adminTab:lubricantsCatalog': false,
+    },
+  } as const;
+
+  // Live screen enforcement for Shift Operator & Supervisor
+  assert.equal(canAccessScreen('shift_operator', 'reports', customMatrix), false);
+  assert.equal(canAccessScreen('shift_operator', 'expenses', customMatrix), false);
+  assert.equal(canAccessScreen('shift_operator', 'retail', customMatrix), true);
+  assert.equal(canAccessScreen('supervisor_manager', 'lubricants', customMatrix), false);
+  // Operator granted Product Guide tab -> can open Admin Panel ONLY to Product Guide
+  assert.equal(canAccessScreen('shift_operator', 'admin', customMatrix), true);
+  assert.equal(canAccessAdminTab('shift_operator', 'productGuide', undefined, customMatrix), true);
+  assert.equal(canAccessAdminTab('shift_operator', 'station', undefined, customMatrix), false);
+  // Admin loses tabs disabled by Super Admin
+  assert.equal(canAccessAdminTab('admin', 'products', undefined, customMatrix), false);
+  assert.equal(canAccessAdminTab('admin', 'lubricantsCatalog', undefined, customMatrix), false);
+  assert.equal(canAccessAdminTab('admin', 'station', undefined, customMatrix), true);
+
+  // Super Admin can edit Shift Operator, Supervisor, Owner, and Admin on non-exclusive modules
+  assert.equal(canActorEditModuleForRole('super_admin', 'shift_operator', 'screen:reports', customMatrix), true);
+  assert.equal(canActorEditModuleForRole('super_admin', 'admin', 'adminTab:products', customMatrix), true);
+  // Nobody can toggle Super Admin or Super Admin-exclusive modules
+  assert.equal(canActorEditModuleForRole('super_admin', 'super_admin', 'screen:dashboard', customMatrix), false);
+  assert.equal(canActorEditModuleForRole('super_admin', 'admin', 'adminTab:modules', customMatrix), false);
+  assert.equal(canActorEditModuleForRole('super_admin', 'admin', 'adminTab:reportConfig', customMatrix), false);
+  assert.equal(canActorEditModuleForRole('super_admin', 'admin', 'adminTab:errorLog', customMatrix), false);
+  assert.equal(canActorEditModuleForRole('super_admin', 'admin', 'adminTab:referenceLoader', customMatrix), false);
+
+  // Admin can edit Shift Operator, Supervisor, Owner — NEVER Admin or Super Admin, NEVER modules disabled for Admin
+  assert.equal(canActorEditModuleForRole('admin', 'shift_operator', 'screen:reports', customMatrix), true);
+  assert.equal(canActorEditModuleForRole('admin', 'supervisor_manager', 'screen:lubricants', customMatrix), true);
+  assert.equal(canActorEditModuleForRole('admin', 'owner', 'adminTab:station', customMatrix), true);
+  assert.equal(canActorEditModuleForRole('admin', 'admin', 'adminTab:station', customMatrix), false);
+  assert.equal(canActorEditModuleForRole('admin', 'owner', 'adminTab:products', customMatrix), false); // disabled for Admin by SA!
+  assert.equal(canActorEditModuleForRole('admin', 'owner', 'adminTab:modules', customMatrix), false);
+  assert.equal(isModuleEnabledForRole('super_admin', 'adminTab:modules', customMatrix), true);
+  assert.equal(isModuleEnabledForRole('admin', 'adminTab:modules', customMatrix), false);
 });

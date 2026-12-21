@@ -115,6 +115,7 @@ export const ReportsScreen: React.FC<ReportsScreenProps> = ({
   );
   const [customEnd, setCustomEnd] = useState<string>(today);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [tableSearch, setTableSearch] = useState<string>('');
 
   useEffect(() => {
     if (visibleReports.length > 0 && !visibleReports.some((r) => r.reportId === reportType)) {
@@ -892,60 +893,105 @@ export const ReportsScreen: React.FC<ReportsScreenProps> = ({
           </div>
         )}
 
-        {/* Report Data Table */}
-        <div className="overflow-x-auto">
-          {activeTable.rows.length === 0 ? (
-            <div className="p-10 text-center text-sm text-slate-500">
-              No saved Firestore records found for {reportingPeriodLabel}.
+        {/* Report Data Table (with instant multi-column row filter) */}
+        {(() => {
+          const rq = tableSearch.trim().toLowerCase();
+          const filteredReportRows = rq
+            ? activeTable.rows.filter((row) =>
+                row.some((cell) => String(cell ?? '').toLowerCase().includes(rq))
+              )
+            : activeTable.rows;
+          return (
+            <div>
+              {activeTable.rows.length > 0 && (
+                <div className="px-5 py-2.5 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2 no-print">
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={tableSearch}
+                      onChange={(e) => setTableSearch(e.target.value)}
+                      placeholder="Filter rows across any column (date, status, name, amount)..."
+                      className="px-3 py-1.5 text-xs border border-slate-300 rounded-md bg-white w-72 max-w-full"
+                    />
+                    {tableSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setTableSearch('')}
+                        className="px-2.5 py-1 text-xs text-slate-600 bg-slate-200 hover:bg-slate-300 rounded-md"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  <span className="text-[11px] font-medium text-slate-500">
+                    Showing <strong>{filteredReportRows.length}</strong> of {activeTable.rows.length} rows
+                  </span>
+                </div>
+              )}
+              <div className="overflow-x-auto">
+                {activeTable.rows.length === 0 ? (
+                  <div className="p-10 text-center text-sm text-slate-500">
+                    No saved Firestore records found for {reportingPeriodLabel}.
+                  </div>
+                ) : (
+                  <table className="w-full text-left border-collapse min-w-[760px]">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                        {activeTable.columns.map((col, idx) => (
+                          <th
+                            key={col}
+                            className={`py-2.5 px-3 ${idx === 0 ? 'pl-5' : ''} ${
+                              col.includes('(₹)') || col.includes('Litres') || col.includes('Count') || col.startsWith('₹')
+                                ? 'text-right'
+                                : ''
+                            }`}
+                          >
+                            {col}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 text-xs">
+                      {filteredReportRows.length === 0 ? (
+                        <tr>
+                          <td colSpan={activeTable.columns.length} className="py-8 text-center text-slate-500">
+                            No report rows match &ldquo;{tableSearch}&rdquo;.
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredReportRows.map((row, rIdx) => (
+                          <tr key={rIdx} className="hover:bg-slate-50/70">
+                            {row.map((cell, cIdx) => {
+                              const col = activeTable.columns[cIdx] || '';
+                              const isNumeric =
+                                col.includes('(₹)') ||
+                                col.includes('Litres') ||
+                                col.includes('Opening') ||
+                                col.includes('Closing') ||
+                                col.includes('Testing') ||
+                                col.includes('Count') ||
+                                col.startsWith('₹');
+                              return (
+                                <td
+                                  key={cIdx}
+                                  className={`py-2.5 px-3 ${cIdx === 0 ? 'pl-5 font-medium text-slate-900' : 'text-slate-700'} ${
+                                    isNumeric ? 'text-right font-num' : ''
+                                  } whitespace-nowrap`}
+                                >
+                                  {cell}
+                                </td>
+                              );
+                            })}
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                )}
+              </div>
             </div>
-          ) : (
-            <table className="w-full text-left border-collapse min-w-[760px]">
-              <thead>
-                <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
-                  {activeTable.columns.map((col, idx) => (
-                    <th
-                      key={col}
-                      className={`py-2.5 px-3 ${idx === 0 ? 'pl-5' : ''} ${
-                        col.includes('(₹)') || col.includes('Litres') || col.includes('Count') || col.startsWith('₹')
-                          ? 'text-right'
-                          : ''
-                      }`}
-                    >
-                      {col}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200 text-xs">
-                {activeTable.rows.map((row, rIdx) => (
-                  <tr key={rIdx} className="hover:bg-slate-50/70">
-                    {row.map((cell, cIdx) => {
-                      const col = activeTable.columns[cIdx] || '';
-                      const isNumeric =
-                        col.includes('(₹)') ||
-                        col.includes('Litres') ||
-                        col.includes('Opening') ||
-                        col.includes('Closing') ||
-                        col.includes('Testing') ||
-                        col.includes('Count') ||
-                        col.startsWith('₹');
-                      return (
-                        <td
-                          key={cIdx}
-                          className={`py-2.5 px-3 ${cIdx === 0 ? 'pl-5 font-medium text-slate-900' : 'text-slate-700'} ${
-                            isNumeric ? 'text-right font-num' : ''
-                          } whitespace-nowrap`}
-                        >
-                          {cell}
-                        </td>
-                      );
-                    })}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-        </div>
+          );
+        })()}
 
         <div className="px-6 py-3.5 bg-slate-50 border-t border-slate-200 text-xs text-slate-500 flex flex-wrap items-center justify-between gap-2">
           <span>

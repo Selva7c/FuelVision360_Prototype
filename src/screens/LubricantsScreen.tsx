@@ -39,6 +39,10 @@ export const LubricantsScreen: React.FC<LubricantsScreenProps> = ({
   const canEditRate = canEditProtectedField(effectiveRole, 'lubricant_unit_rate');
   const canApprove = hasPermission(effectiveRole, 'approve.lubricantEntry');
 
+  const [skuSearch, setSkuSearch] = useState('');
+  const [txSearch, setTxSearch] = useState('');
+  const [txTypeFilter, setTxTypeFilter] = useState<string>('all');
+
   const activeProducts = useMemo(
     () => masterData.lubricantProducts.filter((p) => p.active),
     [masterData.lubricantProducts]
@@ -464,113 +468,201 @@ export const LubricantsScreen: React.FC<LubricantsScreenProps> = ({
       </div>
 
       {/* Independent Stock Ledger Table */}
-      <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-200">
-          <h3 className="font-display text-sm font-semibold text-slate-900">
-            Independent SKU Stock Ledger ({summary.skuLedgers.length} Products)
-          </h3>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs">
-            <thead>
-              <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
-                <th className="py-2.5 px-4">SKU &amp; Product</th>
-                <th className="py-2.5 px-3 text-right">MRP</th>
-                <th className="py-2.5 px-3 text-right">Opening</th>
-                <th className="py-2.5 px-3 text-right">+ Purchases</th>
-                <th className="py-2.5 px-3 text-right">− Sales</th>
-                <th className="py-2.5 px-3 text-right">Write-Off / Adj</th>
-                <th className="py-2.5 px-4 text-right">Closing Stock</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200">
-              {summary.skuLedgers.map((row) => (
-                <tr key={row.productId}>
-                  <td className="py-2 px-4">
-                    <div className="font-semibold text-slate-900">{row.productName}</div>
-                    <div className="text-[11px] text-slate-500 font-num">{row.skuCode} · {row.packSize}</div>
-                  </td>
-                  <td className="py-2 px-3 text-right font-num">{formatINR(row.mrp)}</td>
-                  <td className="py-2 px-3 text-right font-num">{formatIndianNumber(row.openingStock, 2)}</td>
-                  <td className="py-2 px-3 text-right font-num text-emerald-700">{formatIndianNumber(row.purchasesQty, 2)}</td>
-                  <td className="py-2 px-3 text-right font-num text-amber-700">{formatIndianNumber(row.salesQty, 2)}</td>
-                  <td className="py-2 px-3 text-right font-num">
-                    −{formatIndianNumber(row.approvedWriteOffsQty, 2)} / {formatIndianNumber(row.approvedAdjustmentsQty, 2)}
-                  </td>
-                  <td className="py-2 px-4 text-right font-num font-bold text-slate-900">{formatIndianNumber(row.closingStock, 2)}</td>
-                </tr>
-              ))}
-              {summary.skuLedgers.length === 0 && (
-                <tr>
-                  <td colSpan={7} className="py-6 text-center text-slate-500">
-                    Add Lubricant SKUs in Admin / Super Admin → Lubricants Catalog.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
+      {(() => {
+        const sq = skuSearch.trim().toLowerCase();
+        const filteredSkus = sq
+          ? summary.skuLedgers.filter(
+              (r) =>
+                r.productName.toLowerCase().includes(sq) ||
+                r.skuCode.toLowerCase().includes(sq) ||
+                (r.packSize || '').toLowerCase().includes(sq)
+            )
+          : summary.skuLedgers;
+        return (
+          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-display text-sm font-semibold text-slate-900">
+                Independent SKU Stock Ledger ({filteredSkus.length} / {summary.skuLedgers.length} Products)
+              </h3>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={skuSearch}
+                  onChange={(e) => setSkuSearch(e.target.value)}
+                  placeholder="Filter SKU, product, pack..."
+                  className="px-2.5 py-1 text-xs border border-slate-300 rounded-md w-48"
+                />
+                {skuSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setSkuSearch('')}
+                    className="px-2 py-1 text-xs text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-md"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                    <th className="py-2.5 px-4">SKU &amp; Product</th>
+                    <th className="py-2.5 px-3 text-right">MRP</th>
+                    <th className="py-2.5 px-3 text-right">Opening</th>
+                    <th className="py-2.5 px-3 text-right">+ Purchases</th>
+                    <th className="py-2.5 px-3 text-right">− Sales</th>
+                    <th className="py-2.5 px-3 text-right">Write-Off / Adj</th>
+                    <th className="py-2.5 px-4 text-right">Closing Stock</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  {filteredSkus.map((row) => (
+                    <tr key={row.productId} className="hover:bg-slate-50/70">
+                      <td className="py-2 px-4">
+                        <div className="font-semibold text-slate-900">{row.productName}</div>
+                        <div className="text-[11px] text-slate-500 font-num">{row.skuCode} · {row.packSize}</div>
+                      </td>
+                      <td className="py-2 px-3 text-right font-num">{formatINR(row.mrp)}</td>
+                      <td className="py-2 px-3 text-right font-num">{formatIndianNumber(row.openingStock, 2)}</td>
+                      <td className="py-2 px-3 text-right font-num text-emerald-700">{formatIndianNumber(row.purchasesQty, 2)}</td>
+                      <td className="py-2 px-3 text-right font-num text-amber-700">{formatIndianNumber(row.salesQty, 2)}</td>
+                      <td className="py-2 px-3 text-right font-num">
+                        −{formatIndianNumber(row.approvedWriteOffsQty, 2)} / {formatIndianNumber(row.approvedAdjustmentsQty, 2)}
+                      </td>
+                      <td className="py-2 px-4 text-right font-num font-bold text-slate-900">{formatIndianNumber(row.closingStock, 2)}</td>
+                    </tr>
+                  ))}
+                  {filteredSkus.length === 0 && (
+                    <tr>
+                      <td colSpan={7} className="py-6 text-center text-slate-500">
+                        {summary.skuLedgers.length === 0
+                          ? 'Add Lubricant SKUs in Admin / Super Admin → Lubricants Catalog.'
+                          : 'No SKUs match the current filter.'}
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Recent Lubricant Transactions */}
-      <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-200">
-          <h3 className="font-display text-sm font-semibold text-slate-900">
-            Lubricant Transactions ({lubricantTransactions.length})
-          </h3>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs">
-            <thead>
-              <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
-                <th className="py-2.5 px-4">Date</th>
-                <th className="py-2.5 px-3">Product</th>
-                <th className="py-2.5 px-3">Type</th>
-                <th className="py-2.5 px-3 text-right">Qty × Rate</th>
-                <th className="py-2.5 px-3 text-right">Amount</th>
-                <th className="py-2.5 px-3">Status</th>
-                <th className="py-2.5 px-4 text-right">Action</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200">
-              {lubricantTransactions.slice(0, 30).map((tx) => {
-                const locked = tx.status === 'approved' || tx.locked;
-                return (
-                  <tr key={tx.id}>
-                    <td className="py-2 px-4 font-num">{formatDateDDMMYYYY(tx.businessDate)}</td>
-                    <td className="py-2 px-3 font-medium text-slate-900">{tx.productName}</td>
-                    <td className="py-2 px-3">{tx.entryType.toUpperCase()}</td>
-                    <td className="py-2 px-3 text-right font-num">{tx.quantity} × {formatINR(tx.unitRate)}</td>
-                    <td className="py-2 px-3 text-right font-num font-semibold">{formatINR(tx.totalAmount)}</td>
-                    <td className="py-2 px-3">
-                      <span className="inline-flex items-center gap-1 font-semibold">
-                        {locked && <Lock className="w-3 h-3 text-emerald-700" />}
-                        {tx.status.toUpperCase()}
-                      </span>
-                    </td>
-                    <td className="py-2 px-4 text-right space-x-2">
-                      {!locked && (
-                        <button type="button" onClick={() => startEditTx(tx)} className="text-slate-600 hover:text-slate-900">
-                          <Edit2 className="w-3.5 h-3.5 inline" />
-                        </button>
-                      )}
-                      {!locked && canApprove && (
-                        <button
-                          type="button"
-                          onClick={() => void handleApproveTx(tx)}
-                          className="inline-flex items-center gap-1 text-emerald-700 font-semibold underline"
-                        >
-                          <CheckCircle2 className="w-3 h-3" /> Approve
-                        </button>
-                      )}
-                    </td>
+      {(() => {
+        const tq = txSearch.trim().toLowerCase();
+        const filteredTx = lubricantTransactions.filter((tx) => {
+          if (txTypeFilter !== 'all' && tx.entryType !== txTypeFilter) return false;
+          if (!tq) return true;
+          return (
+            (tx.productName || '').toLowerCase().includes(tq) ||
+            (tx.businessDate || '').toLowerCase().includes(tq) ||
+            (tx.invoiceOrReceiptRef || '').toLowerCase().includes(tq) ||
+            (tx.status || '').toLowerCase().includes(tq)
+          );
+        });
+        return (
+          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-display text-sm font-semibold text-slate-900">
+                Lubricant Transactions ({filteredTx.length} / {lubricantTransactions.length})
+              </h3>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={txSearch}
+                  onChange={(e) => setTxSearch(e.target.value)}
+                  placeholder="Filter product, date, invoice..."
+                  className="px-2.5 py-1 text-xs border border-slate-300 rounded-md w-48"
+                />
+                <select
+                  value={txTypeFilter}
+                  onChange={(e) => setTxTypeFilter(e.target.value)}
+                  className="px-2 py-1 text-xs border border-slate-300 rounded-md bg-white"
+                >
+                  <option value="all">All Types</option>
+                  <option value="sale">Sale</option>
+                  <option value="purchase">Purchase</option>
+                  <option value="write_off">Write-Off</option>
+                  <option value="adjustment">Adjustment</option>
+                </select>
+                {(txSearch || txTypeFilter !== 'all') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTxSearch('');
+                      setTxTypeFilter('all');
+                    }}
+                    className="px-2 py-1 text-xs text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-md"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                    <th className="py-2.5 px-4">Date</th>
+                    <th className="py-2.5 px-3">Product</th>
+                    <th className="py-2.5 px-3">Type</th>
+                    <th className="py-2.5 px-3 text-right">Qty × Rate</th>
+                    <th className="py-2.5 px-3 text-right">Amount</th>
+                    <th className="py-2.5 px-3">Status</th>
+                    <th className="py-2.5 px-4 text-right">Action</th>
                   </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      </div>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  {filteredTx.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="py-6 text-center text-slate-500">
+                        No lubricant transactions match the current filter.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredTx.slice(0, 50).map((tx) => {
+                      const locked = tx.status === 'approved' || tx.locked;
+                      return (
+                        <tr key={tx.id} className="hover:bg-slate-50/70">
+                          <td className="py-2 px-4 font-num">{formatDateDDMMYYYY(tx.businessDate)}</td>
+                          <td className="py-2 px-3 font-medium text-slate-900">{tx.productName}</td>
+                          <td className="py-2 px-3">{tx.entryType.toUpperCase()}</td>
+                          <td className="py-2 px-3 text-right font-num">{tx.quantity} × {formatINR(tx.unitRate)}</td>
+                          <td className="py-2 px-3 text-right font-num font-semibold">{formatINR(tx.totalAmount)}</td>
+                          <td className="py-2 px-3">
+                            <span className="inline-flex items-center gap-1 font-semibold">
+                              {locked && <Lock className="w-3 h-3 text-emerald-700" />}
+                              {tx.status.toUpperCase()}
+                            </span>
+                          </td>
+                          <td className="py-2 px-4 text-right space-x-2">
+                            {!locked && (
+                              <button type="button" onClick={() => startEditTx(tx)} className="text-slate-600 hover:text-slate-900">
+                                <Edit2 className="w-3.5 h-3.5 inline" />
+                              </button>
+                            )}
+                            {!locked && canApprove && (
+                              <button
+                                type="button"
+                                onClick={() => void handleApproveTx(tx)}
+                                className="inline-flex items-center gap-1 text-emerald-700 font-semibold underline"
+                              >
+                                <CheckCircle2 className="w-3 h-3" /> Approve
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

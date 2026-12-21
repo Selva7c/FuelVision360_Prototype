@@ -183,12 +183,41 @@ test('Firestore Rules: Admin can update General Settings but CANNOT modify H. Mo
     })
   );
 
-  // Super Admin toggling Admin tab visibility -> ALLOWED!
+  // Super Admin toggling Admin tab visibility & full roleModuleAccess -> ALLOWED!
   await assertSucceeds(
     updateDoc(doc(saDb, 'stationConfig', STATION_ID), {
       adminTabVisibility: { products: false, lubricantsCatalog: false },
+      roleModuleAccess: {
+        shift_operator: { 'screen:reports': false },
+        admin: { 'adminTab:products': false, 'adminTab:lubricantsCatalog': false },
+      },
       updatedAt: serverTimestamp(),
       updatedBy: 'sa_uid',
+    })
+  );
+
+  // Admin updating roleModuleAccess for lower roles (keeping admin unchanged) -> ALLOWED!
+  await assertSucceeds(
+    updateDoc(doc(adminDb, 'stationConfig', STATION_ID), {
+      roleModuleAccess: {
+        shift_operator: { 'screen:reports': false, 'screen:expenses': false },
+        supervisor_manager: { 'screen:lubricants': false },
+        admin: { 'adminTab:products': false, 'adminTab:lubricantsCatalog': false },
+      },
+      updatedAt: serverTimestamp(),
+      updatedBy: 'adm_uid',
+    })
+  );
+
+  // Admin attempting to re-enable Admin's own column in roleModuleAccess -> DENIED!
+  await assertFails(
+    updateDoc(doc(adminDb, 'stationConfig', STATION_ID), {
+      roleModuleAccess: {
+        shift_operator: { 'screen:reports': false },
+        admin: { 'adminTab:products': true, 'adminTab:lubricantsCatalog': true },
+      },
+      updatedAt: serverTimestamp(),
+      updatedBy: 'adm_uid',
     })
   );
 

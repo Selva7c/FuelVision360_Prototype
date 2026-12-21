@@ -20,6 +20,7 @@ import {
   Droplets,
   Edit2,
   FileBarChart2,
+  Filter,
   Fuel,
   Gauge,
   GitBranch,
@@ -51,15 +52,20 @@ import { ScreenToastBar, useScreenToast } from '../components/AppShell';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { parseFriendlyError } from '../firebase';
 import {
-  ADMIN_TOGGLEABLE_TABS,
   ALL_ROLES,
   canAccessAdminTab,
+  canActorEditModuleForRole,
   canAssignRole,
   canEditProtectedField,
+  CONFIGURABLE_ROLES,
   DUMMY_TEST_ACCOUNTS,
+  extractAdminTabVisibilityFromRoleMatrix,
   getPermissionMatrixRows,
+  isModuleEnabledForRole,
+  MODULE_ROLE_MATRIX_ROWS,
   ROLE_LABELS,
   ROLE_RESPONSIBILITY_GUIDE,
+  type ModuleMatrixCategory,
 } from '../utils/calculations';
 import {
   clearLocalSystemErrorLogs,
@@ -92,6 +98,8 @@ import type {
   AdminTabId,
   AdminTabVisibilityMap,
   AuditLog,
+  ConfigurableModuleKey,
+  ConfigurableRole,
   Dispenser,
   ExpenseCategory,
   FuelProduct,
@@ -104,6 +112,7 @@ import type {
   Nozzle,
   PaymentMode,
   PaymentModeCategory,
+  RoleModuleAccessMap,
   Shift,
   SystemErrorLog,
   UserProfile,
@@ -188,10 +197,26 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
   const [adminTabVisibility, setAdminTabVisibility] = useState<AdminTabVisibilityMap>(
     () => masterData.config?.adminTabVisibility || {}
   );
+  const [roleModuleAccess, setRoleModuleAccess] = useState<RoleModuleAccessMap>(
+    () => masterData.config?.roleModuleAccess || {}
+  );
+
+  // Grid filter states (Roles x Modules matrix, Permission Matrix, Audit Log)
+  const [matrixSearch, setMatrixSearch] = useState('');
+  const [matrixCategoryFilter, setMatrixCategoryFilter] = useState<'all' | ModuleMatrixCategory>('all');
+  const [matrixRoleFilter, setMatrixRoleFilter] = useState<'all' | UserRole>('all');
+  const [permSearch, setPermSearch] = useState('');
+  const [permGroupFilter, setPermGroupFilter] = useState<string>('all');
+  const [permRoleFilter, setPermRoleFilter] = useState<'all' | UserRole>('all');
+  const [auditSearch, setAuditSearch] = useState('');
+  const [auditActionFilter, setAuditActionFilter] = useState<string>('all');
 
   const visibleTabs = useMemo(
-    () => ALL_ADMIN_TABS.filter((t) => canAccessAdminTab(effectiveRole, t.id, adminTabVisibility)),
-    [effectiveRole, adminTabVisibility]
+    () =>
+      ALL_ADMIN_TABS.filter((t) =>
+        canAccessAdminTab(effectiveRole, t.id, adminTabVisibility, roleModuleAccess)
+      ),
+    [effectiveRole, adminTabVisibility, roleModuleAccess]
   );
 
   const [activeTab, setActiveTab] = useState<AdminTabId>(() => visibleTabs[0]?.id || 'station');
@@ -235,13 +260,13 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
   const [showAllFlowCards, setShowAllFlowCards] = useState<boolean>(false);
   const flowDetailRef = useRef<HTMLDivElement | null>(null);
 
-  // Ensure Admin can never land on excluded or Super Admin-disabled tabs
+  // Ensure Admin or other roles can never land on excluded or disabled tabs
   useEffect(() => {
-    if (!canAccessAdminTab(effectiveRole, activeTab, adminTabVisibility)) {
+    if (!canAccessAdminTab(effectiveRole, activeTab, adminTabVisibility, roleModuleAccess)) {
       const fallback = visibleTabs[0]?.id || 'station';
       if (fallback !== activeTab) setActiveTab(fallback);
     }
-  }, [activeTab, effectiveRole, adminTabVisibility, visibleTabs]);
+  }, [activeTab, effectiveRole, adminTabVisibility, roleModuleAccess, visibleTabs]);
 
   // Station Details
   const [stationName, setStationName] = useState('');
@@ -348,6 +373,7 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
     if (masterData.config) {
       setModules({ ...DEFAULT_MODULE_CONFIG, ...masterData.config.modules });
       setAdminTabVisibility(masterData.config.adminTabVisibility || {});
+      setRoleModuleAccess(masterData.config.roleModuleAccess || {});
       setCurrency(masterData.config.currency || 'INR');
       setCurrencySymbol(masterData.config.currencySymbol || '₹');
       setDateFormat(masterData.config.dateFormat || 'DD-MM-YYYY');
@@ -1928,50 +1954,116 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
             </div>
           </div>
 
-          {/* Immutable Audit Log Viewer */}
-          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-200">
-              <h2 className="font-display text-sm font-bold text-slate-900">
-                Immutable Append-Only Audit Log ({auditLogs.length})
-              </h2>
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
-                    <th className="py-2.5 px-4">Server Time</th>
-                    <th className="py-2.5 px-3">Actor &amp; Role</th>
-                    <th className="py-2.5 px-3">Operation</th>
-                    <th className="py-2.5 px-4">Summary &amp; Reason</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200">
-                  {auditLogs.slice(0, 60).map((log) => (
-                    <tr key={log.id}>
-                      <td className="py-2 px-4 font-num whitespace-nowrap text-slate-500">
-                        {formatTimestampIST(log.serverTimestamp || log.createdAt)}
-                      </td>
-                      <td className="py-2 px-3 whitespace-nowrap">
-                        <div className="font-medium text-slate-900">{log.actorName}</div>
-                        <div className="text-[10px] text-slate-500">{log.actorRole || '—'}</div>
-                      </td>
-                      <td className="py-2 px-3 font-num text-slate-700 whitespace-nowrap">
-                        {log.operation || log.action}
-                      </td>
-                      <td className="py-2 px-4 text-slate-700">
-                        <div>{log.summary}</div>
-                        {log.reason && <div className="text-[11px] text-amber-800">Reason: {log.reason}</div>}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
+          {/* Immutable Audit Log Viewer (with instant search + operation filter) */}
+          {(() => {
+            const auditActions = Array.from(
+              new Set(auditLogs.map((l) => l.operation || l.action).filter(Boolean))
+            ).sort();
+            const q = auditSearch.trim().toLowerCase();
+            const filteredAuditLogs = auditLogs.filter((log) => {
+              const op = log.operation || log.action || '';
+              if (auditActionFilter !== 'all' && op !== auditActionFilter) return false;
+              if (!q) return true;
+              return (
+                (log.actorName || '').toLowerCase().includes(q) ||
+                (log.actorRole || '').toLowerCase().includes(q) ||
+                op.toLowerCase().includes(q) ||
+                (log.summary || '').toLowerCase().includes(q) ||
+                (log.reason || '').toLowerCase().includes(q) ||
+                (log.entityId || '').toLowerCase().includes(q)
+              );
+            });
+            return (
+              <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                  <h2 className="font-display text-sm font-bold text-slate-900 flex items-center gap-2">
+                    <History className="w-4 h-4 text-slate-700" aria-hidden="true" />
+                    Immutable Append-Only Audit Log ({filteredAuditLogs.length} / {auditLogs.length})
+                  </h2>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" aria-hidden="true" />
+                      <input
+                        type="text"
+                        value={auditSearch}
+                        onChange={(e) => setAuditSearch(e.target.value)}
+                        placeholder="Filter actor, summary, reason..."
+                        className="pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-md w-56"
+                      />
+                    </div>
+                    <select
+                      value={auditActionFilter}
+                      onChange={(e) => setAuditActionFilter(e.target.value)}
+                      className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-md bg-white"
+                    >
+                      <option value="all">All Operations ({auditActions.length})</option>
+                      {auditActions.map((act) => (
+                        <option key={act} value={act}>
+                          {act}
+                        </option>
+                      ))}
+                    </select>
+                    {(auditSearch || auditActionFilter !== 'all') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAuditSearch('');
+                          setAuditActionFilter('all');
+                        }}
+                        className="px-2.5 py-1.5 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-md"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="overflow-x-auto max-h-96 overflow-y-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="sticky top-0 bg-slate-50 border-b border-slate-200">
+                      <tr className="text-slate-600 font-semibold">
+                        <th className="py-2.5 px-4">Server Time</th>
+                        <th className="py-2.5 px-3">Actor &amp; Role</th>
+                        <th className="py-2.5 px-3">Operation</th>
+                        <th className="py-2.5 px-4">Summary &amp; Reason</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {filteredAuditLogs.length === 0 ? (
+                        <tr>
+                          <td colSpan={4} className="py-8 text-center text-slate-500">
+                            No audit log entries match the current filter.
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredAuditLogs.slice(0, 100).map((log) => (
+                          <tr key={log.id} className="hover:bg-slate-50/70">
+                            <td className="py-2 px-4 font-num whitespace-nowrap text-slate-500">
+                              {formatTimestampIST(log.serverTimestamp || log.createdAt)}
+                            </td>
+                            <td className="py-2 px-3 whitespace-nowrap">
+                              <div className="font-medium text-slate-900">{log.actorName}</div>
+                              <div className="text-[10px] text-slate-500">{log.actorRole || '—'}</div>
+                            </td>
+                            <td className="py-2 px-3 font-num text-slate-700 whitespace-nowrap">
+                              {log.operation || log.action}
+                            </td>
+                            <td className="py-2 px-4 text-slate-700">
+                              <div>{log.summary}</div>
+                              {log.reason && <div className="text-[11px] text-amber-800">Reason: {log.reason}</div>}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            );
+          })()}
         </div>
       )}
 
-      {/* Roles & Responsibilities + Dynamic Admin Visibility Toggles + Dummy Test Accounts */}
+      {/* Roles & Responsibilities + Full Interactive Modules x Roles Access Matrix + Dummy Test Accounts */}
       {activeTab === 'rolesPermissions' && (
         <div className="space-y-6 text-xs">
           {/* Header Banner */}
@@ -1991,93 +2083,361 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
             </div>
           </div>
 
-          {/* Super Admin Dynamic Controls: Toggle Which Admin Tabs Admin Can See */}
-          {isSuperAdmin && (
-            <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-start gap-2.5">
-                  <Sliders className="w-4 h-4 text-slate-900 mt-0.5 shrink-0" aria-hidden="true" />
-                  <div>
-                    <h3 className="font-display text-sm font-bold text-slate-900">
-                      Admin Panel Module Visibility (Controlled by Super Admin)
-                    </h3>
-                    <p className="text-slate-500 mt-0.5">
-                      Toggle any Admin tab OFF below and Admin immediately stops seeing or accessing it (e.g., disable Fuel Products &amp; Lubricants Catalog and Admin cannot see either). <strong>H. Modules</strong>, <strong>Report Configuration (16 Reports)</strong>, <strong>Error Log</strong>, and <strong>Reference Data Loader</strong> are permanently Super Admin-only.
-                    </p>
+          {/* Interactive Modules x Roles Access Matrix — VISIBLE ONLY TO SUPER ADMIN & ADMIN */}
+          {(isSuperAdmin || effectiveRole === 'admin') && (() => {
+            const q = matrixSearch.trim().toLowerCase();
+            const filteredRows = MODULE_ROLE_MATRIX_ROWS.filter((row) => {
+              if (matrixCategoryFilter !== 'all' && row.category !== matrixCategoryFilter) return false;
+              if (
+                matrixRoleFilter !== 'all' &&
+                !isModuleEnabledForRole(matrixRoleFilter, row.key, roleModuleAccess, adminTabVisibility)
+              ) {
+                return false;
+              }
+              if (!q) return true;
+              return (
+                row.label.toLowerCase().includes(q) ||
+                row.description.toLowerCase().includes(q) ||
+                row.key.toLowerCase().includes(q)
+              );
+            });
+
+            const toggleModuleForRole = (targetRole: ConfigurableRole, moduleKey: ConfigurableModuleKey, checked: boolean) => {
+              if (!canActorEditModuleForRole(effectiveRole, targetRole, moduleKey, roleModuleAccess, adminTabVisibility)) {
+                return;
+              }
+              const nextMatrix: RoleModuleAccessMap = {
+                ...roleModuleAccess,
+                [targetRole]: {
+                  ...(roleModuleAccess[targetRole] || {}),
+                  [moduleKey]: checked,
+                },
+              };
+              setRoleModuleAccess(nextMatrix);
+              if (isSuperAdmin && targetRole === 'admin' && moduleKey.startsWith('adminTab:')) {
+                const tabId = moduleKey.slice('adminTab:'.length) as AdminTabId;
+                setAdminTabVisibility((prev) => ({ ...prev, [tabId]: checked }));
+              }
+            };
+
+            const handleBulkRoleCategoryToggle = (
+              targetRole: ConfigurableRole,
+              category: ModuleMatrixCategory,
+              checked: boolean
+            ) => {
+              if (category === 'super_admin_only') return;
+              if (!isSuperAdmin && targetRole === 'admin') return;
+              const updatedForRole: Partial<Record<ConfigurableModuleKey, boolean>> = {
+                ...(roleModuleAccess[targetRole] || {}),
+              };
+              const updatedAdminVis: AdminTabVisibilityMap = { ...adminTabVisibility };
+              for (const row of MODULE_ROLE_MATRIX_ROWS) {
+                if (row.category !== category) continue;
+                if (!canActorEditModuleForRole(effectiveRole, targetRole, row.key, roleModuleAccess, adminTabVisibility)) {
+                  continue;
+                }
+                updatedForRole[row.key] = checked;
+                if (isSuperAdmin && targetRole === 'admin' && row.adminTabId) {
+                  updatedAdminVis[row.adminTabId] = checked;
+                }
+              }
+              setRoleModuleAccess((prev) => ({ ...prev, [targetRole]: updatedForRole }));
+              if (isSuperAdmin && targetRole === 'admin') {
+                setAdminTabVisibility(updatedAdminVis);
+              }
+            };
+
+            const categoryMeta: Record<ModuleMatrixCategory, { label: string; badge: string }> = {
+              operational: { label: 'Operational Screens', badge: 'bg-sky-50 text-sky-800 border-sky-200' },
+              admin_console: { label: 'Admin Console Modules', badge: 'bg-indigo-50 text-indigo-800 border-indigo-200' },
+              super_admin_only: { label: 'Super Admin Exclusive', badge: 'bg-amber-50 text-amber-900 border-amber-200' },
+            };
+
+            return (
+              <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                <div className="p-5 border-b border-slate-200 space-y-4">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="flex items-start gap-2.5 max-w-3xl">
+                      <Sliders className="w-4 h-4 text-slate-900 mt-0.5 shrink-0" aria-hidden="true" />
+                      <div>
+                        <h3 className="font-display text-sm font-bold text-slate-900">
+                          Modules × Roles Access Matrix (Interactive Permission Grid — Super Admin &amp; Admin Only)
+                        </h3>
+                        <p className="text-slate-500 mt-0.5 leading-relaxed">
+                          {isSuperAdmin ? (
+                            <>
+                              Enable or disable any Operational Screen or Admin Console module for <strong>Shift Operator</strong>, <strong>Supervisor / Manager</strong>, <strong>Owner</strong>, and <strong>Admin</strong>. Disabling a module for Admin immediately hides it from Admin (and blocks Admin from delegating it). <strong>H. Modules</strong>, <strong>Report Configuration (16 Reports)</strong>, <strong>System Error Log</strong>, and <strong>Reference Data Loader</strong> remain permanently locked to Super Admin.
+                            </>
+                          ) : (
+                            <>
+                              As <strong>Admin</strong>, you can enable or disable modules for <strong>Shift Operator</strong>, <strong>Supervisor / Manager</strong>, and <strong>Owner</strong> within the modules enabled for you by Super Admin. Your own <strong>Admin</strong> column, <strong>Super Admin</strong>, and Super Admin-exclusive modules are locked.
+                            </>
+                          )}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {isSuperAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRoleModuleAccess({});
+                            setAdminTabVisibility({});
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" /> Reset Defaults
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => {
+                          const syncedAdminTabVis = isSuperAdmin
+                            ? extractAdminTabVisibilityFromRoleMatrix(roleModuleAccess, adminTabVisibility)
+                            : adminTabVisibility;
+                          void runAction(
+                            () =>
+                              saveStationConfig(
+                                {
+                                  stationId,
+                                  modules,
+                                  adminTabVisibility: syncedAdminTabVis,
+                                  roleModuleAccess,
+                                  currency,
+                                  currencySymbol,
+                                  dateFormat,
+                                  reportFooterNote,
+                                  allowOperatorEditDrafts,
+                                  requireClosingRemarks,
+                                  pettyCashFloatAmount: Number(pettyCashFloatAmount) || DEFAULT_PETTY_CASH_FLOAT,
+                                  defaultMeterCapacity: Number(defaultMeterCapacity) || 999999.99,
+                                },
+                                userProfile.uid,
+                                userProfile.displayName,
+                                effectiveRole,
+                                isSuperAdmin
+                              ),
+                            'Modules × Roles Access Matrix saved and synchronized immediately across all roles.'
+                          );
+                        }}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 font-semibold text-white bg-slate-900 rounded-md hover:bg-slate-800 whitespace-nowrap"
+                      >
+                        <Save className="w-3.5 h-3.5" /> Save Access Matrix
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Filter Toolbar for Modules x Roles Matrix */}
+                  <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
+                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-600 mr-1">
+                      <Filter className="w-3.5 h-3.5" aria-hidden="true" /> Filter Grid:
+                    </div>
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" aria-hidden="true" />
+                      <input
+                        type="text"
+                        value={matrixSearch}
+                        onChange={(e) => setMatrixSearch(e.target.value)}
+                        placeholder="Search module name or description..."
+                        className="pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-md w-60"
+                      />
+                    </div>
+                    <select
+                      value={matrixCategoryFilter}
+                      onChange={(e) => setMatrixCategoryFilter(e.target.value as 'all' | ModuleMatrixCategory)}
+                      className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-md bg-white"
+                    >
+                      <option value="all">All Categories ({MODULE_ROLE_MATRIX_ROWS.length})</option>
+                      <option value="operational">Operational Screens (10)</option>
+                      <option value="admin_console">Admin Console Modules (14)</option>
+                      <option value="super_admin_only">Super Admin Exclusive (4)</option>
+                    </select>
+                    <select
+                      value={matrixRoleFilter}
+                      onChange={(e) => setMatrixRoleFilter(e.target.value as 'all' | UserRole)}
+                      className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-md bg-white"
+                    >
+                      <option value="all">Filter by Role Access: All</option>
+                      {ALL_ROLES.map((r) => (
+                        <option key={r} value={r}>
+                          Enabled for {ROLE_LABELS[r]}
+                        </option>
+                      ))}
+                    </select>
+                    {(matrixSearch || matrixCategoryFilter !== 'all' || matrixRoleFilter !== 'all') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMatrixSearch('');
+                          setMatrixCategoryFilter('all');
+                          setMatrixRoleFilter('all');
+                        }}
+                        className="px-2.5 py-1.5 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-md"
+                      >
+                        Reset Filters
+                      </button>
+                    )}
+                    <span className="ml-auto text-[11px] font-medium text-slate-500">
+                      Showing <strong>{filteredRows.length}</strong> of {MODULE_ROLE_MATRIX_ROWS.length} modules
+                    </span>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  disabled={saving}
-                  onClick={() =>
-                    void runAction(
-                      () =>
-                        saveStationConfig(
-                          {
-                            stationId,
-                            modules,
-                            adminTabVisibility,
-                            currency,
-                            currencySymbol,
-                            dateFormat,
-                            reportFooterNote,
-                            allowOperatorEditDrafts,
-                            requireClosingRemarks,
-                            pettyCashFloatAmount: Number(pettyCashFloatAmount) || DEFAULT_PETTY_CASH_FLOAT,
-                            defaultMeterCapacity: Number(defaultMeterCapacity) || 999999.99,
-                          },
-                          userProfile.uid,
-                          userProfile.displayName,
-                          effectiveRole,
-                          true
-                        ),
-                      'Admin Panel tab visibility updated and synchronized immediately.'
-                    )
-                  }
-                  className="inline-flex items-center gap-1.5 px-4 py-2 font-semibold text-white bg-slate-900 rounded-md hover:bg-slate-800 whitespace-nowrap"
-                >
-                  <Save className="w-3.5 h-3.5" /> Save Admin Visibility
-                </button>
-              </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                {ADMIN_TOGGLEABLE_TABS.map((item) => {
-                  const enabledForAdmin = adminTabVisibility[item.id] !== false;
-                  return (
-                    <label
-                      key={item.id}
-                      className={`p-3 rounded-md border flex items-start justify-between gap-3 cursor-pointer transition-colors ${
-                        enabledForAdmin
-                          ? 'bg-emerald-50/40 border-emerald-200'
-                          : 'bg-slate-50 border-slate-200 opacity-80'
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <div className="font-semibold text-slate-900">{item.label}</div>
-                        <div className="text-[11px] text-slate-500 mt-0.5">{item.description}</div>
-                      </div>
-                      <div className="flex items-center gap-1.5 shrink-0 pt-0.5">
-                        <input
-                          type="checkbox"
-                          checked={enabledForAdmin}
-                          onChange={(e) =>
-                            setAdminTabVisibility((prev) => ({
-                              ...prev,
-                              [item.id]: e.target.checked,
-                            }))
-                          }
-                          className="w-4 h-4 accent-slate-900"
-                        />
-                        <span className={`text-[10px] font-bold w-14 text-right ${enabledForAdmin ? 'text-emerald-700' : 'text-red-700'}`}>
-                          {enabledForAdmin ? 'VISIBLE' : 'HIDDEN'}
-                        </span>
-                      </div>
-                    </label>
-                  );
-                })}
+                {/* Matrix Grid Table */}
+                <div className="overflow-x-auto max-h-[540px] overflow-y-auto">
+                  <table className="w-full text-left border-collapse text-xs min-w-[820px]">
+                    <thead className="sticky top-0 z-10 bg-slate-50 border-b border-slate-200">
+                      <tr className="text-slate-700 font-semibold">
+                        <th className="py-3 px-4 w-[36%]">Module &amp; Category</th>
+                        {CONFIGURABLE_ROLES.map((roleKey) => {
+                          const canQuickToggle = isSuperAdmin || roleKey !== 'admin';
+                          const enabledCount = MODULE_ROLE_MATRIX_ROWS.filter((r) =>
+                            isModuleEnabledForRole(roleKey, r.key, roleModuleAccess, adminTabVisibility)
+                          ).length;
+                          return (
+                            <th key={roleKey} className="py-2.5 px-2.5 text-center">
+                              <div className="font-bold text-slate-900">{ROLE_LABELS[roleKey]}</div>
+                              <div className="text-[10px] font-normal text-slate-500">
+                                {enabledCount} / {MODULE_ROLE_MATRIX_ROWS.length} ON
+                              </div>
+                              {canQuickToggle && matrixCategoryFilter !== 'super_admin_only' && (
+                                <div className="mt-1 flex items-center justify-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleBulkRoleCategoryToggle(
+                                        roleKey,
+                                        matrixCategoryFilter === 'admin_console' ? 'admin_console' : 'operational',
+                                        true
+                                      )
+                                    }
+                                    className="px-1.5 py-0.5 text-[9px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 rounded hover:bg-emerald-100"
+                                  >
+                                    All On
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleBulkRoleCategoryToggle(
+                                        roleKey,
+                                        matrixCategoryFilter === 'admin_console' ? 'admin_console' : 'operational',
+                                        false
+                                      )
+                                    }
+                                    className="px-1.5 py-0.5 text-[9px] font-semibold bg-slate-100 text-slate-600 border border-slate-200 rounded hover:bg-slate-200"
+                                  >
+                                    Off
+                                  </button>
+                                </div>
+                              )}
+                            </th>
+                          );
+                        })}
+                        <th className="py-2.5 px-3 text-center bg-amber-50/70">
+                          <div className="font-bold text-amber-950">Super Admin</div>
+                          <div className="text-[10px] font-normal text-amber-700">Always Full</div>
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {filteredRows.length === 0 ? (
+                        <tr>
+                          <td colSpan={6} className="py-8 text-center text-slate-500">
+                            No modules match your filter criteria.
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredRows.map((row) => {
+                          const catInfo = categoryMeta[row.category];
+                          const isExclusive = row.category === 'super_admin_only';
+                          return (
+                            <tr
+                              key={row.key}
+                              className={`hover:bg-slate-50/80 ${isExclusive ? 'bg-amber-50/25' : ''}`}
+                            >
+                              <td className="py-2.5 px-4">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="font-semibold text-slate-900">{row.label}</span>
+                                  <span className={`px-1.5 py-0.5 text-[10px] font-semibold border rounded ${catInfo.badge}`}>
+                                    {catInfo.label}
+                                  </span>
+                                </div>
+                                <div className="text-[11px] text-slate-500 mt-0.5">{row.description}</div>
+                              </td>
+                              {CONFIGURABLE_ROLES.map((targetRole) => {
+                                const enabled = isModuleEnabledForRole(
+                                  targetRole,
+                                  row.key,
+                                  roleModuleAccess,
+                                  adminTabVisibility
+                                );
+                                const editable = canActorEditModuleForRole(
+                                  effectiveRole,
+                                  targetRole,
+                                  row.key,
+                                  roleModuleAccess,
+                                  adminTabVisibility
+                                );
+                                return (
+                                  <td key={targetRole} className="py-2.5 px-2.5 text-center">
+                                    {isExclusive ? (
+                                      <span
+                                        title="Permanently restricted to Super Admin only"
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium text-slate-400 bg-slate-100 rounded"
+                                      >
+                                        <Lock className="w-2.5 h-2.5" /> Locked
+                                      </span>
+                                    ) : (
+                                      <label
+                                        className={`inline-flex flex-col items-center gap-0.5 ${
+                                          editable ? 'cursor-pointer' : 'cursor-not-allowed opacity-65'
+                                        }`}
+                                        title={
+                                          editable
+                                            ? `Toggle ${row.label} for ${ROLE_LABELS[targetRole]}`
+                                            : targetRole === 'admin'
+                                              ? 'Only Super Admin can change Admin access'
+                                              : 'Disabled by Super Admin for Admin'
+                                        }
+                                      >
+                                        <input
+                                          type="checkbox"
+                                          checked={enabled}
+                                          disabled={!editable}
+                                          onChange={(e) =>
+                                            toggleModuleForRole(targetRole, row.key, e.target.checked)
+                                          }
+                                          className="w-4 h-4 accent-slate-900 disabled:cursor-not-allowed"
+                                        />
+                                        <span
+                                          className={`text-[9px] font-bold uppercase ${
+                                            enabled ? 'text-emerald-700' : 'text-slate-400'
+                                          }`}
+                                        >
+                                          {enabled ? 'ON' : 'OFF'}
+                                        </span>
+                                      </label>
+                                    )}
+                                  </td>
+                                );
+                              })}
+                              <td className="py-2.5 px-3 text-center bg-amber-50/40">
+                                <span className="inline-flex items-center justify-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-bold">
+                                  <Check className="w-3 h-3" /> ON
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* 5 Visual Role Cards with Real-World Examples */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -2152,7 +2512,7 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
                   Dummy Test User Accounts (All Roles Except Super Admin)
                 </h3>
                 <p className="text-slate-500 mt-0.5">
-                  Register these demo emails on the Sign In screen (<strong>Register Staff</strong> tab) → verify email → assign their role below in <strong>Staff &amp; Audit Log</strong> to test every role end-to-end. Super Admin credentials are never exposed as dummy accounts.
+                  Register these demo emails on the Sign In screen (<strong>Create Account</strong> tab) → verify email → assign their role below in <strong>Staff &amp; Audit Log</strong> to test every role end-to-end. Super Admin credentials are never exposed as dummy accounts.
                 </p>
               </div>
             </div>
@@ -2203,45 +2563,120 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
             </div>
           </div>
 
-          {/* Compact Authoritative Permission Matrix Table */}
-          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center gap-2">
-              <Shield className="w-4 h-4 text-slate-700" />
-              <h3 className="font-display text-sm font-bold text-slate-900">
-                Complete Authoritative Permission Matrix ({getPermissionMatrixRows().length} Permissions)
-              </h3>
-            </div>
-            <div className="overflow-x-auto max-h-96 overflow-y-auto">
-              <table className="w-full text-left border-collapse text-[11px]">
-                <thead className="sticky top-0 bg-slate-50 border-b border-slate-200">
-                  <tr className="text-slate-600 font-semibold">
-                    <th className="py-2 px-4">Permission Key</th>
-                    <th className="py-2 px-2 text-center">Shift Operator</th>
-                    <th className="py-2 px-2 text-center">Supervisor</th>
-                    <th className="py-2 px-2 text-center">Owner</th>
-                    <th className="py-2 px-2 text-center">Admin</th>
-                    <th className="py-2 px-2 text-center">Super Admin</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200">
-                  {getPermissionMatrixRows().map((row) => (
-                    <tr key={row.permission}>
-                      <td className="py-1.5 px-4 font-num text-slate-800">{row.permission}</td>
-                      {([row.shift_operator, row.supervisor_manager, row.owner, row.admin, row.super_admin] as boolean[]).map((ok, i) => (
-                        <td key={i} className="py-1.5 px-2 text-center">
-                          {ok ? (
-                            <span className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-emerald-100 text-emerald-700 font-bold">✓</span>
-                          ) : (
-                            <span className="text-slate-300">—</span>
-                          )}
-                        </td>
+          {/* Complete Authoritative Permission Matrix Table (with Search + Group + Role Filters) */}
+          {(() => {
+            const allPermRows = getPermissionMatrixRows();
+            const permGroups = Array.from(
+              new Set(allPermRows.map((r) => r.permission.split('.')[0]))
+            ).sort();
+            const q = permSearch.trim().toLowerCase();
+            const filteredPermRows = allPermRows.filter((row) => {
+              const group = row.permission.split('.')[0];
+              if (permGroupFilter !== 'all' && group !== permGroupFilter) return false;
+              if (permRoleFilter !== 'all' && !row[permRoleFilter]) return false;
+              if (!q) return true;
+              return row.permission.toLowerCase().includes(q);
+            });
+            return (
+              <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <Shield className="w-4 h-4 text-slate-700" />
+                    <h3 className="font-display text-sm font-bold text-slate-900">
+                      Complete Authoritative Permission Matrix ({filteredPermRows.length} / {allPermRows.length} Permissions)
+                    </h3>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" aria-hidden="true" />
+                      <input
+                        type="text"
+                        value={permSearch}
+                        onChange={(e) => setPermSearch(e.target.value)}
+                        placeholder="Search permission key..."
+                        className="pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-md w-52"
+                      />
+                    </div>
+                    <select
+                      value={permGroupFilter}
+                      onChange={(e) => setPermGroupFilter(e.target.value)}
+                      className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-md bg-white"
+                    >
+                      <option value="all">All Groups ({permGroups.length})</option>
+                      {permGroups.map((grp) => (
+                        <option key={grp} value={grp}>
+                          {grp}.*
+                        </option>
                       ))}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
+                    </select>
+                    <select
+                      value={permRoleFilter}
+                      onChange={(e) => setPermRoleFilter(e.target.value as 'all' | UserRole)}
+                      className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-md bg-white"
+                    >
+                      <option value="all">All Roles</option>
+                      {ALL_ROLES.map((r) => (
+                        <option key={r} value={r}>
+                          Allowed: {ROLE_LABELS[r]}
+                        </option>
+                      ))}
+                    </select>
+                    {(permSearch || permGroupFilter !== 'all' || permRoleFilter !== 'all') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPermSearch('');
+                          setPermGroupFilter('all');
+                          setPermRoleFilter('all');
+                        }}
+                        className="px-2.5 py-1.5 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-md"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="overflow-x-auto max-h-96 overflow-y-auto">
+                  <table className="w-full text-left border-collapse text-[11px]">
+                    <thead className="sticky top-0 bg-slate-50 border-b border-slate-200">
+                      <tr className="text-slate-600 font-semibold">
+                        <th className="py-2 px-4">Permission Key</th>
+                        <th className="py-2 px-2 text-center">Shift Operator</th>
+                        <th className="py-2 px-2 text-center">Supervisor</th>
+                        <th className="py-2 px-2 text-center">Owner</th>
+                        <th className="py-2 px-2 text-center">Admin</th>
+                        <th className="py-2 px-2 text-center">Super Admin</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {filteredPermRows.length === 0 ? (
+                        <tr>
+                          <td colSpan={6} className="py-8 text-center text-slate-500">
+                            No permissions match the current filter.
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredPermRows.map((row) => (
+                          <tr key={row.permission} className="hover:bg-slate-50/70">
+                            <td className="py-1.5 px-4 font-num text-slate-800">{row.permission}</td>
+                            {([row.shift_operator, row.supervisor_manager, row.owner, row.admin, row.super_admin] as boolean[]).map((ok, i) => (
+                              <td key={i} className="py-1.5 px-2 text-center">
+                                {ok ? (
+                                  <span className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-emerald-100 text-emerald-700 font-bold">✓</span>
+                                ) : (
+                                  <span className="text-slate-300">—</span>
+                                )}
+                              </td>
+                            ))}
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            );
+          })()}
         </div>
       )}
 

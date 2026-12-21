@@ -28,7 +28,15 @@ import {
 } from 'lucide-react';
 import { canAccessScreen, ROLE_LABELS } from '../utils/calculations';
 import { recordSystemError } from '../services/firestoreService';
-import type { AppScreenId, ModuleConfig, Station, UserProfile, UserRole } from '../types/models';
+import type {
+  AdminTabVisibilityMap,
+  AppScreenId,
+  ModuleConfig,
+  RoleModuleAccessMap,
+  Station,
+  UserProfile,
+  UserRole,
+} from '../types/models';
 import { formatDateDDMMYYYY } from '../utils/formatting';
 
 interface NavItem {
@@ -66,6 +74,8 @@ interface AppShellProps {
   businessDate: string;
   onChangeBusinessDate: (date: string) => void;
   modules: ModuleConfig;
+  roleModuleAccess?: RoleModuleAccessMap;
+  adminTabVisibility?: AdminTabVisibilityMap;
   station: Station | null;
   userProfile: UserProfile;
   effectiveRole: UserRole;
@@ -81,6 +91,8 @@ export const AppShell: React.FC<AppShellProps> = ({
   businessDate,
   onChangeBusinessDate,
   modules,
+  roleModuleAccess,
+  adminTabVisibility,
   station,
   userProfile,
   effectiveRole,
@@ -146,7 +158,7 @@ export const AppShell: React.FC<AppShellProps> = ({
   };
 
   const visibleNav = NAV_ITEMS.filter((item) => {
-    if (!canAccessScreen(effectiveRole, item.id)) return false;
+    if (!canAccessScreen(effectiveRole, item.id, roleModuleAccess, adminTabVisibility)) return false;
     // Super Admin uses the Super Admin panel (avoid showing duplicate Admin tab for Super Admin, while Admin gets Admin Panel)
     if (item.id === 'admin' && effectiveRole === 'super_admin') return false;
     if (item.moduleKey && modules[item.moduleKey] === false) return false;

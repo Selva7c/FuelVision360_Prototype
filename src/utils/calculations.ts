@@ -1,6 +1,6 @@
 import type { User } from "firebase/auth";
 import { BOOTSTRAPPED_SUPER_ADMIN_EMAIL } from "../firebase";
-import type { AdminTabId, AdminTabVisibilityMap, AppScreenId, DailyClosingStatus, DenominationStatus, ExpenseStatus, RetailStatus, SettlementStatus, TankDipStatus, UserProfile, UserRole } from "../types/models";
+import type { AdminTabId, AdminTabVisibilityMap, AppScreenId, ConfigurableModuleKey, ConfigurableRole, DailyClosingStatus, DenominationStatus, ExpenseStatus, RetailStatus, RoleModuleAccessMap, SettlementStatus, TankDipStatus, UserProfile, UserRole } from "../types/models";
 import type {
   CashDenomination,
   CollectionEntry,
@@ -1762,24 +1762,6 @@ export function hasPermission(role: UserRole, permission: PermissionKey): boolea
   return ROLE_PERMISSION_MATRIX[role]?.has(permission) ?? false;
 }
 
-export function canAccessScreen(role: UserRole, screenId: AppScreenId): boolean {
-  const screenPermMap: Record<AppScreenId, PermissionKey> = {
-    dashboard: 'screen.dashboard',
-    retail: 'screen.retail',
-    tankStock: 'screen.tankStock',
-    collections: 'screen.collections',
-    creditLedger: 'screen.creditLedger',
-    cashDenominations: 'screen.cashDenominations',
-    expenses: 'screen.expenses',
-    dailySummary: 'screen.dailySummary',
-    lubricants: 'screen.lubricants',
-    reports: 'screen.reports',
-    admin: 'screen.admin',
-    superAdmin: 'screen.superAdmin',
-  };
-  return hasPermission(role, screenPermMap[screenId]);
-}
-
 export const SUPER_ADMIN_ONLY_TABS: readonly AdminTabId[] = [
   'modules',
   'reportConfig',
@@ -1804,21 +1786,272 @@ export const ADMIN_TOGGLEABLE_TABS: Array<{ id: AdminTabId; label: string; descr
   { id: 'screenFlow', label: 'Screen Flow & Usage Guide', description: 'Interactive clickable workflow diagram and screen walkthroughs' },
 ];
 
+export type ModuleMatrixCategory = 'operational' | 'admin_console' | 'super_admin_only';
+
+export interface ModuleRoleMatrixRow {
+  key: ConfigurableModuleKey;
+  label: string;
+  description: string;
+  category: ModuleMatrixCategory;
+  screenId?: AppScreenId;
+  adminTabId?: AdminTabId;
+}
+
+export const MODULE_ROLE_MATRIX_ROWS: readonly ModuleRoleMatrixRow[] = [
+  // Operational Screens (Left Navigation Bar)
+  {
+    key: 'screen:dashboard',
+    label: 'Dashboard',
+    description: 'Executive KPIs, MS/HSD sales overview, tank stock summary & credit dues',
+    category: 'operational',
+    screenId: 'dashboard',
+  },
+  {
+    key: 'screen:retail',
+    label: 'Retail (MS & HSD)',
+    description: 'Daily shift nozzle meter readings, testing deductions, approvals & hard-lock',
+    category: 'operational',
+    screenId: 'retail',
+  },
+  {
+    key: 'screen:tankStock',
+    label: 'Tank Stock & Dip',
+    description: 'Physical tank dips, 20,000 L tanker receipts, book vs physical stock variance',
+    category: 'operational',
+    screenId: 'tankStock',
+  },
+  {
+    key: 'screen:collections',
+    label: 'Collections (Cash / Digital / Card)',
+    description: 'Cash, UPI/Paytm, Card/POS receipts & idempotent UTR bank settlement',
+    category: 'operational',
+    screenId: 'collections',
+  },
+  {
+    key: 'screen:creditLedger',
+    label: 'Credit Ledger',
+    description: 'Fleet & corporate credit sales, customer balances & credit payment recovery',
+    category: 'operational',
+    screenId: 'creditLedger',
+  },
+  {
+    key: 'screen:cashDenominations',
+    label: 'Cash Denominations',
+    description: 'Physical ₹500–₹1 note & coin tally separate from ₹5,000 Petty Cash float',
+    category: 'operational',
+    screenId: 'cashDenominations',
+  },
+  {
+    key: 'screen:expenses',
+    label: 'Expenses',
+    description: 'Station vouchers with Cash Drawer vs Petty Cash vs Bank custody tracking',
+    category: 'operational',
+    screenId: 'expenses',
+  },
+  {
+    key: 'screen:dailySummary',
+    label: 'Daily Summary & Closing',
+    description: 'Authoritative expected vs actual cash reconciliation & OPEN → VERIFIED closure',
+    category: 'operational',
+    screenId: 'dailySummary',
+  },
+  {
+    key: 'screen:lubricants',
+    label: 'Lubricants & 2T Machine',
+    description: 'Packed lubricant SKU sales/purchases ledger & 2T Machine 1 meter entries',
+    category: 'operational',
+    screenId: 'lubricants',
+  },
+  {
+    key: 'screen:reports',
+    label: 'Reports & Audit (16 Reports)',
+    description: 'Period statements, cash difference audit & Excel/PDF/CSV/Print exports',
+    category: 'operational',
+    screenId: 'reports',
+  },
+
+  // Admin Console Modules (Master Data, Settings & Interactive Guides)
+  ...ADMIN_TOGGLEABLE_TABS.map(
+    (tab): ModuleRoleMatrixRow => ({
+      key: `adminTab:${tab.id}`,
+      label: tab.label,
+      description: tab.description,
+      category: 'admin_console',
+      adminTabId: tab.id,
+    })
+  ),
+
+  // Super Admin Exclusive Modules (Permanently locked OFF for all other roles)
+  {
+    key: 'adminTab:modules',
+    label: 'H. Modules (Global Station Switches)',
+    description: 'Enable/disable operational modules globally for the entire station',
+    category: 'super_admin_only',
+    adminTabId: 'modules',
+  },
+  {
+    key: 'adminTab:reportConfig',
+    label: 'Report Configuration (16 Reports)',
+    description: 'Configure report roles, export formats, approval gates & DRAFT watermarks',
+    category: 'super_admin_only',
+    adminTabId: 'reportConfig',
+  },
+  {
+    key: 'adminTab:errorLog',
+    label: 'System Error Log',
+    description: 'Diagnostic error telemetry, root-cause explanations & recommended fixes',
+    category: 'super_admin_only',
+    adminTabId: 'errorLog',
+  },
+  {
+    key: 'adminTab:referenceLoader',
+    label: 'Reference Data Loader (17-Dec-2026)',
+    description: 'Idempotent baseline register loader & master initialization controls',
+    category: 'super_admin_only',
+    adminTabId: 'referenceLoader',
+  },
+] as const;
+
+export const CONFIGURABLE_ROLES: readonly ConfigurableRole[] = [
+  'shift_operator',
+  'supervisor_manager',
+  'owner',
+  'admin',
+] as const;
+
+const SUPER_ADMIN_ONLY_MODULE_KEYS = new Set<ConfigurableModuleKey>([
+  'adminTab:modules',
+  'adminTab:reportConfig',
+  'adminTab:errorLog',
+  'adminTab:referenceLoader',
+]);
+
+export function getDefaultModuleAccessForRole(
+  role: UserRole,
+  moduleKey: ConfigurableModuleKey
+): boolean {
+  if (role === 'super_admin') return true;
+  if (SUPER_ADMIN_ONLY_MODULE_KEYS.has(moduleKey)) return false;
+  if (moduleKey.startsWith('screen:')) return true;
+  // Admin Console tabs default ON for Admin, OFF for Shift Operator / Supervisor / Owner
+  return role === 'admin';
+}
+
+export function isModuleEnabledForRole(
+  role: UserRole,
+  moduleKey: ConfigurableModuleKey,
+  roleModuleAccess?: RoleModuleAccessMap,
+  adminTabVisibility?: AdminTabVisibilityMap
+): boolean {
+  if (role === 'super_admin') return true;
+  if (SUPER_ADMIN_ONLY_MODULE_KEYS.has(moduleKey)) return false;
+
+  const explicit = roleModuleAccess?.[role]?.[moduleKey];
+  if (typeof explicit === 'boolean') {
+    return explicit;
+  }
+
+  // Backward compatibility: honor legacy adminTabVisibility for Admin tabs
+  if (role === 'admin' && moduleKey.startsWith('adminTab:')) {
+    const tabId = moduleKey.slice('adminTab:'.length) as AdminTabId;
+    if (adminTabVisibility && typeof adminTabVisibility[tabId] === 'boolean') {
+      return adminTabVisibility[tabId] as boolean;
+    }
+  }
+
+  return getDefaultModuleAccessForRole(role, moduleKey);
+}
+
+/**
+ * Determines whether `actorRole` is allowed to toggle `moduleKey` for `targetRole` in the Roles x Modules Matrix.
+ * - Super Admin: may toggle any non-exclusive module for Shift Operator, Supervisor/Manager, Owner, and Admin.
+ * - Admin: may toggle ONLY Shift Operator, Supervisor/Manager, and Owner (never Admin or Super Admin,
+ *   never Super Admin-exclusive modules, and never a module Super Admin disabled for Admin).
+ * - Other roles: read-only / no access.
+ */
+export function canActorEditModuleForRole(
+  actorRole: UserRole,
+  targetRole: UserRole,
+  moduleKey: ConfigurableModuleKey,
+  roleModuleAccess?: RoleModuleAccessMap,
+  adminTabVisibility?: AdminTabVisibilityMap
+): boolean {
+  if (targetRole === 'super_admin') return false;
+  if (SUPER_ADMIN_ONLY_MODULE_KEYS.has(moduleKey)) return false;
+  if (actorRole === 'super_admin') return true;
+  if (actorRole === 'admin') {
+    if (targetRole === 'admin') return false;
+    // Admin cannot delegate a module that Super Admin disabled for Admin
+    return isModuleEnabledForRole('admin', moduleKey, roleModuleAccess, adminTabVisibility);
+  }
+  return false;
+}
+
+export function extractAdminTabVisibilityFromRoleMatrix(
+  roleModuleAccess?: RoleModuleAccessMap,
+  fallback?: AdminTabVisibilityMap
+): AdminTabVisibilityMap {
+  const result: AdminTabVisibilityMap = { ...(fallback || {}) };
+  for (const tab of ADMIN_TOGGLEABLE_TABS) {
+    const key: ConfigurableModuleKey = `adminTab:${tab.id}`;
+    const explicit = roleModuleAccess?.admin?.[key];
+    if (typeof explicit === 'boolean') {
+      result[tab.id] = explicit;
+    } else if (typeof result[tab.id] !== 'boolean') {
+      result[tab.id] = true;
+    }
+  }
+  return result;
+}
+
+export function canAccessScreen(
+  role: UserRole,
+  screenId: AppScreenId,
+  roleModuleAccess?: RoleModuleAccessMap,
+  adminTabVisibility?: AdminTabVisibilityMap
+): boolean {
+  if (role === 'super_admin') return true;
+  if (screenId === 'superAdmin') return false;
+  if (screenId === 'admin') {
+    // Admin or any role granted at least one Admin Console tab in the Modules x Roles Matrix
+    return ADMIN_TOGGLEABLE_TABS.some((tab) =>
+      isModuleEnabledForRole(role, `adminTab:${tab.id}`, roleModuleAccess, adminTabVisibility)
+    );
+  }
+
+  const screenPermMap: Record<Exclude<AppScreenId, 'admin' | 'superAdmin'>, PermissionKey> = {
+    dashboard: 'screen.dashboard',
+    retail: 'screen.retail',
+    tankStock: 'screen.tankStock',
+    collections: 'screen.collections',
+    creditLedger: 'screen.creditLedger',
+    cashDenominations: 'screen.cashDenominations',
+    expenses: 'screen.expenses',
+    dailySummary: 'screen.dailySummary',
+    lubricants: 'screen.lubricants',
+    reports: 'screen.reports',
+  };
+  if (!hasPermission(role, screenPermMap[screenId])) return false;
+  return isModuleEnabledForRole(
+    role,
+    `screen:${screenId}` as ConfigurableModuleKey,
+    roleModuleAccess,
+    adminTabVisibility
+  );
+}
+
 export function canAccessAdminTab(
   role: UserRole,
   tabId: AdminTabId,
-  adminTabVisibility?: AdminTabVisibilityMap
+  adminTabVisibility?: AdminTabVisibilityMap,
+  roleModuleAccess?: RoleModuleAccessMap
 ): boolean {
   if (role === 'super_admin') return true;
   if (tabId === 'modules') return false;
   if (tabId === 'reportConfig') return false;
   if (tabId === 'errorLog') return false;
   if (tabId === 'referenceLoader') return false;
-  if (!hasPermission(role, 'screen.admin')) return false;
-  if (adminTabVisibility && adminTabVisibility[tabId] === false) {
-    return false;
-  }
-  return true;
+  return isModuleEnabledForRole(role, `adminTab:${tabId}`, roleModuleAccess, adminTabVisibility);
 }
 
 export interface DummyTestAccount {

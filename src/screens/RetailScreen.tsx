@@ -1183,6 +1183,8 @@ export const TankStockScreen: React.FC<TankStockScreenProps> = ({
   const { toasts, notify, dismiss } = useScreenToast('tankStock');
   const activeTanks = useMemo(() => masterData.tanks.filter((t) => t.active), [masterData.tanks]);
   const [selectedTankId, setSelectedTankId] = useState<string>(activeTanks[0]?.id || '');
+  const [receiptSearch, setReceiptSearch] = useState('');
+  const [receiptStatusFilter, setReceiptStatusFilter] = useState<string>('all');
   const selectedTank = useMemo(
     () => activeTanks.find((t) => t.id === selectedTankId) ?? activeTanks[0] ?? null,
     [activeTanks, selectedTankId]
@@ -1696,93 +1698,138 @@ export const TankStockScreen: React.FC<TankStockScreenProps> = ({
       )}
 
       {/* Pending Tanker Receipts Queue */}
-      <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-200">
-          <h3 className="font-display text-sm font-semibold text-slate-900">
-            Tanker Receipts Register ({tankerReceipts.length})
-          </h3>
-        </div>
-        {tankerReceipts.length === 0 ? (
-          <div className="p-6 text-xs text-slate-500 text-center">No tanker receipts recorded yet.</div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
-                  <th className="py-2.5 px-4">Date</th>
-                  <th className="py-2.5 px-3">Invoice</th>
-                  <th className="py-2.5 px-3">Tank</th>
-                  <th className="py-2.5 px-3 text-right">Quantity (L)</th>
-                  <th className="py-2.5 px-3">Status</th>
-                  <th className="py-2.5 px-4 text-right">Review</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200">
-                {tankerReceipts.slice(0, 30).map((r) => (
-                  <tr key={r.id}>
-                    <td className="py-2 px-4 font-num">{formatDateDDMMYYYY(r.businessDate)}</td>
-                    <td className="py-2 px-3 font-num font-medium">{r.invoiceNumber}</td>
-                    <td className="py-2 px-3">{r.tankName} ({r.productCode})</td>
-                    <td className="py-2 px-3 text-right font-num font-semibold">{formatIndianNumber(r.quantityLitres, 2)}</td>
-                    <td className="py-2 px-3">
-                      <span className={r.capacityExceeded ? 'text-red-700 font-semibold' : 'text-slate-700'}>
-                        {r.status.toUpperCase()}
-                      </span>
-                    </td>
-                    <td className="py-2 px-4 text-right space-x-2">
-                      {(r.status === 'submitted' || r.status === 'pending_exception_review') &&
-                        hasPermission(effectiveRole, 'approve.tankerReceipt') && (
-                          <>
-                            <button
-                              type="button"
-                              disabled={saving}
-                              onClick={() =>
-                                void approveTankerReceipt({
-                                  receipt: r,
-                                  decision: 'approved',
-                                  reason: 'Verified against invoice & tank dip',
-                                  actorUid: userProfile.uid,
-                                  actorName: userProfile.displayName,
-                                  actorRole: effectiveRole,
-                                })
-                                  .then(() => onDataChanged())
-                                  .then(() => notify('success', `Approved tanker receipt ${r.invoiceNumber}.`))
-                                  .catch((err) => notify('error', parseFriendlyError(err)))
-                              }
-                              className="text-emerald-700 font-semibold underline"
-                            >
-                              Approve
-                            </button>
-                            <button
-                              type="button"
-                              disabled={saving}
-                              onClick={() =>
-                                void approveTankerReceipt({
-                                  receipt: r,
-                                  decision: 'rejected',
-                                  reason: 'Rejected during supervisor review',
-                                  actorUid: userProfile.uid,
-                                  actorName: userProfile.displayName,
-                                  actorRole: effectiveRole,
-                                })
-                                  .then(() => onDataChanged())
-                                  .then(() => notify('warning', `Rejected tanker receipt ${r.invoiceNumber}.`))
-                                  .catch((err) => notify('error', parseFriendlyError(err)))
-                              }
-                              className="text-red-700 font-semibold underline"
-                            >
-                              Reject
-                            </button>
-                          </>
-                        )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+      {(() => {
+        const rq = receiptSearch.trim().toLowerCase();
+        const filteredReceipts = tankerReceipts.filter((r) => {
+          if (receiptStatusFilter !== 'all' && r.status !== receiptStatusFilter) return false;
+          if (!rq) return true;
+          return (
+            (r.invoiceNumber || '').toLowerCase().includes(rq) ||
+            (r.tankName || '').toLowerCase().includes(rq) ||
+            (r.productCode || '').toLowerCase().includes(rq) ||
+            (r.businessDate || '').toLowerCase().includes(rq)
+          );
+        });
+        return (
+          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-display text-sm font-semibold text-slate-900">
+                Tanker Receipts Register ({filteredReceipts.length} / {tankerReceipts.length})
+              </h3>
+              {tankerReceipts.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={receiptSearch}
+                    onChange={(e) => setReceiptSearch(e.target.value)}
+                    placeholder="Filter invoice, tank, date..."
+                    className="px-2.5 py-1 text-xs border border-slate-300 rounded-md w-44"
+                  />
+                  <select
+                    value={receiptStatusFilter}
+                    onChange={(e) => setReceiptStatusFilter(e.target.value)}
+                    className="px-2 py-1 text-xs border border-slate-300 rounded-md bg-white"
+                  >
+                    <option value="all">All Statuses</option>
+                    <option value="submitted">Submitted</option>
+                    <option value="pending_exception_review">Exception Review</option>
+                    <option value="approved">Approved</option>
+                    <option value="rejected">Rejected</option>
+                  </select>
+                </div>
+              )}
+            </div>
+            {tankerReceipts.length === 0 ? (
+              <div className="p-6 text-xs text-slate-500 text-center">No tanker receipts recorded yet.</div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                      <th className="py-2.5 px-4">Date</th>
+                      <th className="py-2.5 px-3">Invoice</th>
+                      <th className="py-2.5 px-3">Tank</th>
+                      <th className="py-2.5 px-3 text-right">Quantity (L)</th>
+                      <th className="py-2.5 px-3">Status</th>
+                      <th className="py-2.5 px-4 text-right">Review</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {filteredReceipts.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="py-6 text-center text-slate-500">
+                          No tanker receipts match the current filter.
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredReceipts.slice(0, 50).map((r) => (
+                        <tr key={r.id} className="hover:bg-slate-50/70">
+                          <td className="py-2 px-4 font-num">{formatDateDDMMYYYY(r.businessDate)}</td>
+                          <td className="py-2 px-3 font-num font-medium">{r.invoiceNumber}</td>
+                          <td className="py-2 px-3">{r.tankName} ({r.productCode})</td>
+                          <td className="py-2 px-3 text-right font-num font-semibold">{formatIndianNumber(r.quantityLitres, 2)}</td>
+                          <td className="py-2 px-3">
+                            <span className={r.capacityExceeded ? 'text-red-700 font-semibold' : 'text-slate-700'}>
+                              {r.status.toUpperCase()}
+                            </span>
+                          </td>
+                          <td className="py-2 px-4 text-right space-x-2">
+                            {(r.status === 'submitted' || r.status === 'pending_exception_review') &&
+                              hasPermission(effectiveRole, 'approve.tankerReceipt') && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={saving}
+                                    onClick={() =>
+                                      void approveTankerReceipt({
+                                        receipt: r,
+                                        decision: 'approved',
+                                        reason: 'Verified against invoice & tank dip',
+                                        actorUid: userProfile.uid,
+                                        actorName: userProfile.displayName,
+                                        actorRole: effectiveRole,
+                                      })
+                                        .then(() => onDataChanged())
+                                        .then(() => notify('success', `Approved tanker receipt ${r.invoiceNumber}.`))
+                                        .catch((err) => notify('error', parseFriendlyError(err)))
+                                    }
+                                    className="text-emerald-700 font-semibold underline"
+                                  >
+                                    Approve
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={saving}
+                                    onClick={() =>
+                                      void approveTankerReceipt({
+                                        receipt: r,
+                                        decision: 'rejected',
+                                        reason: 'Rejected during supervisor review',
+                                        actorUid: userProfile.uid,
+                                        actorName: userProfile.displayName,
+                                        actorRole: effectiveRole,
+                                      })
+                                        .then(() => onDataChanged())
+                                        .then(() => notify('warning', `Rejected tanker receipt ${r.invoiceNumber}.`))
+                                        .catch((err) => notify('error', parseFriendlyError(err)))
+                                    }
+                                    className="text-red-700 font-semibold underline"
+                                  >
+                                    Reject
+                                  </button>
+                                </>
+                              )}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
-        )}
-      </div>
+        );
+      })()}
     </div>
   );
 };

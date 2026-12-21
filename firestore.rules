@@ -169,19 +169,37 @@ service cloud.firestore {
     function isValidStationConfig(data) {
       return data.keys().hasAll(['stationId', 'modules', 'currency', 'currencySymbol', 'dateFormat', 'updatedAt', 'updatedBy'])
         && data.keys().hasOnly([
-          'stationId', 'modules', 'adminTabVisibility', 'currency', 'currencySymbol', 'dateFormat',
+          'stationId', 'modules', 'adminTabVisibility', 'roleModuleAccess', 'currency', 'currencySymbol', 'dateFormat',
           'reportFooterNote', 'allowOperatorEditDrafts', 'requireClosingRemarks',
           'pettyCashFloatAmount', 'defaultMeterCapacity', 'configVersion', 'updatedAt', 'updatedBy'
         ])
         && isValidStationId(data.stationId)
         && data.modules is map
         && (!('adminTabVisibility' in data) || data.adminTabVisibility is map)
+        && (!('roleModuleAccess' in data) || data.roleModuleAccess is map)
         && data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 10
         && data.currencySymbol is string && data.currencySymbol.size() >= 1 && data.currencySymbol.size() <= 6
         && data.dateFormat is string && data.dateFormat.size() >= 1 && data.dateFormat.size() <= 20
         && isOptString(data, 'reportFooterNote', 250)
         && data.updatedAt == request.time
         && data.updatedBy == request.auth.uid;
+    }
+
+    function adminRoleAccessUnchanged(inc, ext) {
+      return (!('roleModuleAccess' in inc) && !('roleModuleAccess' in ext))
+        || (
+          ('roleModuleAccess' in inc)
+          && !('super_admin' in inc.roleModuleAccess)
+          && (
+            (!('admin' in inc.roleModuleAccess) && (!('roleModuleAccess' in ext) || !('admin' in ext.roleModuleAccess)))
+            || (
+              ('admin' in inc.roleModuleAccess)
+              && ('roleModuleAccess' in ext)
+              && ('admin' in ext.roleModuleAccess)
+              && inc.roleModuleAccess.admin == ext.roleModuleAccess.admin
+            )
+          )
+        );
     }
 
     function isValidReportConfig(data) {
@@ -314,11 +332,12 @@ service cloud.firestore {
         && incoming().stationId == existing().stationId
         && (
           isSuperAdmin() ||
-          // Admin may edit General Settings ONLY — explicitly blocked from modifying `modules` (H. Modules) or `adminTabVisibility`
+          // Admin may edit General Settings and lower-role module access ONLY — blocked from `modules`, `adminTabVisibility`, and `roleModuleAccess.admin`
           (
             isAdminOrAbove() &&
             !incoming().diff(existing()).affectedKeys().hasAny(['modules', 'adminTabVisibility']) &&
-            incoming().modules == existing().modules
+            incoming().modules == existing().modules &&
+            adminRoleAccessUnchanged(incoming(), existing())
           )
         );
       allow delete: if false;

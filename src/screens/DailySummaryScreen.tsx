@@ -71,6 +71,8 @@ export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
   onDataChanged,
 }) => {
   const { toasts, notify, dismiss } = useScreenToast('dailySummary');
+  const [closingsSearch, setClosingsSearch] = useState('');
+  const [closingsStatusFilter, setClosingsStatusFilter] = useState<string>('all');
   const canSubmit = hasPermission(effectiveRole, 'submit.dailyClosing');
   const canClose = hasPermission(effectiveRole, 'approve.dailyClose');
   const canVerify = hasPermission(effectiveRole, 'approve.dailyVerify');
@@ -470,53 +472,107 @@ export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
       </div>
 
       {/* Saved Daily Closings History */}
-      <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-200">
-          <h3 className="font-display text-sm font-semibold text-slate-900">
-            Saved Daily Closings History ({closings.length})
-          </h3>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse min-w-[780px] text-xs">
-            <thead>
-              <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
-                <th className="py-2.5 px-4">Business Date</th>
-                <th className="py-2.5 px-3 text-right">Fuel Sales</th>
-                <th className="py-2.5 px-3 text-right">Cash + Digital</th>
-                <th className="py-2.5 px-3 text-right">Credit</th>
-                <th className="py-2.5 px-3 text-right">Expenses</th>
-                <th className="py-2.5 px-3 text-right">Cash Diff</th>
-                <th className="py-2.5 px-3">Status</th>
-                <th className="py-2.5 px-4 text-right">Open</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200">
-              {closings.slice(0, 31).map((c) => (
-                <tr key={c.id} className={c.businessDate === businessDate ? 'bg-slate-50' : ''}>
-                  <td className="py-2 px-4 font-num font-medium text-slate-900">{formatDateDDMMYYYY(c.businessDate)}</td>
-                  <td className="py-2 px-3 text-right font-num">{formatINR(c.totalFuelSales)}</td>
-                  <td className="py-2 px-3 text-right font-num">{formatINR(c.cashCollections + c.digitalCollections)}</td>
-                  <td className="py-2 px-3 text-right font-num">{formatINR(c.creditSales)}</td>
-                  <td className="py-2 px-3 text-right font-num">{formatINR(c.totalExpenses)}</td>
-                  <td className={`py-2 px-3 text-right font-num font-semibold ${Math.abs(c.cashDifference) < 0.01 ? 'text-emerald-700' : 'text-red-700'}`}>
-                    {formatINR(c.cashDifference)}
-                  </td>
-                  <td className="py-2 px-3 font-semibold">{c.status.toUpperCase()}</td>
-                  <td className="py-2 px-4 text-right">
-                    <button
-                      type="button"
-                      onClick={() => onSelectBusinessDate(c.businessDate)}
-                      className="underline text-slate-700 hover:text-slate-900"
-                    >
-                      Open Date
-                    </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
+      {(() => {
+        const cq = closingsSearch.trim().toLowerCase();
+        const filteredClosings = closings.filter((c) => {
+          if (closingsStatusFilter !== 'all' && c.status !== closingsStatusFilter) return false;
+          if (!cq) return true;
+          return (
+            c.businessDate.toLowerCase().includes(cq) ||
+            formatDateDDMMYYYY(c.businessDate).toLowerCase().includes(cq) ||
+            (c.remarks || '').toLowerCase().includes(cq)
+          );
+        });
+        return (
+          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-display text-sm font-semibold text-slate-900">
+                Saved Daily Closings History ({filteredClosings.length} / {closings.length})
+              </h3>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={closingsSearch}
+                  onChange={(e) => setClosingsSearch(e.target.value)}
+                  placeholder="Filter date or remarks..."
+                  className="px-2.5 py-1 text-xs border border-slate-300 rounded-md w-44"
+                />
+                <select
+                  value={closingsStatusFilter}
+                  onChange={(e) => setClosingsStatusFilter(e.target.value)}
+                  className="px-2 py-1 text-xs border border-slate-300 rounded-md bg-white"
+                >
+                  <option value="all">All Statuses</option>
+                  <option value="open">Open</option>
+                  <option value="submitted">Submitted</option>
+                  <option value="closed">Closed</option>
+                  <option value="verified">Verified</option>
+                </select>
+                {(closingsSearch || closingsStatusFilter !== 'all') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setClosingsSearch('');
+                      setClosingsStatusFilter('all');
+                    }}
+                    className="px-2 py-1 text-xs text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-md"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse min-w-[780px] text-xs">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                    <th className="py-2.5 px-4">Business Date</th>
+                    <th className="py-2.5 px-3 text-right">Fuel Sales</th>
+                    <th className="py-2.5 px-3 text-right">Cash + Digital</th>
+                    <th className="py-2.5 px-3 text-right">Credit</th>
+                    <th className="py-2.5 px-3 text-right">Expenses</th>
+                    <th className="py-2.5 px-3 text-right">Cash Diff</th>
+                    <th className="py-2.5 px-3">Status</th>
+                    <th className="py-2.5 px-4 text-right">Open</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  {filteredClosings.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="py-6 text-center text-slate-500">
+                        No closing records match the current filter.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredClosings.slice(0, 60).map((c) => (
+                      <tr key={c.id} className={c.businessDate === businessDate ? 'bg-slate-50' : 'hover:bg-slate-50/70'}>
+                        <td className="py-2 px-4 font-num font-medium text-slate-900">{formatDateDDMMYYYY(c.businessDate)}</td>
+                        <td className="py-2 px-3 text-right font-num">{formatINR(c.totalFuelSales)}</td>
+                        <td className="py-2 px-3 text-right font-num">{formatINR(c.cashCollections + c.digitalCollections)}</td>
+                        <td className="py-2 px-3 text-right font-num">{formatINR(c.creditSales)}</td>
+                        <td className="py-2 px-3 text-right font-num">{formatINR(c.totalExpenses)}</td>
+                        <td className={`py-2 px-3 text-right font-num font-semibold ${Math.abs(c.cashDifference) < 0.01 ? 'text-emerald-700' : 'text-red-700'}`}>
+                          {formatINR(c.cashDifference)}
+                        </td>
+                        <td className="py-2 px-3 font-semibold">{c.status.toUpperCase()}</td>
+                        <td className="py-2 px-4 text-right">
+                          <button
+                            type="button"
+                            onClick={() => onSelectBusinessDate(c.businessDate)}
+                            className="underline text-slate-700 hover:text-slate-900"
+                          >
+                            Open Date
+                          </button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Reopen Modal */}
       {reopenModalOpen && (

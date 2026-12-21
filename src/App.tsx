@@ -155,10 +155,35 @@ function FuelVisionApp() {
     [masterData.config]
   );
 
+  const roleModuleAccess = masterData.config?.roleModuleAccess;
+  const adminTabVisibility = masterData.config?.adminTabVisibility;
+
   // Route guard: redirect away from disabled modules or unauthorized Admin/Super Admin screens
   useEffect(() => {
-    if (!canAccessScreen(effectiveRole, activeScreen)) {
-      setActiveScreen('dashboard');
+    const allowedScreens: AppScreenId[] = [
+      'dashboard',
+      'retail',
+      'tankStock',
+      'collections',
+      'creditLedger',
+      'cashDenominations',
+      'expenses',
+      'dailySummary',
+      'lubricants',
+      'reports',
+      'admin',
+      'superAdmin',
+    ];
+    const fallbackScreen =
+      allowedScreens.find(
+        (s) =>
+          canAccessScreen(effectiveRole, s, roleModuleAccess, adminTabVisibility) &&
+          !(s === 'admin' && effectiveRole === 'super_admin') &&
+          (s === 'admin' || s === 'superAdmin' || modules[s as keyof typeof modules] !== false)
+      ) || 'dashboard';
+
+    if (!canAccessScreen(effectiveRole, activeScreen, roleModuleAccess, adminTabVisibility)) {
+      if (activeScreen !== fallbackScreen) setActiveScreen(fallbackScreen);
       return;
     }
     if (activeScreen === 'admin' && effectiveRole === 'super_admin') {
@@ -170,9 +195,9 @@ function FuelVisionApp() {
       activeScreen !== 'admin' &&
       modules[activeScreen as keyof typeof modules] === false
     ) {
-      setActiveScreen('dashboard');
+      if (activeScreen !== fallbackScreen) setActiveScreen(fallbackScreen);
     }
-  }, [activeScreen, modules, effectiveRole]);
+  }, [activeScreen, modules, effectiveRole, roleModuleAccess, adminTabVisibility]);
 
   const handleSignOut = async () => {
     if (auth) await signOut(auth);
@@ -256,6 +281,8 @@ function FuelVisionApp() {
       businessDate={businessDate}
       onChangeBusinessDate={setBusinessDate}
       modules={modules}
+      roleModuleAccess={roleModuleAccess}
+      adminTabVisibility={adminTabVisibility}
       station={masterData.station}
       userProfile={effectiveProfile}
       effectiveRole={effectiveRole}
@@ -455,7 +482,9 @@ function FuelVisionApp() {
         />
       )}
 
-      {activeScreen === 'admin' && canAccessScreen(effectiveRole, 'admin') && !isSuperAdmin && (
+      {activeScreen === 'admin' &&
+        canAccessScreen(effectiveRole, 'admin', roleModuleAccess, adminTabVisibility) &&
+        !isSuperAdmin && (
         <SuperAdminScreen
           panelMode="admin"
           stationId={stationId}

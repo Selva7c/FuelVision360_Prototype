@@ -50,6 +50,10 @@ export const ExpensesScreen: React.FC<ExpensesScreenProps> = ({
   const canApprove = hasPermission(effectiveRole, 'approve.expense');
   const canReverse = hasPermission(effectiveRole, 'reversal.expense');
 
+  const [expSearch, setExpSearch] = useState('');
+  const [expCatFilter, setExpCatFilter] = useState<string>('all');
+  const [expStatusFilter, setExpStatusFilter] = useState<string>('all');
+
   const activeCategories = useMemo(
     () => masterData.expenseCategories.filter((c) => c.active),
     [masterData.expenseCategories]
@@ -435,34 +439,103 @@ export const ExpensesScreen: React.FC<ExpensesScreenProps> = ({
         </div>
 
         {/* Expense Register */}
-        <div className="lg:col-span-7 bg-white border border-slate-200 rounded-lg overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
-            <h3 className="font-display text-sm font-semibold text-slate-900">
-              Expense Register — {formatDateDDMMYYYY(businessDate)}
-            </h3>
-            <span className="font-num text-xs font-semibold text-slate-700">
-              Active Total: {formatINR(summary.totalExpenses)}
-            </span>
-          </div>
+        {(() => {
+          const eq = expSearch.trim().toLowerCase();
+          const filteredDayExpenses = dayExpenses.filter((e) => {
+            if (expCatFilter !== 'all' && e.categoryName !== expCatFilter) return false;
+            if (expStatusFilter !== 'all' && e.status !== expStatusFilter) return false;
+            if (!eq) return true;
+            return (
+              (e.description || '').toLowerCase().includes(eq) ||
+              (e.categoryName || '').toLowerCase().includes(eq) ||
+              (e.billNumber || '').toLowerCase().includes(eq) ||
+              (e.custodySource || '').toLowerCase().includes(eq)
+            );
+          });
+          const catOptions = Array.from(new Set(dayExpenses.map((e) => e.categoryName))).sort();
+          return (
+            <div className="lg:col-span-7 bg-white border border-slate-200 rounded-lg overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-200 space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <h3 className="font-display text-sm font-semibold text-slate-900">
+                    Expense Register — {formatDateDDMMYYYY(businessDate)} ({filteredDayExpenses.length} / {dayExpenses.length})
+                  </h3>
+                  <span className="font-num text-xs font-semibold text-slate-700">
+                    Active Total: {formatINR(summary.totalExpenses)}
+                  </span>
+                </div>
+                {dayExpenses.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={expSearch}
+                      onChange={(e) => setExpSearch(e.target.value)}
+                      placeholder="Filter description, bill no, custody..."
+                      className="px-2.5 py-1 text-xs border border-slate-300 rounded-md w-48"
+                    />
+                    <select
+                      value={expCatFilter}
+                      onChange={(e) => setExpCatFilter(e.target.value)}
+                      className="px-2 py-1 text-xs border border-slate-300 rounded-md bg-white"
+                    >
+                      <option value="all">All Categories</option>
+                      {catOptions.map((c) => (
+                        <option key={c} value={c}>{c}</option>
+                      ))}
+                    </select>
+                    <select
+                      value={expStatusFilter}
+                      onChange={(e) => setExpStatusFilter(e.target.value)}
+                      className="px-2 py-1 text-xs border border-slate-300 rounded-md bg-white"
+                    >
+                      <option value="all">All Statuses</option>
+                      <option value="draft">Draft</option>
+                      <option value="submitted">Submitted</option>
+                      <option value="approved">Approved</option>
+                      <option value="reversed">Reversed</option>
+                    </select>
+                    {(expSearch || expCatFilter !== 'all' || expStatusFilter !== 'all') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setExpSearch('');
+                          setExpCatFilter('all');
+                          setExpStatusFilter('all');
+                        }}
+                        className="px-2 py-1 text-xs text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-md"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
 
-          {dayExpenses.length === 0 ? (
-            <div className="p-8 text-center text-sm text-slate-500">
-              No daily expenses recorded for {formatDateDDMMYYYY(businessDate)}.
-            </div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
-                    <th className="py-2.5 px-4">Category &amp; Description</th>
-                    <th className="py-2.5 px-3">Custody &amp; Bill</th>
-                    <th className="py-2.5 px-3">Status</th>
-                    <th className="py-2.5 px-3 text-right">Amount</th>
-                    <th className="py-2.5 px-3 text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200">
-                  {dayExpenses.map((entry) => {
+              {dayExpenses.length === 0 ? (
+                <div className="p-8 text-center text-sm text-slate-500">
+                  No daily expenses recorded for {formatDateDDMMYYYY(businessDate)}.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                        <th className="py-2.5 px-4">Category &amp; Description</th>
+                        <th className="py-2.5 px-3">Custody &amp; Bill</th>
+                        <th className="py-2.5 px-3">Status</th>
+                        <th className="py-2.5 px-3 text-right">Amount</th>
+                        <th className="py-2.5 px-3 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {filteredDayExpenses.length === 0 ? (
+                        <tr>
+                          <td colSpan={5} className="py-6 text-center text-slate-500">
+                            No expenses match the current filter.
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredDayExpenses.map((entry) => {
                     const isReversed = entry.status === 'reversed' || entry.status === 'cancelled';
                     const isApproved = entry.status === 'approved' || entry.status === 'locked';
                     return (
@@ -520,12 +593,15 @@ export const ExpensesScreen: React.FC<ExpensesScreenProps> = ({
                         </td>
                       </tr>
                     );
-                  })}
-                </tbody>
-              </table>
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
-          )}
-        </div>
+          );
+        })()}
       </div>
 
       {reverseTarget && (

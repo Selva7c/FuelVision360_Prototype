@@ -59,6 +59,28 @@ export type AdminTabId =
 
 export type AdminTabVisibilityMap = Partial<Record<AdminTabId, boolean>>;
 
+export type OperationalScreenModuleKey =
+  | 'screen:dashboard'
+  | 'screen:retail'
+  | 'screen:tankStock'
+  | 'screen:collections'
+  | 'screen:creditLedger'
+  | 'screen:cashDenominations'
+  | 'screen:expenses'
+  | 'screen:dailySummary'
+  | 'screen:lubricants'
+  | 'screen:reports';
+
+export type AdminTabModuleKey = `adminTab:${AdminTabId}`;
+
+export type ConfigurableModuleKey = OperationalScreenModuleKey | AdminTabModuleKey;
+
+export type ConfigurableRole = Exclude<UserRole, 'super_admin'>;
+
+export type RoleModuleAccessMap = Partial<
+  Record<ConfigurableRole, Partial<Record<ConfigurableModuleKey, boolean>>>
+>;
+
 export interface SystemErrorLog {
   id: string;
   stationId: string;
@@ -155,6 +177,7 @@ export interface StationConfig {
   stationId: string;
   modules: ModuleConfig;
   adminTabVisibility?: AdminTabVisibilityMap;
+  roleModuleAccess?: RoleModuleAccessMap;
   currency: string;
   currencySymbol: string;
   dateFormat: string;
