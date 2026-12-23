@@ -8,16 +8,16 @@ import {
   updateProfile,
   type User,
 } from 'firebase/auth';
-import { AlertCircle, CheckCircle2, Fuel, KeyRound, Mail, Moon, ShieldCheck, Sun } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Fuel, Mail, Moon, ShieldCheck, Sun } from 'lucide-react';
 import {
   auth,
-  BOOTSTRAPPED_SUPER_ADMIN_EMAIL,
   firebaseProjectId,
   isFirebaseConfigured,
 } from '../firebase';
 import { resolveGuidedError, type GuidedError } from '../utils/errorCatalog';
 import { GuidedErrorAlert } from './GuidedErrorAlert';
 import { useTheme } from './AppShell';
+import { VISUAL_ASSETS } from './ScreenVisuals';
 
 interface LoginScreenProps {
   unverifiedUser: User | null;
@@ -234,49 +234,64 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col-reverse lg:flex-row">
       {/* Left Operational Brand Panel (below sign-in form on mobile) */}
-      <div className="lg:w-[46%] bg-slate-900 text-slate-100 p-8 lg:p-14 flex flex-col justify-between">
-        <div>
+      <div className="lg:w-[48%] bg-slate-900 text-slate-100 p-8 lg:p-12 flex flex-col justify-between relative overflow-hidden">
+        <div className="relative z-10">
           <div className="hidden lg:flex items-center gap-2.5 text-white">
-            <div className="w-9 h-9 rounded-md bg-amber-500/15 border border-amber-400/30 flex items-center justify-center">
+            <div className="w-9 h-9 rounded-lg bg-amber-500/20 border border-amber-400/35 flex items-center justify-center">
               <Fuel className="w-5 h-5 text-amber-400" aria-hidden="true" />
             </div>
-            <span className="font-display text-lg font-bold tracking-tight">FuelVision 360 — DURAI ENERGY FUELS</span>
+            <span className="font-display text-lg font-bold tracking-tight">FuelVision 360</span>
           </div>
 
-          <div className="lg:mt-12 max-w-md">
+          {/* Curated Architectural Station Showcase Image */}
+          <div className="mt-6 lg:mt-8 relative rounded-xl overflow-hidden border border-slate-800 bg-gradient-to-br from-slate-800 to-slate-950 aspect-[16/9]">
+            <img
+              src={VISUAL_ASSETS.station}
+              alt="Modern petrol station forecourt at dusk"
+              referrerPolicy="no-referrer"
+              className="w-full h-full object-cover"
+            />
+            <div
+              className="absolute inset-0 bg-gradient-to-t from-slate-950/85 via-slate-950/20 to-transparent"
+              aria-hidden="true"
+            />
+            <div className="absolute bottom-3 left-4 right-4 flex items-center justify-between text-xs text-slate-200">
+              <span className="font-medium">MS &amp; HSD Forecourt Operations</span>
+              <span className="text-amber-300 font-medium">Real-Time Audit Control</span>
+            </div>
+          </div>
+
+          <div className="mt-6 max-w-lg">
             <h1 className="font-display text-2xl lg:text-3xl font-bold tracking-[-0.01em] text-white leading-snug [text-wrap:balance]">
               Daily petrol pump operations, cash control, and audit-grade financial reporting.
             </h1>
-            <p className="mt-4 text-sm text-slate-300 leading-relaxed">
-              Built for DURAI ENERGY FUELS — MS &amp; HSD nozzle meter readings, tank dips, UTR-verified collections, credit ledger, denomination tallies, expenses, lubricants, and 16 configurable audit reports.
+            <p className="mt-3 text-sm text-slate-300 leading-relaxed">
+              Complete petrol station operations — MS &amp; HSD nozzle meter readings, tank dips, UTR-verified collections, credit ledger, denomination tallies, expenses, lubricants, and 16 configurable audit reports.
             </p>
           </div>
 
-          <div className="mt-8 lg:mt-10 pt-6 lg:pt-8 border-t border-slate-800 space-y-4 max-w-md text-sm">
+          <div className="mt-6 pt-6 border-t border-slate-800 space-y-3.5 max-w-lg text-sm">
             <div className="flex items-start gap-3">
-              <CheckCircle2 className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
+              <span className="w-8 h-8 rounded-lg bg-emerald-500/15 text-emerald-300 inline-flex items-center justify-center shrink-0 mt-0.5" aria-hidden="true">
+                <CheckCircle2 className="w-4 h-4" />
+              </span>
               <p className="text-slate-300">
                 <strong className="text-white font-medium">Transactional Cloud Firestore Persistence</strong> — Optimistic concurrency, idempotent UTR settlement, hard-locked approvals, and immutable audit logs.
               </p>
             </div>
             <div className="flex items-start gap-3">
-              <ShieldCheck className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
+              <span className="w-8 h-8 rounded-lg bg-sky-500/15 text-sky-300 inline-flex items-center justify-center shrink-0 mt-0.5" aria-hidden="true">
+                <ShieldCheck className="w-4 h-4" />
+              </span>
               <p className="text-slate-300">
                 <strong className="text-white font-medium">Five-Role RBAC Enforcement</strong> — Shift Operator, Supervisor/Manager, Owner, Admin, and Super Admin enforced across UI, Cloud Functions, and Firestore Security Rules.
-              </p>
-            </div>
-            <div className="flex items-start gap-3">
-              <KeyRound className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
-              <p className="text-slate-300">
-                <strong className="text-white font-medium">Initial Super Admin Setup</strong> — First sign-in with{' '}
-                <span className="font-num text-xs text-amber-300">{BOOTSTRAPPED_SUPER_ADMIN_EMAIL}</span> automatically grants Super Admin access to initialize station master data and manage staff roles.
               </p>
             </div>
           </div>
         </div>
 
-        <div className="mt-8 lg:mt-10 pt-6 border-t border-slate-800 text-xs text-slate-400 flex items-center justify-between gap-4">
-          <span>DURAI ENERGY FUELS · FuelVision 360</span>
+        <div className="relative z-10 mt-8 pt-5 border-t border-slate-800 text-xs text-slate-400 flex items-center justify-between gap-4">
+          <span>FuelVision 360 · Station Operations &amp; Audit</span>
           <span>INR (₹) · DD-MM-YYYY</span>
         </div>
       </div>

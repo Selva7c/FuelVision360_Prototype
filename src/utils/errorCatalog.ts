@@ -230,7 +230,7 @@ export const ERROR_CATALOG: Record<GuidedErrorCode, ErrorCatalogEntry> = {
     category: 'configuration',
     severity: 'warning',
     title: 'Station Master Data Has Not Been Initialized',
-    problem: 'Initial station master data for DURAI ENERGY FUELS has not been set up yet.',
+    problem: 'Initial station master data has not been set up yet.',
     reason: 'Products, tanks, dispensers, shifts, and report templates must be created before daily station operations begin.',
     impact: 'Operational forms and dashboards have no station master structure until setup completes.',
     fixStepsAuthorized: [

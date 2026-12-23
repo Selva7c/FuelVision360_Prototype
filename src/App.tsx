@@ -568,7 +568,7 @@ function FuelVisionApp() {
       <div className="min-h-screen bg-slate-50 flex items-center justify-center">
         <div className="flex items-center gap-2.5 text-sm text-slate-600">
           <Loader2 className="w-4 h-4 animate-spin text-slate-900" aria-hidden="true" />
-          Connecting to FuelVision 360 — DURAI ENERGY FUELS...
+          Connecting to FuelVision 360...
         </div>
       </div>
     );
@@ -607,7 +607,7 @@ function FuelVisionApp() {
               </h1>
               <p className="text-xs text-slate-600 leading-relaxed">
                 {loadError ||
-                  'Your account is either deactivated or not provisioned for DURAI ENERGY FUELS. Contact a Station Admin or Super Admin.'}
+                  'Your account is either deactivated or not provisioned for this station. Contact a Station Admin or Super Admin.'}
               </p>
               <p className="text-[11px] font-mono text-slate-500 pt-1">
                 Signed in as: {fbUser.email || fbUser.uid}
@@ -749,7 +749,7 @@ function FuelVisionApp() {
         <div className="mb-6 bg-amber-50 border border-amber-200 rounded-lg p-5 flex flex-wrap items-center justify-between gap-4 no-print">
           <div className="space-y-1 max-w-2xl">
             <h2 className="font-display text-sm font-bold text-amber-950">
-              First-Time Station Setup Required — DURAI ENERGY FUELS
+              First-Time Station Setup Required
             </h2>
             <p className="text-xs text-amber-900 leading-relaxed">
               {isSuperAdmin

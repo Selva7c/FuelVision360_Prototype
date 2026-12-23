@@ -299,7 +299,7 @@ export async function invokeTrustedCallable<TReq, TRes = Record<string, unknown>
 export async function ensureUserProfile(fbUser: User): Promise<UserProfile> {
   const path = `users/${fbUser.uid}`;
   if (!fbUser.emailVerified) {
-    throw new AuthorizationError('A verified email address is required to access DURAI ENERGY FUELS.');
+    throw new AuthorizationError('A verified email address is required to access FuelVision 360.');
   }
   const isBootstrapped =
     fbUser.email?.trim().toLowerCase() === BOOTSTRAPPED_SUPER_ADMIN_EMAIL.toLowerCase();
@@ -342,7 +342,7 @@ export async function ensureUserProfile(fbUser: User): Promise<UserProfile> {
     }
     if (!isBootstrapped) {
       throw new AuthorizationError(
-        'Your account has not been provisioned for DURAI ENERGY FUELS yet. Ask a Station Admin or Super Admin to provision your user profile and assign your role.'
+        'Your account has not been provisioned for this station yet. Ask a Station Admin or Super Admin to provision your user profile and assign your role.'
       );
     }
     const profile: UserProfile = {
@@ -746,11 +746,13 @@ export async function initializeDefaultStationMasterData(
   actorName: string,
   stationId = DEFAULT_STATION_ID,
   actorRole: UserRole = 'super_admin',
-  firestoreDb: typeof db = db
+  firestoreDb: typeof db = db,
+  stationNameInput?: string
 ): Promise<void> {
   if (!hasPermission(actorRole, 'referenceLoader.execute')) {
     throw new AuthorizationError('Only Super Admin can execute initial station setup or reference data loaders.');
   }
+  const resolvedStationName = (stationNameInput || '').trim() || 'My Fuel Station';
   const today = getTodayISO();
   // Non-destructive collector: writes are queued first, then ONLY documents that do not
   // already exist are created. Existing station/master/rate/report documents (including
@@ -766,13 +768,13 @@ export async function initializeDefaultStationMasterData(
 
   batch.set(doc(firestoreDb, 'stations', stationId), {
     stationId,
-    name: 'DURAI ENERGY FUELS',
-    address: 'NH Main Highway, Tamil Nadu, India',
-    phone: '+91 98450 12345',
-    email: 'accounts@duraienergyfuels.in',
+    name: resolvedStationName,
+    address: '',
+    phone: '',
+    email: '',
     businessDetails: 'Retail Petrol & Diesel Outlet — FuelVision 360 Deployment',
-    oilCompany: 'Hindustan Petroleum Corporation Ltd. (HPCL)',
-    dealerCode: 'DEF-FV360-001',
+    oilCompany: '',
+    dealerCode: 'FV360-001',
     pettyCashFloatDefault: DEFAULT_PETTY_CASH_FLOAT,
     updatedAt: now,
     updatedBy: actorUid,
@@ -785,7 +787,7 @@ export async function initializeDefaultStationMasterData(
     currency: 'INR',
     currencySymbol: '₹',
     dateFormat: 'DD-MM-YYYY',
-    reportFooterNote: 'Computer-generated statement from FuelVision 360 — DURAI ENERGY FUELS. Verify against original meter logs and bank advices.',
+    reportFooterNote: 'Computer-generated statement from FuelVision 360. Verify against original meter logs and bank advices.',
     allowOperatorEditDrafts: true,
     requireClosingRemarks: false,
     pettyCashFloatAmount: DEFAULT_PETTY_CASH_FLOAT,
@@ -1007,7 +1009,7 @@ export async function initializeDefaultStationMasterData(
       entityType: 'station',
       entityId: stationId,
       businessDate: today,
-      summary: `Initialized DURAI ENERGY FUELS station master data: created ${missingWrites.length} missing record(s), preserved ${skippedCount} existing record(s) unchanged.`,
+      summary: `Initialized ${resolvedStationName} master data: created ${missingWrites.length} missing record(s), preserved ${skippedCount} existing record(s) unchanged.`,
       actorUid,
       actorName,
       actorRole,

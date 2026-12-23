@@ -1,6 +1,38 @@
 import React, { useMemo, useState } from 'react';
-import { CheckCircle2, Edit2, Lock, Plus, RotateCcw, X } from 'lucide-react';
+import {
+  BarChart3,
+  Building2,
+  CheckCircle2,
+  Coins,
+  Edit2,
+  Lock,
+  PieChart as PieChartIcon,
+  Plus,
+  Receipt,
+  RotateCcw,
+  Wallet,
+  X,
+} from 'lucide-react';
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  Pie,
+  PieChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
 import { ScreenToastBar, useScreenToast } from '../components/AppShell';
+import {
+  ChartCard,
+  CHART_PALETTE,
+  ColorfulStatCard,
+  IconBadge,
+  ScreenHeroBanner,
+} from '../components/ScreenVisuals';
 import { parseFriendlyError } from '../firebase';
 import { hasPermission } from '../utils/calculations';
 import {
@@ -78,6 +110,29 @@ export const ExpensesScreen: React.FC<ExpensesScreenProps> = ({
 
   const summary = useMemo(() => aggregateExpenses(dayExpenses), [dayExpenses]);
   const pettyCashFloat = masterData.config?.pettyCashFloatAmount ?? DEFAULT_PETTY_CASH_FLOAT;
+
+  const categoryChartData = useMemo(() => {
+    const totals = new Map<string, number>();
+    for (const exp of dayExpenses) {
+      if (exp.status === 'reversed' || exp.status === 'cancelled') continue;
+      const name = exp.categoryName || 'Uncategorized';
+      totals.set(name, (totals.get(name) || 0) + Number(exp.amount || 0));
+    }
+    return Array.from(totals.entries())
+      .map(([name, value]) => ({ name, value: Number(value.toFixed(2)) }))
+      .filter((row) => row.value > 0)
+      .sort((a, b) => b.value - a.value);
+  }, [dayExpenses]);
+
+  const custodyChartData = useMemo(() => {
+    const rows = [
+      { name: 'Cash Drawer', amount: Number(summary.cashExpenses.toFixed(2)), color: '#f43f5e' },
+      { name: 'Petty Cash', amount: Number(summary.pettyCashExpenses.toFixed(2)), color: '#f59e0b' },
+      { name: 'Bank', amount: Number(summary.bankExpenses.toFixed(2)), color: '#0284c7' },
+      { name: 'Digital / UPI', amount: Number(summary.digitalExpenses.toFixed(2)), color: '#8b5cf6' },
+    ];
+    return rows.some((r) => r.amount > 0) ? rows : [];
+  }, [summary]);
 
   const [editing, setEditing] = useState<ExpenseEntry | null>(null);
   const [categoryId, setCategoryId] = useState<string>(activeCategories[0]?.id || '');
@@ -262,9 +317,18 @@ export const ExpensesScreen: React.FC<ExpensesScreenProps> = ({
     <div className="space-y-6">
       <ScreenToastBar toasts={toasts} onDismiss={dismiss} />
 
+      <ScreenHeroBanner
+        title={`Daily Expenses & Disbursements — ${formatDateDDMMYYYY(businessDate)}`}
+        subtitle="Track operating expenses, staff advances, and custody-separated disbursements across Cash Drawer, Petty Cash Float, Bank, and UPI."
+        icon={Receipt}
+        tone="rose"
+        image="audit"
+        imageAlt="Fuel station financial ledger and expense review"
+      />
+
       {businessDayClosed && (
-        <div className="p-3.5 rounded-md border border-amber-200 bg-amber-50 text-xs text-amber-950 flex items-center gap-2">
-          <Lock className="w-4 h-4 text-amber-700 shrink-0" />
+        <div className="p-3.5 rounded-md border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 text-xs text-amber-950 dark:text-amber-200 flex items-center gap-2">
+          <Lock className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0" />
           <span>
             Business day <strong>{formatDateDDMMYYYY(businessDate)}</strong> is{' '}
             <strong>{dayClosing?.status.toUpperCase()}</strong>. Ordinary expense edits are blocked; Owner/Admin/Super Admin adjustment workflow required.
@@ -274,48 +338,136 @@ export const ExpensesScreen: React.FC<ExpensesScreenProps> = ({
 
       {/* Separated Custody Expense Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white border border-slate-200 rounded-lg p-4">
-          <div className="text-xs font-medium text-slate-500">Approved Active Expenses</div>
-          <div className="mt-1 font-num text-xl font-bold text-slate-900">{formatINR(summary.totalExpenses)}</div>
-          <div className="mt-1 text-xs text-slate-500">
-            {dayExpenses.length} total records
-            {summary.unapprovedCount > 0 && (
-              <span className="ml-1.5 text-amber-700 font-semibold">
-                · {summary.unapprovedCount} pending ({formatINR(summary.provisionalTotalExpenses)})
-              </span>
-            )}
-          </div>
-        </div>
+        <ColorfulStatCard
+          label="Approved Active Expenses"
+          value={formatINR(summary.totalExpenses)}
+          icon={Receipt}
+          tone="rose"
+          subtext={
+            <>
+              {dayExpenses.length} total records
+              {summary.unapprovedCount > 0 && (
+                <span className="ml-1.5 text-amber-700 dark:text-amber-400 font-semibold">
+                  · {summary.unapprovedCount} pending ({formatINR(summary.provisionalTotalExpenses)})
+                </span>
+              )}
+            </>
+          }
+        />
 
-        <div className="bg-white border border-slate-200 rounded-lg p-4">
-          <div className="text-xs font-medium text-slate-500">Cash Drawer Deductions</div>
-          <div className="mt-1 font-num text-xl font-bold text-slate-900">{formatINR(summary.cashExpenses)}</div>
-          <div className="mt-1 text-xs text-slate-500">Deducted from Drawer Expected Cash</div>
-        </div>
+        <ColorfulStatCard
+          label="Cash Drawer Deductions"
+          value={formatINR(summary.cashExpenses)}
+          icon={Wallet}
+          tone="amber"
+          subtext="Deducted from Drawer Expected Cash"
+        />
 
-        <div className="bg-amber-50 border border-amber-200 rounded-lg p-4">
-          <div className="text-xs font-semibold text-amber-900">Petty Cash Deductions</div>
-          <div className="mt-1 font-num text-xl font-bold text-amber-950">{formatINR(summary.pettyCashExpenses)}</div>
-          <div className="mt-1 text-xs text-amber-800 font-num">
-            Float remaining: {formatINR(pettyCashFloat - summary.pettyCashExpenses)}
-          </div>
-        </div>
+        <ColorfulStatCard
+          label="Petty Cash Deductions"
+          value={formatINR(summary.pettyCashExpenses)}
+          icon={Coins}
+          tone="teal"
+          subtext={
+            <span className="font-num">
+              Float remaining: {formatINR(pettyCashFloat - summary.pettyCashExpenses)}
+            </span>
+          }
+        />
 
-        <div className="bg-white border border-slate-200 rounded-lg p-4">
-          <div className="text-xs font-medium text-slate-500">Bank / Digital Payments</div>
-          <div className="mt-1 font-num text-xl font-bold text-slate-900">
-            {formatINR(summary.bankExpenses + summary.digitalExpenses + summary.creditExpenses)}
+        <ColorfulStatCard
+          label="Bank / Digital Payments"
+          value={formatINR(summary.bankExpenses + summary.digitalExpenses + summary.creditExpenses)}
+          icon={Building2}
+          tone="sky"
+          subtext="Non-drawer disbursements"
+        />
+      </div>
+
+      {/* Expense Analytics Charts */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <ChartCard
+          title="Expenses by Category"
+          subtitle={`Active vouchers on ${formatDateDDMMYYYY(businessDate)}`}
+          icon={PieChartIcon}
+          tone="rose"
+          empty={categoryChartData.length === 0}
+          emptyMessage="Record an expense to see category share breakdown."
+        >
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 h-full items-center">
+            <div className="h-52 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <PieChart>
+                  <Pie
+                    data={categoryChartData}
+                    dataKey="value"
+                    nameKey="name"
+                    cx="50%"
+                    cy="50%"
+                    innerRadius={44}
+                    outerRadius={76}
+                    paddingAngle={2}
+                  >
+                    {categoryChartData.map((_, idx) => (
+                      <Cell key={idx} fill={CHART_PALETTE[idx % CHART_PALETTE.length]} />
+                    ))}
+                  </Pie>
+                  <Tooltip formatter={(val) => formatINR(Number(val ?? 0))} />
+                </PieChart>
+              </ResponsiveContainer>
+            </div>
+            <div className="space-y-2 max-h-52 overflow-y-auto pr-1 text-xs">
+              {categoryChartData.map((row, idx) => (
+                <div key={row.name} className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-2 min-w-0">
+                    <span
+                      className="w-2.5 h-2.5 rounded-sm shrink-0"
+                      style={{ backgroundColor: CHART_PALETTE[idx % CHART_PALETTE.length] }}
+                    />
+                    <span className="text-slate-700 dark:text-slate-300 truncate">{row.name}</span>
+                  </span>
+                  <span className="font-num font-semibold text-slate-900 dark:text-slate-100 shrink-0">
+                    {formatINR(row.value)}
+                  </span>
+                </div>
+              ))}
+            </div>
           </div>
-          <div className="mt-1 text-xs text-slate-500">Non-drawer disbursements</div>
-        </div>
+        </ChartCard>
+
+        <ChartCard
+          title="Disbursements by Custody Source"
+          subtitle="Approved outflow separated by funding account"
+          icon={BarChart3}
+          tone="sky"
+          empty={custodyChartData.length === 0}
+          emptyMessage="Approve or record expenses to visualize custody funding split."
+        >
+          <ResponsiveContainer width="100%" height="100%">
+            <BarChart data={custodyChartData} margin={{ top: 10, right: 12, left: 0, bottom: 4 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+              <XAxis dataKey="name" tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} tickLine={false} />
+              <YAxis tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} tickLine={false} />
+              <Tooltip formatter={(val) => [formatINR(Number(val ?? 0)), 'Disbursed']} />
+              <Bar dataKey="amount" radius={[6, 6, 0, 0]} maxBarSize={48}>
+                {custodyChartData.map((row) => (
+                  <Cell key={row.name} fill={row.color} />
+                ))}
+              </Bar>
+            </BarChart>
+          </ResponsiveContainer>
+        </ChartCard>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        <div className="lg:col-span-5 bg-white border border-slate-200 rounded-lg p-5">
+        <div className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
           <div className="flex items-center justify-between mb-4">
-            <h2 className="font-display text-sm font-semibold text-slate-900">
-              {editing ? 'Edit Expense Record (Reason Required)' : `Record Expense — ${formatDateDDMMYYYY(businessDate)}`}
-            </h2>
+            <div className="flex items-center gap-2.5">
+              <IconBadge icon={Plus} tone="rose" size="sm" />
+              <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                {editing ? 'Edit Expense Record (Reason Required)' : `Record Expense — ${formatDateDDMMYYYY(businessDate)}`}
+              </h2>
+            </div>
             {editing && (
               <button type="button" onClick={resetForm} className="inline-flex items-center gap-1 text-xs text-slate-500">
                 <X className="w-3.5 h-3.5" /> Cancel
@@ -477,13 +629,16 @@ export const ExpensesScreen: React.FC<ExpensesScreenProps> = ({
           });
           const catOptions = Array.from(new Set(dayExpenses.map((e) => e.categoryName))).sort();
           return (
-            <div className="lg:col-span-7 bg-white border border-slate-200 rounded-lg overflow-hidden">
-              <div className="px-5 py-3.5 border-b border-slate-200 space-y-2.5">
+            <div className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 space-y-2.5">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <h3 className="font-display text-sm font-semibold text-slate-900">
-                    Expense Register — {formatDateDDMMYYYY(businessDate)} ({filteredDayExpenses.length} / {dayExpenses.length})
-                  </h3>
-                  <span className="font-num text-xs font-semibold text-slate-700">
+                  <div className="flex items-center gap-2.5">
+                    <IconBadge icon={Receipt} tone="amber" size="sm" />
+                    <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      Expense Register — {formatDateDDMMYYYY(businessDate)} ({filteredDayExpenses.length} / {dayExpenses.length})
+                    </h3>
+                  </div>
+                  <span className="font-num text-xs font-semibold text-slate-700 dark:text-slate-300">
                     Active Total: {formatINR(summary.totalExpenses)}
                   </span>
                 </div>

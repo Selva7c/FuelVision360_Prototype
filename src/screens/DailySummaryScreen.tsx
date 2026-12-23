@@ -1,13 +1,40 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Banknote,
+  BarChart3,
   ClipboardCheck,
+  Coins,
+  CreditCard,
+  Droplets,
+  Fuel,
+  History,
   Lock,
+  Receipt,
+  Scale,
   Send,
   ShieldCheck,
+  Smartphone,
   Unlock,
+  Wallet,
 } from 'lucide-react';
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { ScreenToastBar, useScreenToast } from '../components/AppShell';
+import {
+  ChartCard,
+  ColorfulStatCard,
+  IconBadge,
+  ScreenHeroBanner,
+} from '../components/ScreenVisuals';
 import { parseFriendlyError } from '../firebase';
 import { hasPermission } from '../utils/calculations';
 import { saveDailyClosingRecord, savePettyCashMovement } from '../services/firestoreService';
@@ -115,6 +142,19 @@ export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
     pettyCashMovements,
     pettyCashFloat,
   ]);
+
+  const dailyFinancialChartData = useMemo(() => {
+    const rows = [
+      { label: 'Fuel Sales', amount: Number(consolidated.retail.totalAmount.toFixed(2)), color: '#0284c7' },
+      { label: 'Cash In', amount: Number(consolidated.collections.cashTotal.toFixed(2)), color: '#10b981' },
+      { label: 'UPI / POS', amount: Number(consolidated.collections.digitalTotal.toFixed(2)), color: '#6366f1' },
+      { label: 'Credit', amount: Number(consolidated.collections.creditReceivablesTotal.toFixed(2)), color: '#8b5cf6' },
+      { label: 'Expenses', amount: Number(consolidated.expenses.totalExpenses.toFixed(2)), color: '#f43f5e' },
+      { label: 'Exp. Cash', amount: Number(Math.max(0, consolidated.expectedCashInHand).toFixed(2)), color: '#f59e0b' },
+      { label: 'Phys. Cash', amount: Number(consolidated.actualPhysicalCash.toFixed(2)), color: '#14b8a6' },
+    ];
+    return rows.some((r) => r.amount > 0) ? rows : [];
+  }, [consolidated]);
 
   const [remarks, setRemarks] = useState('');
   const [saving, setSaving] = useState(false);
@@ -230,48 +270,47 @@ export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
     <div className="space-y-6">
       <ScreenToastBar toasts={toasts} onDismiss={dismiss} />
 
-      {/* Header Status Strip */}
-      <div className="bg-white border border-slate-200 rounded-lg p-5 flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h2 className="font-display text-base font-bold text-slate-900">
-            Consolidated Daily Closing Statement — {formatDateDDMMYYYY(businessDate)}
-          </h2>
-          <p className="mt-0.5 text-xs text-slate-500">
-            Single authoritative financial reconciliation (APPROVED / POSTED records only) · Lifecycle: OPEN → SUBMITTED → CLOSED → VERIFIED
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-3 text-xs">
-          <div>
-            <span className="text-slate-500">Day Status: </span>
-            <strong
-              className={
-                consolidated.closingStatus === 'verified'
-                  ? 'text-emerald-700'
-                  : consolidated.closingStatus === 'closed'
-                  ? 'text-slate-900'
-                  : 'text-amber-700'
-              }
-            >
-              {consolidated.closingStatus.toUpperCase()}
-            </strong>
+      {/* Hero Banner */}
+      <ScreenHeroBanner
+        title={`Consolidated Daily Closing Statement — ${formatDateDDMMYYYY(businessDate)}`}
+        subtitle="Single authoritative financial reconciliation (APPROVED / POSTED records only) · Lifecycle: OPEN → SUBMITTED → CLOSED → VERIFIED"
+        icon={ClipboardCheck}
+        tone="blue"
+        image="audit"
+        imageAlt="Daily fuel station closing reconciliation overview"
+        actions={
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <div className="px-3 py-1.5 rounded-lg bg-slate-950/60 border border-white/15 text-slate-200">
+              <span className="text-slate-300">Day Status: </span>
+              <strong
+                className={
+                  consolidated.closingStatus === 'verified'
+                    ? 'text-emerald-300'
+                    : consolidated.closingStatus === 'closed'
+                    ? 'text-sky-300'
+                    : 'text-amber-300'
+                }
+              >
+                {consolidated.closingStatus.toUpperCase()}
+              </strong>
+            </div>
+            <div className="px-3 py-1.5 rounded-lg bg-slate-950/60 border border-white/15 text-slate-200">
+              <span className="text-slate-300">Reconciliation: </span>
+              <strong
+                className={
+                  consolidated.reconciliationLabel === 'Matched'
+                    ? 'text-emerald-300'
+                    : consolidated.reconciliationLabel === 'Variance'
+                    ? 'text-rose-300'
+                    : 'text-amber-300'
+                }
+              >
+                {consolidated.reconciliationLabel}
+              </strong>
+            </div>
           </div>
-          <span className="text-slate-300">|</span>
-          <div>
-            <span className="text-slate-500">Reconciliation: </span>
-            <strong
-              className={
-                consolidated.reconciliationLabel === 'Matched'
-                  ? 'text-emerald-700'
-                  : consolidated.reconciliationLabel === 'Variance'
-                  ? 'text-red-700'
-                  : 'text-amber-700'
-              }
-            >
-              {consolidated.reconciliationLabel}
-            </strong>
-          </div>
-        </div>
-      </div>
+        }
+      />
 
       {consolidated.provisional.hasProvisionalRecords && (
         <div className="p-4 rounded-md border border-amber-300 bg-amber-50 text-xs text-amber-950 space-y-1">
@@ -323,38 +362,80 @@ export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
 
       {/* Separated Custody Balances Summary (Retail Cash vs Lubes Cash vs Petty Cash vs Digital vs Credit) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
-        <div className="bg-white border border-slate-200 rounded-lg p-3.5">
-          <div className="text-[11px] text-slate-500">Retail Cash Drawer</div>
-          <div className="mt-1 font-num text-base font-bold text-slate-900">{formatINR(consolidated.custody.cashDrawerExpected)}</div>
-          <div className="text-[11px] text-slate-500">Retail cash − Drawer expenses</div>
-        </div>
-        <div className="bg-amber-50 border border-amber-200 rounded-lg p-3.5">
-          <div className="text-[11px] font-semibold text-amber-900">Petty Cash Float (Separate)</div>
-          <div className="mt-1 font-num text-base font-bold text-amber-950">{formatINR(consolidated.pettyCashLedger.closingBalance)}</div>
-          <div className="text-[11px] text-amber-800 font-num">
-            Open {formatINR(consolidated.pettyCashLedger.openingFloat)}
-            {consolidated.pettyCashLedger.approvedReplenishments > 0 ? ` +${formatINR(consolidated.pettyCashLedger.approvedReplenishments)}` : ''}
-            {consolidated.pettyCashLedger.approvedReturnsToDrawer > 0 ? ` −${formatINR(consolidated.pettyCashLedger.approvedReturnsToDrawer)}` : ''}
-          </div>
-        </div>
-        <div className="bg-sky-50 border border-sky-200 rounded-lg p-3.5">
-          <div className="text-[11px] font-semibold text-sky-900">Lubricants Cash (Separate)</div>
-          <div className="mt-1 font-num text-base font-bold text-sky-950">{formatINR(consolidated.custody.lubricantsCashSeparate)}</div>
-          <div className="text-[11px] text-sky-800">Never merged into Retail cash</div>
-        </div>
-        <div className="bg-white border border-slate-200 rounded-lg p-3.5">
-          <div className="text-[11px] text-slate-500">UPI / Card POS</div>
-          <div className="mt-1 font-num text-base font-bold text-slate-900">{formatINR(consolidated.collections.digitalTotal)}</div>
-          <div className="text-[11px] text-slate-500 font-num">
-            UPI {formatINR(consolidated.collections.paytmUpiTotal)} · POS {formatINR(consolidated.collections.cardTotal)}
-          </div>
-        </div>
-        <div className="bg-white border border-slate-200 rounded-lg p-3.5">
-          <div className="text-[11px] text-slate-500">Credit Issued / Collected</div>
-          <div className="mt-1 font-num text-base font-bold text-slate-900">{formatINR(consolidated.collections.creditReceivablesTotal)}</div>
-          <div className="text-[11px] text-emerald-700 font-num">Collected: {formatINR(consolidated.creditCollectionsReceived)}</div>
-        </div>
+        <ColorfulStatCard
+          label="Retail Cash Drawer"
+          value={formatINR(consolidated.custody.cashDrawerExpected)}
+          icon={Banknote}
+          tone="emerald"
+          subtext="Retail cash − Drawer expenses"
+        />
+        <ColorfulStatCard
+          label="Petty Cash Float (Separate)"
+          value={formatINR(consolidated.pettyCashLedger.closingBalance)}
+          icon={Coins}
+          tone="amber"
+          subtext={
+            <span className="font-num">
+              Open {formatINR(consolidated.pettyCashLedger.openingFloat)}
+              {consolidated.pettyCashLedger.approvedReplenishments > 0 ? ` +${formatINR(consolidated.pettyCashLedger.approvedReplenishments)}` : ''}
+              {consolidated.pettyCashLedger.approvedReturnsToDrawer > 0 ? ` −${formatINR(consolidated.pettyCashLedger.approvedReturnsToDrawer)}` : ''}
+            </span>
+          }
+        />
+        <ColorfulStatCard
+          label="Lubricants Cash (Separate)"
+          value={formatINR(consolidated.custody.lubricantsCashSeparate)}
+          icon={Droplets}
+          tone="cyan"
+          subtext="Never merged into Retail cash"
+        />
+        <ColorfulStatCard
+          label="UPI / Card POS"
+          value={formatINR(consolidated.collections.digitalTotal)}
+          icon={Smartphone}
+          tone="indigo"
+          subtext={
+            <span className="font-num">
+              UPI {formatINR(consolidated.collections.paytmUpiTotal)} · POS {formatINR(consolidated.collections.cardTotal)}
+            </span>
+          }
+        />
+        <ColorfulStatCard
+          label="Credit Issued / Collected"
+          value={formatINR(consolidated.collections.creditReceivablesTotal)}
+          icon={CreditCard}
+          tone="violet"
+          subtext={
+            <span className="text-emerald-700 dark:text-emerald-400 font-num">
+              Collected: {formatINR(consolidated.creditCollectionsReceived)}
+            </span>
+          }
+        />
       </div>
+
+      {/* Daily Financial Flow Visual Chart */}
+      <ChartCard
+        title="Daily Financial Overview & Cash Reconciliation"
+        subtitle={`Approved revenue, inflows, deductions, and physical cash comparison for ${formatDateDDMMYYYY(businessDate)}`}
+        icon={BarChart3}
+        tone="blue"
+        empty={dailyFinancialChartData.length === 0}
+        emptyMessage="Approve nozzle sales, collections, or denomination counts to view the daily financial bar chart."
+      >
+        <ResponsiveContainer width="100%" height="100%">
+          <BarChart data={dailyFinancialChartData} margin={{ top: 10, right: 12, left: 4, bottom: 4 }}>
+            <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+            <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} tickLine={false} />
+            <YAxis tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} tickLine={false} />
+            <Tooltip formatter={(val) => [formatINR(Number(val ?? 0)), 'Amount']} />
+            <Bar dataKey="amount" radius={[6, 6, 0, 0]} maxBarSize={46}>
+              {dailyFinancialChartData.map((row) => (
+                <Cell key={row.label} fill={row.color} />
+              ))}
+            </Bar>
+          </BarChart>
+        </ResponsiveContainer>
+      </ChartCard>
 
       {/* Petty Cash Movement & Replenishment Panel (Correction 15) */}
       {canManagePettyCash && !isClosedOrVerified && (
@@ -406,89 +487,93 @@ export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
 
       {/* 4 Authoritative Statement Sections */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50">
-            <h3 className="font-display text-sm font-semibold text-slate-900">1. Fuel Sales (Nozzle Meter Totals)</h3>
+        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/50 flex items-center gap-2.5">
+            <IconBadge icon={Fuel} tone="amber" size="sm" />
+            <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">1. Fuel Sales (Nozzle Meter Totals)</h3>
           </div>
           <div className="p-5">
             <dl className="space-y-3 text-sm">
               <div className="flex items-center justify-between">
-                <dt className="text-slate-600">MS (Petrol) — <span className="font-num">{formatIndianNumber(consolidated.retail.msLitres, 2)} L</span></dt>
-                <dd className="font-num font-semibold text-slate-900">{formatINR(consolidated.retail.msAmount)}</dd>
+                <dt className="text-slate-600 dark:text-slate-400">MS (Petrol) — <span className="font-num">{formatIndianNumber(consolidated.retail.msLitres, 2)} L</span></dt>
+                <dd className="font-num font-semibold text-slate-900 dark:text-slate-100">{formatINR(consolidated.retail.msAmount)}</dd>
               </div>
               <div className="flex items-center justify-between">
-                <dt className="text-slate-600">HSD (Diesel) — <span className="font-num">{formatIndianNumber(consolidated.retail.hsdLitres, 2)} L</span></dt>
-                <dd className="font-num font-semibold text-slate-900">{formatINR(consolidated.retail.hsdAmount)}</dd>
+                <dt className="text-slate-600 dark:text-slate-400">HSD (Diesel) — <span className="font-num">{formatIndianNumber(consolidated.retail.hsdLitres, 2)} L</span></dt>
+                <dd className="font-num font-semibold text-slate-900 dark:text-slate-100">{formatINR(consolidated.retail.hsdAmount)}</dd>
               </div>
-              <div className="pt-3 border-t border-slate-200 flex items-center justify-between text-base">
-                <dt className="font-semibold text-slate-900">Total Fuel Sales ({formatIndianNumber(consolidated.retail.totalLitres, 2)} L)</dt>
-                <dd className="font-num font-bold text-slate-900">{formatINR(consolidated.retail.totalAmount)}</dd>
+              <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-base">
+                <dt className="font-semibold text-slate-900 dark:text-slate-100">Total Fuel Sales ({formatIndianNumber(consolidated.retail.totalLitres, 2)} L)</dt>
+                <dd className="font-num font-bold text-slate-900 dark:text-slate-100">{formatINR(consolidated.retail.totalAmount)}</dd>
               </div>
             </dl>
           </div>
         </section>
 
-        <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50">
-            <h3 className="font-display text-sm font-semibold text-slate-900">2. Collections &amp; Credit Receivables</h3>
+        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/50 flex items-center gap-2.5">
+            <IconBadge icon={Wallet} tone="emerald" size="sm" />
+            <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">2. Collections &amp; Credit Receivables</h3>
           </div>
           <div className="p-5">
             <dl className="space-y-2.5 text-sm">
               <div className="flex items-center justify-between">
-                <dt className="text-slate-600">Retail Cash Collections</dt>
-                <dd className="font-num font-medium text-slate-900">{formatINR(consolidated.collections.cashTotal)}</dd>
+                <dt className="text-slate-600 dark:text-slate-400">Retail Cash Collections</dt>
+                <dd className="font-num font-medium text-slate-900 dark:text-slate-100">{formatINR(consolidated.collections.cashTotal)}</dd>
               </div>
               <div className="flex items-center justify-between">
-                <dt className="text-slate-600">UPI / Digital Wallet Collections</dt>
-                <dd className="font-num font-medium text-slate-900">{formatINR(consolidated.collections.paytmUpiTotal)}</dd>
+                <dt className="text-slate-600 dark:text-slate-400">UPI / Digital Wallet Collections</dt>
+                <dd className="font-num font-medium text-slate-900 dark:text-slate-100">{formatINR(consolidated.collections.paytmUpiTotal)}</dd>
               </div>
               <div className="flex items-center justify-between">
-                <dt className="text-slate-600">Card / POS Collections</dt>
-                <dd className="font-num font-medium text-slate-900">{formatINR(consolidated.collections.cardTotal)}</dd>
+                <dt className="text-slate-600 dark:text-slate-400">Card / POS Collections</dt>
+                <dd className="font-num font-medium text-slate-900 dark:text-slate-100">{formatINR(consolidated.collections.cardTotal)}</dd>
               </div>
               <div className="flex items-center justify-between">
-                <dt className="text-amber-800 font-medium">Credit Sales (Receivables — Not Cash)</dt>
-                <dd className="font-num font-semibold text-amber-800">{formatINR(consolidated.collections.creditReceivablesTotal)}</dd>
+                <dt className="text-amber-800 dark:text-amber-400 font-medium">Credit Sales (Receivables — Not Cash)</dt>
+                <dd className="font-num font-semibold text-amber-800 dark:text-amber-400">{formatINR(consolidated.collections.creditReceivablesTotal)}</dd>
               </div>
-              <div className="pt-2 border-t border-slate-200 flex items-center justify-between text-xs">
-                <dt className="text-slate-500">Fuel Sales − (Cash + Digital + Credit)</dt>
-                <dd className="font-num font-semibold text-slate-800">{formatINR(consolidated.salesVsAccountedDifference)}</dd>
+              <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs">
+                <dt className="text-slate-500 dark:text-slate-400">Fuel Sales − (Cash + Digital + Credit)</dt>
+                <dd className="font-num font-semibold text-slate-800 dark:text-slate-200">{formatINR(consolidated.salesVsAccountedDifference)}</dd>
               </div>
             </dl>
           </div>
         </section>
 
-        <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50">
-            <h3 className="font-display text-sm font-semibold text-slate-900">3. Operational Expenses (Custody-Separated)</h3>
+        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/50 flex items-center gap-2.5">
+            <IconBadge icon={Receipt} tone="rose" size="sm" />
+            <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">3. Operational Expenses (Custody-Separated)</h3>
           </div>
           <div className="p-5">
             <dl className="space-y-2.5 text-sm">
               <div className="flex items-center justify-between">
-                <dt className="text-slate-600">Paid from Cash Drawer</dt>
-                <dd className="font-num font-medium text-slate-900">{formatINR(consolidated.expenses.cashExpenses)}</dd>
+                <dt className="text-slate-600 dark:text-slate-400">Paid from Cash Drawer</dt>
+                <dd className="font-num font-medium text-slate-900 dark:text-slate-100">{formatINR(consolidated.expenses.cashExpenses)}</dd>
               </div>
               <div className="flex items-center justify-between">
-                <dt className="text-amber-800">Paid from Petty Cash Float (Separate)</dt>
-                <dd className="font-num font-medium text-amber-800">{formatINR(consolidated.expenses.pettyCashExpenses)}</dd>
+                <dt className="text-amber-800 dark:text-amber-400">Paid from Petty Cash Float (Separate)</dt>
+                <dd className="font-num font-medium text-amber-800 dark:text-amber-400">{formatINR(consolidated.expenses.pettyCashExpenses)}</dd>
               </div>
               <div className="flex items-center justify-between">
-                <dt className="text-slate-600">Paid via Bank / Digital / Credit</dt>
-                <dd className="font-num font-medium text-slate-900">
+                <dt className="text-slate-600 dark:text-slate-400">Paid via Bank / Digital / Credit</dt>
+                <dd className="font-num font-medium text-slate-900 dark:text-slate-100">
                   {formatINR(consolidated.expenses.bankExpenses + consolidated.expenses.digitalExpenses + consolidated.expenses.creditExpenses)}
                 </dd>
               </div>
-              <div className="pt-3 border-t border-slate-200 flex items-center justify-between text-base">
-                <dt className="font-semibold text-slate-900">Total Expenses</dt>
-                <dd className="font-num font-bold text-slate-900">{formatINR(consolidated.expenses.totalExpenses)}</dd>
+              <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-base">
+                <dt className="font-semibold text-slate-900 dark:text-slate-100">Total Expenses</dt>
+                <dd className="font-num font-bold text-slate-900 dark:text-slate-100">{formatINR(consolidated.expenses.totalExpenses)}</dd>
               </div>
             </dl>
           </div>
         </section>
 
-        <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50">
-            <h3 className="font-display text-sm font-semibold text-slate-900">
+        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/50 flex items-center gap-2.5">
+            <IconBadge icon={Scale} tone="sky" size="sm" />
+            <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
               4. Cash Reconciliation (Workbook E42 Formula &amp; Actual − Expected)
             </h3>
           </div>
@@ -656,10 +741,13 @@ export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
         });
         return (
           <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
-              <h3 className="font-display text-sm font-semibold text-slate-900">
-                Saved Daily Closings History ({filteredClosings.length} / {closings.length})
-              </h3>
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <IconBadge icon={History} tone="indigo" size="sm" />
+                <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Saved Daily Closings History ({filteredClosings.length} / {closings.length})
+                </h3>
+              </div>
               <div className="flex flex-wrap items-center gap-2">
                 <input
                   type="text"

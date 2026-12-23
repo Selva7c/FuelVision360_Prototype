@@ -12,7 +12,23 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { ArrowRight, BookOpen, Database, Fuel, Receipt, Wallet } from 'lucide-react';
+import {
+  ArrowRight,
+  Banknote,
+  BarChart3,
+  BookOpen,
+  CreditCard,
+  Database,
+  Flame,
+  Fuel,
+  LayoutDashboard,
+  PieChart as PieChartIcon,
+  Receipt,
+  Smartphone,
+  TrendingUp,
+  Wallet,
+} from 'lucide-react';
+import { CHART_PALETTE, IconBadge, ScreenHeroBanner } from '../components/ScreenVisuals';
 import type {
   AdminTabVisibilityMap,
   AppScreenId,
@@ -67,7 +83,7 @@ interface DashboardScreenProps {
   onNavigate: (screen: AppScreenId) => void;
 }
 
-const MODE_COLORS = ['#0f172a', '#0284c7', '#059669', '#d97706', '#64748b'];
+const MODE_COLORS = CHART_PALETTE;
 
 export const DashboardScreen: React.FC<DashboardScreenProps> = ({
   businessDate,
@@ -214,126 +230,143 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Header Summary Bar */}
-      <div className="bg-white border border-slate-200 rounded-lg p-5 flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h2 className="font-display text-base font-bold text-slate-900">
-            Daily Operations Overview — {formatDateDDMMYYYY(businessDate)}
-          </h2>
-          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600">
+      {/* Header Hero Banner with Station Photography */}
+      <ScreenHeroBanner
+        title={`Daily Operations Overview — ${formatDateDDMMYYYY(businessDate)}`}
+        icon={LayoutDashboard}
+        tone="indigo"
+        image="station"
+        imageAlt="Petrol pump forecourt overview"
+        subtitle={
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-200">
             <span>
               Reconciliation:{' '}
               <strong
                 className={
                   daySummary.reconciliationLabel === 'Matched'
-                    ? 'text-emerald-700'
+                    ? 'text-emerald-300'
                     : daySummary.reconciliationLabel === 'Variance'
-                    ? 'text-red-700'
-                    : 'text-amber-700'
+                    ? 'text-rose-300'
+                    : 'text-amber-300'
                 }
               >
                 {daySummary.reconciliationLabel}
               </strong>
             </span>
-            <span aria-hidden="true">·</span>
+            <span aria-hidden="true" className="text-slate-400">·</span>
             <span>
-              Closing Status: <strong className="text-slate-900">{daySummary.closingStatus.toUpperCase()}</strong>
+              Closing Status: <strong className="text-white">{daySummary.closingStatus.toUpperCase()}</strong>
             </span>
-            <span aria-hidden="true">·</span>
+            <span aria-hidden="true" className="text-slate-400">·</span>
             <span>
-              Shifts Saved: <strong className="font-num text-slate-900">{daySummary.shiftCount}</strong>
+              Shifts Saved: <strong className="font-num text-white">{daySummary.shiftCount}</strong>
             </span>
             {daySummary.provisional.hasProvisionalRecords && (
               <>
-                <span aria-hidden="true">·</span>
-                <span className="inline-flex items-center px-2 py-0.5 rounded bg-amber-100 text-amber-900 font-semibold">
-                  Pending Approval: {daySummary.provisional.unapprovedReadingCount} reading(s), {daySummary.provisional.unapprovedExpenseCount} expense(s) (excluded from official totals)
+                <span aria-hidden="true" className="text-slate-400">·</span>
+                <span className="text-amber-300 font-semibold">
+                  Pending Approval: {daySummary.provisional.unapprovedReadingCount} reading(s), {daySummary.provisional.unapprovedExpenseCount} expense(s)
                 </span>
               </>
             )}
           </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {retailVisible && (
-            <button
-              type="button"
-              onClick={() => onNavigate('retail')}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 transition-colors whitespace-nowrap"
-            >
-              <Fuel className="w-3.5 h-3.5" aria-hidden="true" />
-              Enter Nozzle Readings
-            </button>
-          )}
-          {collectionsVisible && (
-            <button
-              type="button"
-              onClick={() => onNavigate('collections')}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap"
-            >
-              <Wallet className="w-3.5 h-3.5" aria-hidden="true" />
-              Collections
-            </button>
-          )}
-          {dailySummaryVisible && (
-            <button
-              type="button"
-              onClick={() => onNavigate('dailySummary')}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap"
-            >
-              Daily Summary
-              <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
-            </button>
-          )}
-        </div>
-      </div>
+        }
+        actions={
+          <>
+            {retailVisible && (
+              <button
+                type="button"
+                onClick={() => onNavigate('retail')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-950 bg-amber-400 hover:bg-amber-300 rounded-lg transition-colors whitespace-nowrap"
+              >
+                <Fuel className="w-3.5 h-3.5" aria-hidden="true" />
+                Enter Nozzle Readings
+              </button>
+            )}
+            {collectionsVisible && (
+              <button
+                type="button"
+                onClick={() => onNavigate('collections')}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-white bg-white/10 hover:bg-white/20 border border-white/20 rounded-lg transition-colors whitespace-nowrap"
+              >
+                <Wallet className="w-3.5 h-3.5 text-emerald-300" aria-hidden="true" />
+                Collections
+              </button>
+            )}
+            {dailySummaryVisible && (
+              <button
+                type="button"
+                onClick={() => onNavigate('dailySummary')}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-white bg-white/10 hover:bg-white/20 border border-white/20 rounded-lg transition-colors whitespace-nowrap"
+              >
+                Daily Summary
+                <ArrowRight className="w-3.5 h-3.5 text-sky-300" aria-hidden="true" />
+              </button>
+            )}
+          </>
+        }
+      />
 
       {/* Primary KPI Grid (Fuel Sales + Expenses — hidden fail-closed when backing module is disabled) */}
       {(retailVisible || expensesVisible) && (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           {retailVisible && (
             <>
-              <div className="bg-white border border-slate-200 rounded-lg p-4">
-                <div className="text-xs font-medium text-emerald-700">Total MS (Petrol) Sales</div>
-                <div className="mt-1 font-num text-xl font-bold text-slate-900">
-                  {formatINR(daySummary.retail.msAmount)}
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex items-start justify-between gap-3">
+                <div>
+                  <div className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">Total MS (Petrol) Sales</div>
+                  <div className="mt-1.5 font-num text-xl font-bold text-slate-900 dark:text-slate-100">
+                    {formatINR(daySummary.retail.msAmount)}
+                  </div>
+                  <div className="mt-1 font-num text-xs text-slate-500 dark:text-slate-400">
+                    {formatIndianNumber(daySummary.retail.msLitres, 2)} Litres
+                  </div>
                 </div>
-                <div className="mt-1 font-num text-xs text-slate-500">
-                  {formatIndianNumber(daySummary.retail.msLitres, 2)} Litres
-                </div>
+                <IconBadge icon={Fuel} tone="emerald" />
               </div>
 
-              <div className="bg-white border border-slate-200 rounded-lg p-4">
-                <div className="text-xs font-medium text-amber-700">Total HSD (Diesel) Sales</div>
-                <div className="mt-1 font-num text-xl font-bold text-slate-900">
-                  {formatINR(daySummary.retail.hsdAmount)}
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex items-start justify-between gap-3">
+                <div>
+                  <div className="text-xs font-semibold text-amber-700 dark:text-amber-400">Total HSD (Diesel) Sales</div>
+                  <div className="mt-1.5 font-num text-xl font-bold text-slate-900 dark:text-slate-100">
+                    {formatINR(daySummary.retail.hsdAmount)}
+                  </div>
+                  <div className="mt-1 font-num text-xs text-slate-500 dark:text-slate-400">
+                    {formatIndianNumber(daySummary.retail.hsdLitres, 2)} Litres
+                  </div>
                 </div>
-                <div className="mt-1 font-num text-xs text-slate-500">
-                  {formatIndianNumber(daySummary.retail.hsdLitres, 2)} Litres
-                </div>
+                <IconBadge icon={Flame} tone="amber" />
               </div>
 
-              <div className="bg-slate-900 text-white rounded-lg p-4">
-                <div className="text-xs font-medium text-slate-300">Combined Fuel Sales</div>
-                <div className="mt-1 font-num text-xl font-bold text-white">
-                  {formatINR(daySummary.retail.totalAmount)}
+              <div className="bg-slate-900 dark:bg-slate-800 text-white border border-slate-800 dark:border-slate-700 rounded-xl p-4 flex items-start justify-between gap-3">
+                <div>
+                  <div className="text-xs font-medium text-slate-300">Combined Fuel Sales</div>
+                  <div className="mt-1.5 font-num text-xl font-bold text-white">
+                    {formatINR(daySummary.retail.totalAmount)}
+                  </div>
+                  <div className="mt-1 font-num text-xs text-amber-300">
+                    {formatIndianNumber(daySummary.retail.totalLitres, 2)} Litres total
+                  </div>
                 </div>
-                <div className="mt-1 font-num text-xs text-amber-300">
-                  {formatIndianNumber(daySummary.retail.totalLitres, 2)} Litres total
-                </div>
+                <span className="w-9 h-9 rounded-lg bg-amber-400/20 text-amber-300 inline-flex items-center justify-center shrink-0" aria-hidden="true">
+                  <TrendingUp className="w-4 h-4" />
+                </span>
               </div>
             </>
           )}
 
           {expensesVisible && (
-            <div className="bg-white border border-slate-200 rounded-lg p-4" data-testid="dashboard-card-expenses">
-              <div className="text-xs font-medium text-slate-500">Total Expenses</div>
-              <div className="mt-1 font-num text-xl font-bold text-slate-900">
-                {formatINR(daySummary.expenses.totalExpenses)}
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex items-start justify-between gap-3" data-testid="dashboard-card-expenses">
+              <div>
+                <div className="text-xs font-semibold text-rose-700 dark:text-rose-400">Total Expenses</div>
+                <div className="mt-1.5 font-num text-xl font-bold text-slate-900 dark:text-slate-100">
+                  {formatINR(daySummary.expenses.totalExpenses)}
+                </div>
+                <div className="mt-1 font-num text-xs text-slate-500 dark:text-slate-400">
+                  Cash Drawer: {formatINR(daySummary.expenses.cashExpenses)}
+                </div>
               </div>
-              <div className="mt-1 font-num text-xs text-slate-500">
-                Cash Drawer: {formatINR(daySummary.expenses.cashExpenses)}
-              </div>
+              <IconBadge icon={Receipt} tone="rose" />
             </div>
           )}
         </div>
@@ -344,45 +377,57 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           {collectionsVisible && (
             <>
-              <div className="bg-white border border-slate-200 rounded-lg p-4">
-                <div className="text-xs font-medium text-slate-500">Cash Collections</div>
-                <div className="mt-1 font-num text-lg font-bold text-slate-900">
-                  {formatINR(daySummary.collections.cashTotal)}
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex items-start justify-between gap-3">
+                <div>
+                  <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Cash Collections</div>
+                  <div className="mt-1 font-num text-lg font-bold text-slate-900 dark:text-slate-100">
+                    {formatINR(daySummary.collections.cashTotal)}
+                  </div>
+                  <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-num">
+                    Expected: {formatINR(daySummary.expectedCashInHand)}
+                  </div>
                 </div>
-                <div className="mt-1 text-xs text-slate-500 font-num">
-                  Expected: {formatINR(daySummary.expectedCashInHand)}
-                </div>
+                <IconBadge icon={Banknote} tone="teal" />
               </div>
 
-              <div className="bg-white border border-slate-200 rounded-lg p-4">
-                <div className="text-xs font-medium text-slate-500">Paytm / UPI / Bank</div>
-                <div className="mt-1 font-num text-lg font-bold text-slate-900">
-                  {formatINR(daySummary.collections.paytmUpiTotal)}
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex items-start justify-between gap-3">
+                <div>
+                  <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Paytm / UPI / Bank</div>
+                  <div className="mt-1 font-num text-lg font-bold text-slate-900 dark:text-slate-100">
+                    {formatINR(daySummary.collections.paytmUpiTotal)}
+                  </div>
+                  <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-num">
+                    Pending Settlement: {formatINR(daySummary.collections.pendingBankSettlementTotal)}
+                  </div>
                 </div>
-                <div className="mt-1 text-xs text-slate-500 font-num">
-                  Pending Settlement: {formatINR(daySummary.collections.pendingBankSettlementTotal)}
-                </div>
+                <IconBadge icon={Smartphone} tone="sky" />
               </div>
 
-              <div className="bg-white border border-slate-200 rounded-lg p-4">
-                <div className="text-xs font-medium text-slate-500">Card / POS Collections</div>
-                <div className="mt-1 font-num text-lg font-bold text-slate-900">
-                  {formatINR(daySummary.collections.cardTotal)}
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex items-start justify-between gap-3">
+                <div>
+                  <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Card / POS Collections</div>
+                  <div className="mt-1 font-num text-lg font-bold text-slate-900 dark:text-slate-100">
+                    {formatINR(daySummary.collections.cardTotal)}
+                  </div>
+                  <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">Terminal swipe settlements</div>
                 </div>
-                <div className="mt-1 text-xs text-slate-500">Terminal swipe settlements</div>
+                <IconBadge icon={CreditCard} tone="indigo" />
               </div>
             </>
           )}
 
           {creditLedgerVisible && (
-            <div className="bg-white border border-slate-200 rounded-lg p-4" data-testid="dashboard-card-credit-sales">
-              <div className="text-xs font-medium text-amber-700">Today&apos;s Credit Sales</div>
-              <div className="mt-1 font-num text-lg font-bold text-slate-900">
-                {formatINR(daySummary.collections.creditReceivablesTotal)}
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex items-start justify-between gap-3" data-testid="dashboard-card-credit-sales">
+              <div>
+                <div className="text-xs font-semibold text-violet-700 dark:text-violet-400">Today&apos;s Credit Sales</div>
+                <div className="mt-1 font-num text-lg font-bold text-slate-900 dark:text-slate-100">
+                  {formatINR(daySummary.collections.creditReceivablesTotal)}
+                </div>
+                <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-num">
+                  Credit Receipts Today: {formatINR(daySummary.creditCollectionsReceived)}
+                </div>
               </div>
-              <div className="mt-1 text-xs text-slate-500 font-num">
-                Credit Receipts Today: {formatINR(daySummary.creditCollectionsReceived)}
-              </div>
+              <IconBadge icon={BookOpen} tone="violet" />
             </div>
           )}
         </div>
@@ -393,60 +438,64 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {tankStockVisible && (
             <div
-              className="bg-white border border-slate-200 rounded-lg p-4 flex flex-wrap items-center justify-between gap-3"
+              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3"
               data-testid="dashboard-card-tank-stock"
             >
-              <div>
-                <div className="flex items-center gap-1.5 text-xs font-medium text-slate-500">
-                  <Database className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
-                  Fuel Stock Book Position ({tankBookOverview.activeCount} active tanks)
-                </div>
-                <div className="mt-1 font-num text-base font-bold text-slate-900">
-                  MS: {formatIndianNumber(tankBookOverview.msBook, 2)} L &nbsp; HSD:{' '}
-                  {formatIndianNumber(tankBookOverview.hsdBook, 2)} L
-                </div>
-                <div className="mt-1 text-xs text-slate-500">
-                  {tankBookOverview.dipLoggedToday
-                    ? `Physical dip logged for ${formatDateDDMMYYYY(businessDate)}.`
-                    : 'No tank dip reading logged for this date yet.'}
+              <div className="flex items-start gap-3">
+                <IconBadge icon={Database} tone="sky" />
+                <div>
+                  <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                    Fuel Stock Book Position ({tankBookOverview.activeCount} active tanks)
+                  </div>
+                  <div className="mt-1 font-num text-base font-bold text-slate-900 dark:text-slate-100">
+                    MS: {formatIndianNumber(tankBookOverview.msBook, 2)} L &nbsp;·&nbsp; HSD:{' '}
+                    {formatIndianNumber(tankBookOverview.hsdBook, 2)} L
+                  </div>
+                  <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    {tankBookOverview.dipLoggedToday
+                      ? `Physical dip logged for ${formatDateDDMMYYYY(businessDate)}.`
+                      : 'No tank dip reading logged for this date yet.'}
+                  </div>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => onNavigate('tankStock')}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-700 whitespace-nowrap"
               >
                 Tank Stock &amp; Dip
-                <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+                <ArrowRight className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" aria-hidden="true" />
               </button>
             </div>
           )}
 
           {creditLedgerVisible && (
             <div
-              className="bg-white border border-slate-200 rounded-lg p-4 flex flex-wrap items-center justify-between gap-3"
+              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3"
               data-testid="dashboard-card-credit-ledger"
             >
-              <div>
-                <div className="flex items-center gap-1.5 text-xs font-medium text-slate-500">
-                  <BookOpen className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
-                  Total Outstanding Customer Credit
-                </div>
-                <div className="mt-1 font-num text-base font-bold text-slate-900">
-                  {formatINR(creditOverview.totalOutstanding)}
-                </div>
-                <div className="mt-1 text-xs text-slate-500 font-num">
-                  {creditOverview.activeWithBalance} active party(ies) with balance out of{' '}
-                  {creditOverview.totalCustomers}
+              <div className="flex items-start gap-3">
+                <IconBadge icon={BookOpen} tone="violet" />
+                <div>
+                  <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                    Total Outstanding Customer Credit
+                  </div>
+                  <div className="mt-1 font-num text-base font-bold text-slate-900 dark:text-slate-100">
+                    {formatINR(creditOverview.totalOutstanding)}
+                  </div>
+                  <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-num">
+                    {creditOverview.activeWithBalance} active party(ies) with balance out of{' '}
+                    {creditOverview.totalCustomers}
+                  </div>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => onNavigate('creditLedger')}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-700 whitespace-nowrap"
               >
                 Credit Ledger
-                <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+                <ArrowRight className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400" aria-hidden="true" />
               </button>
             </div>
           )}
@@ -458,12 +507,15 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           {/* Chart 1: MS vs HSD Sales */}
           {retailVisible && (
-            <div className="lg:col-span-6 bg-white border border-slate-200 rounded-lg p-5">
-              <div className="mb-4">
-                <h3 className="font-display text-sm font-semibold text-slate-900">
-                  MS vs HSD Sales ({formatDateDDMMYYYY(businessDate)})
-                </h3>
-                <p className="text-xs text-slate-500">Sales revenue comparison in INR</p>
+            <div className="lg:col-span-6 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+              <div className="mb-4 flex items-center gap-2.5">
+                <IconBadge icon={BarChart3} tone="emerald" size="sm" />
+                <div>
+                  <h3 className="font-display text-sm font-bold text-slate-900 dark:text-slate-100">
+                    MS vs HSD Sales ({formatDateDDMMYYYY(businessDate)})
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">Sales revenue comparison in INR</p>
+                </div>
               </div>
               {!hasDayData || daySummary.retail.totalAmount === 0 ? (
                 <div className="h-60 flex flex-col items-center justify-center text-center text-sm text-slate-500 border border-dashed border-slate-200 rounded-md p-6">
@@ -507,12 +559,15 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
 
           {/* Chart 2: Payment-Mode Breakdown */}
           {collectionsVisible && (
-            <div className="lg:col-span-6 bg-white border border-slate-200 rounded-lg p-5">
-              <div className="mb-4">
-                <h3 className="font-display text-sm font-semibold text-slate-900">
-                  Payment-Mode Breakdown ({formatDateDDMMYYYY(businessDate)})
-                </h3>
-                <p className="text-xs text-slate-500">Cash, digital collections, and credit receivables</p>
+            <div className="lg:col-span-6 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+              <div className="mb-4 flex items-center gap-2.5">
+                <IconBadge icon={PieChartIcon} tone="sky" size="sm" />
+                <div>
+                  <h3 className="font-display text-sm font-bold text-slate-900 dark:text-slate-100">
+                    Payment-Mode Breakdown ({formatDateDDMMYYYY(businessDate)})
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">Cash, digital collections, and credit receivables</p>
+                </div>
               </div>
               {paymentChartData.length === 0 ? (
                 <div className="h-60 flex flex-col items-center justify-center text-center text-sm text-slate-500 border border-dashed border-slate-200 rounded-md p-6">
@@ -561,21 +616,24 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
 
           {/* Chart 3: Recent Daily Sales Trend */}
           {retailVisible && (
-            <div className="lg:col-span-12 bg-white border border-slate-200 rounded-lg p-5">
+            <div className="lg:col-span-12 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
               <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h3 className="font-display text-sm font-semibold text-slate-900">
-                    Recent Daily Fuel Sales Trend
-                  </h3>
-                  <p className="text-xs text-slate-500">
-                    Up to last 10 operating dates with saved Firestore nozzle readings
-                  </p>
+                <div className="flex items-center gap-2.5">
+                  <IconBadge icon={TrendingUp} tone="amber" size="sm" />
+                  <div>
+                    <h3 className="font-display text-sm font-bold text-slate-900 dark:text-slate-100">
+                      Recent Daily Fuel Sales Trend
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Up to last 10 operating dates with saved Firestore nozzle readings
+                    </p>
+                  </div>
                 </div>
                 {expensesVisible && (
                   <button
                     type="button"
                     onClick={() => onNavigate('expenses')}
-                    className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900"
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-700 dark:text-rose-400 hover:underline"
                   >
                     <Receipt className="w-3.5 h-3.5" aria-hidden="true" />
                     View Expenses

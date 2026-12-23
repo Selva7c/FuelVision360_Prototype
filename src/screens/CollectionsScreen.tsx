@@ -1,8 +1,17 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Banknote,
+  BarChart3,
   BookOpen,
   CheckCircle2,
+  CreditCard,
+  Landmark,
+  PieChart as PieChartIcon,
+  Smartphone,
+  TrendingUp,
   UserPlus,
+  Users,
+  Wallet,
   Edit2,
   Lock,
   Plus,
@@ -10,8 +19,22 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  Legend,
+  Pie,
+  PieChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { ScreenToastBar, useScreenToast } from '../components/AppShell';
+import { CHART_PALETTE, ChartCard, ColorfulStatCard, ScreenHeroBanner } from '../components/ScreenVisuals';
 import { parseFriendlyError } from '../firebase';
 import { hasPermission } from '../utils/calculations';
 import {
@@ -281,53 +304,148 @@ export const CollectionsScreen: React.FC<CollectionsScreenProps> = ({
     }
   };
 
+  const paymentMixData = useMemo(
+    () =>
+      [
+        { name: 'Cash Drawer', value: Math.max(0, summary.cashTotal) },
+        { name: 'UPI / Paytm', value: Math.max(0, summary.paytmUpiTotal) },
+        { name: 'Card / POS', value: Math.max(0, summary.cardTotal) },
+        { name: 'Credit Sales', value: Math.max(0, summary.creditReceivablesTotal) },
+      ].filter((d) => d.value > 0),
+    [summary]
+  );
+
+  const settlementBarData = useMemo(
+    () => [
+      { stage: 'Settled', amount: Math.max(0, summary.settledBankTotal), fill: '#10b981' },
+      { stage: 'Submitted', amount: Math.max(0, summary.submittedBankSettlementTotal), fill: '#0284c7' },
+      { stage: 'Pending', amount: Math.max(0, summary.pendingBankSettlementTotal), fill: '#f59e0b' },
+    ],
+    [summary]
+  );
+
   return (
     <div className="space-y-6">
       <ScreenToastBar toasts={toasts} onDismiss={dismiss} />
 
+      {/* Collections Hero Banner */}
+      <ScreenHeroBanner
+        title={`Daily Collections & UTR Bank Settlement — ${formatDateDDMMYYYY(businessDate)}`}
+        icon={Wallet}
+        tone="emerald"
+        image="audit"
+        imageAlt="Financial analytics and payment settlement workspace"
+        subtitle={`Total Recorded: ${formatINR(summary.overallRecordedTotal)} · Retail Fuel Sales: ${formatINR(dayRetail.totalAmount)} · Digital Settled: ${formatINR(summary.settledBankTotal)}`}
+      />
+
       {/* Separated Payment Custody KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-4">
-        <div className="bg-white border border-slate-200 rounded-lg p-4">
-          <div className="text-xs font-medium text-slate-500">Cash Drawer Inflow</div>
-          <div className="mt-1 font-num text-lg font-bold text-slate-900">
-            {formatINR(summary.cashTotal)}
+        <ColorfulStatCard
+          label="Cash Drawer Inflow"
+          value={formatINR(summary.cashTotal)}
+          subtext="Physical cash only"
+          icon={Banknote}
+          tone="teal"
+        />
+        <ColorfulStatCard
+          label="UPI / Paytm Digital"
+          value={formatINR(summary.paytmUpiTotal)}
+          subtext="Separate from Card & Cash"
+          icon={Smartphone}
+          tone="sky"
+        />
+        <ColorfulStatCard
+          label="Card / POS Terminals"
+          value={formatINR(summary.cardTotal)}
+          subtext="Never merged with Cash"
+          icon={CreditCard}
+          tone="indigo"
+        />
+        <ColorfulStatCard
+          label="Credit Sales (Receivables)"
+          value={formatINR(summary.creditReceivablesTotal)}
+          subtext="Receivable only — not cash"
+          icon={BookOpen}
+          tone="amber"
+        />
+        <div className="bg-slate-900 dark:bg-slate-800 text-white border border-slate-800 dark:border-slate-700 rounded-xl p-4 flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <div className="text-xs font-medium text-slate-300">Digital Bank Settlement</div>
+            <div className="mt-1.5 font-num text-xl font-bold text-emerald-300">
+              {formatINR(summary.settledBankTotal)}
+            </div>
+            <div className="mt-1 text-[11px] text-amber-300 font-num">
+              Pending: {formatINR(summary.pendingBankSettlementTotal + summary.submittedBankSettlementTotal)} · Fuel: {formatINR(dayRetail.totalAmount)}
+            </div>
           </div>
-          <div className="mt-1 text-[11px] text-slate-500">Physical cash only</div>
+          <span className="w-9 h-9 rounded-lg bg-emerald-500/20 text-emerald-300 inline-flex items-center justify-center shrink-0" aria-hidden="true">
+            <Landmark className="w-4 h-4" />
+          </span>
         </div>
+      </div>
 
-        <div className="bg-white border border-slate-200 rounded-lg p-4">
-          <div className="text-xs font-medium text-sky-700">UPI / Paytm Digital</div>
-          <div className="mt-1 font-num text-lg font-bold text-slate-900">
-            {formatINR(summary.paytmUpiTotal)}
-          </div>
-          <div className="mt-1 text-[11px] text-slate-500">Separate from Card &amp; Cash</div>
-        </div>
+      {/* Collections Visual Analytics Row */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <ChartCard
+          title="Collection Mix by Payment Channel"
+          subtitle="Cash vs UPI vs Card POS vs Credit sales split for this business date"
+          icon={PieChartIcon}
+          tone="emerald"
+          heightClass="h-52"
+          empty={paymentMixData.length === 0}
+          emptyMessage="Record a collection entry below to visualize payment channel distribution."
+        >
+          <ResponsiveContainer width="100%" height="100%">
+            <PieChart>
+              <Pie
+                data={paymentMixData}
+                dataKey="value"
+                nameKey="name"
+                cx="50%"
+                cy="50%"
+                innerRadius={44}
+                outerRadius={74}
+                paddingAngle={2}
+              >
+                {paymentMixData.map((entry, idx) => (
+                  <Cell key={entry.name} fill={CHART_PALETTE[idx % CHART_PALETTE.length]} />
+                ))}
+              </Pie>
+              <Tooltip
+                formatter={(val) => formatINR(Number(val ?? 0))}
+                contentStyle={{ borderRadius: '8px', border: '1px solid #e2e8f0', fontSize: '12px' }}
+              />
+              <Legend wrapperStyle={{ fontSize: '12px' }} />
+            </PieChart>
+          </ResponsiveContainer>
+        </ChartCard>
 
-        <div className="bg-white border border-slate-200 rounded-lg p-4">
-          <div className="text-xs font-medium text-indigo-700">Card / POS Terminals</div>
-          <div className="mt-1 font-num text-lg font-bold text-slate-900">
-            {formatINR(summary.cardTotal)}
-          </div>
-          <div className="mt-1 text-[11px] text-slate-500">Never merged with Cash</div>
-        </div>
-
-        <div className="bg-white border border-slate-200 rounded-lg p-4">
-          <div className="text-xs font-medium text-amber-700">Credit Sales (Receivables)</div>
-          <div className="mt-1 font-num text-lg font-bold text-slate-900">
-            {formatINR(summary.creditReceivablesTotal)}
-          </div>
-          <div className="mt-1 text-[11px] text-slate-500">Receivable only — not cash</div>
-        </div>
-
-        <div className="bg-slate-900 text-white rounded-lg p-4">
-          <div className="text-xs font-medium text-slate-300">Digital Bank Settlement</div>
-          <div className="mt-1 font-num text-lg font-bold text-emerald-300">
-            {formatINR(summary.settledBankTotal)}
-          </div>
-          <div className="mt-1 text-[11px] text-amber-300 font-num">
-            Pending: {formatINR(summary.pendingBankSettlementTotal + summary.submittedBankSettlementTotal)} · Fuel: {formatINR(dayRetail.totalAmount)}
-          </div>
-        </div>
+        <ChartCard
+          title="Digital Bank Settlement Pipeline"
+          subtitle="Track UTR-settled funds versus submitted and pending digital receipts"
+          icon={BarChart3}
+          tone="sky"
+          heightClass="h-52"
+          empty={settlementBarData.every((d) => d.amount <= 0)}
+          emptyMessage="Digital UPI and Card collections appear here once logged for the day."
+        >
+          <ResponsiveContainer width="100%" height="100%">
+            <BarChart data={settlementBarData} margin={{ top: 8, right: 16, left: 6, bottom: 4 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+              <XAxis dataKey="stage" tick={{ fontSize: 12, fill: '#64748b' }} />
+              <YAxis tick={{ fontSize: 11, fill: '#64748b' }} tickFormatter={(v) => `₹${Math.round(Number(v) / 1000)}k`} />
+              <Tooltip
+                formatter={(val) => [formatINR(Number(val ?? 0)), 'Amount']}
+                contentStyle={{ borderRadius: '8px', border: '1px solid #e2e8f0', fontSize: '12px' }}
+              />
+              <Bar dataKey="amount" radius={[6, 6, 0, 0]} maxBarSize={56}>
+                {settlementBarData.map((entry) => (
+                  <Cell key={entry.stage} fill={entry.fill} />
+                ))}
+              </Bar>
+            </BarChart>
+          </ResponsiveContainer>
+        </ChartCard>
       </div>
 
       {/* Entry Form + Register */}
@@ -919,26 +1037,86 @@ export const CreditLedgerScreen: React.FC<CreditLedgerScreenProps> = ({
     }
   };
 
+  const topCreditChartData = useMemo(
+    () =>
+      [...customerBalances]
+        .filter((c) => c.outstandingBalance > 0.01)
+        .sort((a, b) => b.outstandingBalance - a.outstandingBalance)
+        .slice(0, 8)
+        .map((c) => ({
+          name: c.displayName.length > 16 ? `${c.displayName.slice(0, 16)}…` : c.displayName,
+          fullName: c.displayName,
+          balance: c.outstandingBalance,
+        })),
+    [customerBalances]
+  );
+
   return (
     <div className="space-y-6">
       <ScreenToastBar toasts={toasts} onDismiss={dismiss} />
 
+      {/* Credit Ledger Hero Banner */}
+      <ScreenHeroBanner
+        title={`Customer Credit Ledger & Settlements — ${formatDateDDMMYYYY(businessDate)}`}
+        icon={BookOpen}
+        tone="violet"
+        image="audit"
+        imageAlt="Credit ledger and customer receivables desk"
+        subtitle={`${customerBalances.length} registered fleet/credit customer(s) · Immutable running balances with UTR settlement tracking`}
+      />
+
       {/* Business-Date KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <div className="bg-white border border-slate-200 rounded-lg p-4">
-          <div className="text-xs font-medium text-amber-700">Credit Sales on {formatDateDDMMYYYY(businessDate)}</div>
-          <div className="mt-1 font-num text-xl font-bold text-slate-900">{formatINR(dayKpis.sales)}</div>
-        </div>
-        <div className="bg-white border border-slate-200 rounded-lg p-4">
-          <div className="text-xs font-medium text-emerald-700">Credit Collections on {formatDateDDMMYYYY(businessDate)}</div>
-          <div className="mt-1 font-num text-xl font-bold text-slate-900">{formatINR(dayKpis.collections)}</div>
-        </div>
-        <div className="bg-slate-900 text-white rounded-lg p-4">
-          <div className="text-xs font-medium text-slate-300">Total Outstanding (As of {formatDateDDMMYYYY(businessDate)})</div>
-          <div className="mt-1 font-num text-xl font-bold text-white">{formatINR(dayKpis.totalOutstanding)}</div>
-          <div className="mt-0.5 text-[11px] text-slate-300">Derived strictly from immutable ledger</div>
+        <ColorfulStatCard
+          label={`Credit Sales on ${formatDateDDMMYYYY(businessDate)}`}
+          value={formatINR(dayKpis.sales)}
+          subtext="New credit fuel invoices today"
+          icon={TrendingUp}
+          tone="amber"
+        />
+        <ColorfulStatCard
+          label={`Credit Collections on ${formatDateDDMMYYYY(businessDate)}`}
+          value={formatINR(dayKpis.collections)}
+          subtext="Party repayments settled today"
+          icon={CheckCircle2}
+          tone="emerald"
+        />
+        <div className="bg-slate-900 dark:bg-slate-800 text-white border border-slate-800 dark:border-slate-700 rounded-xl p-4 flex items-start justify-between gap-3">
+          <div>
+            <div className="text-xs font-medium text-slate-300">Total Outstanding (As of {formatDateDDMMYYYY(businessDate)})</div>
+            <div className="mt-1.5 font-num text-xl font-bold text-white">{formatINR(dayKpis.totalOutstanding)}</div>
+            <div className="mt-1 text-[11px] text-violet-300">Derived strictly from immutable ledger</div>
+          </div>
+          <span className="w-9 h-9 rounded-lg bg-violet-500/20 text-violet-300 inline-flex items-center justify-center shrink-0" aria-hidden="true">
+            <Users className="w-4 h-4" />
+          </span>
         </div>
       </div>
+
+      {/* Top Outstanding Customer Balances Chart */}
+      <ChartCard
+        title="Top Outstanding Customer Balances (INR)"
+        subtitle="Largest active receivable balances across registered credit accounts"
+        icon={BarChart3}
+        tone="violet"
+        heightClass="h-52"
+        empty={topCreditChartData.length === 0}
+        emptyMessage="No customer accounts carry an outstanding balance as of this date."
+      >
+        <ResponsiveContainer width="100%" height="100%">
+          <BarChart data={topCreditChartData} margin={{ top: 8, right: 16, left: 6, bottom: 4 }}>
+            <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+            <XAxis dataKey="name" tick={{ fontSize: 11, fill: '#64748b' }} />
+            <YAxis tick={{ fontSize: 11, fill: '#64748b' }} tickFormatter={(v) => `₹${Math.round(Number(v) / 1000)}k`} />
+            <Tooltip
+              labelFormatter={(_, payload) => payload?.[0]?.payload?.fullName || ''}
+              formatter={(val) => [formatINR(Number(val ?? 0)), 'Outstanding Balance']}
+              contentStyle={{ borderRadius: '8px', border: '1px solid #e2e8f0', fontSize: '12px' }}
+            />
+            <Bar dataKey="balance" fill="#8b5cf6" radius={[6, 6, 0, 0]} maxBarSize={48} />
+          </BarChart>
+        </ResponsiveContainer>
+      </ChartCard>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left: Add Customer + Post Ledger Entry */}

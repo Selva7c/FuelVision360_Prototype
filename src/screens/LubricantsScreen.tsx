@@ -1,6 +1,28 @@
 import React, { useMemo, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Droplets, Edit2, Lock, Plus, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  Banknote,
+  BarChart3,
+  CheckCircle2,
+  Droplets,
+  Edit2,
+  Gauge,
+  Lock,
+  Plus,
+  Wallet,
+  X,
+} from 'lucide-react';
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
 import { ScreenToastBar, useScreenToast } from '../components/AppShell';
+import { ChartCard, ColorfulStatCard, ScreenHeroBanner } from '../components/ScreenVisuals';
 import { parseFriendlyError } from '../firebase';
 import { canEditProtectedField, hasPermission } from '../utils/calculations';
 import { save2TMeterReading, saveLubricantTransaction } from '../services/firestoreService';
@@ -212,13 +234,36 @@ export const LubricantsScreen: React.FC<LubricantsScreenProps> = ({
     }
   };
 
+  const skuStockChartData = useMemo(
+    () =>
+      summary.skuLedgers
+        .slice(0, 8)
+        .map((row) => ({
+          name: row.productName.length > 14 ? `${row.productName.slice(0, 14)}…` : row.productName,
+          fullName: row.productName,
+          closingStock: Math.max(0, Number(row.closingStock || 0)),
+          soldQty: Math.max(0, Number(row.salesQty || 0)),
+        })),
+    [summary.skuLedgers]
+  );
+
   return (
     <div className="space-y-6">
       <ScreenToastBar toasts={toasts} onDismiss={dismiss} />
 
+      {/* Lubricants Showcase Hero Banner */}
+      <ScreenHeroBanner
+        title={`Lubricants & 2T Oil Sales — ${formatDateDDMMYYYY(businessDate)}`}
+        icon={Droplets}
+        tone="cyan"
+        image="lubricants"
+        imageAlt="Synthetic engine oils and automotive lubricant bottles on display"
+        subtitle={`${activeProducts.length} active SKU(s) · Daily Lubes Cash is strictly separated from Retail Fuel Cash custody`}
+      />
+
       {/* 14-12-2026 & 17-12-2026 Baseline Integrity Notice */}
-      <div className="p-4 rounded-md border border-amber-200 bg-amber-50 text-xs text-amber-950 flex items-start gap-2.5">
-        <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
+      <div className="p-4 rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/35 text-xs text-amber-950 dark:text-amber-100 flex items-start gap-2.5">
+        <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700 dark:text-amber-400" />
         <div>
           <div className="font-semibold">Historical Baseline Preservation &amp; HP SKUTEX 800 ML Notice</div>
           <p className="mt-0.5 leading-relaxed">
@@ -228,27 +273,65 @@ export const LubricantsScreen: React.FC<LubricantsScreenProps> = ({
       </div>
 
       {/* Separated Lubes Custody KPIs */}
-      <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
-        <div className="bg-white border border-slate-200 rounded-lg p-4">
-          <div className="text-xs text-slate-500">Total Lubes Sales ({formatDateDDMMYYYY(businessDate)})</div>
-          <div className="mt-1 font-num text-xl font-bold text-slate-900">{formatINR(summary.totalSalesAmount)}</div>
-        </div>
-        <div className="bg-sky-50 border border-sky-200 rounded-lg p-4">
-          <div className="text-xs font-semibold text-sky-900">Lubes Cash (Separate Custody)</div>
-          <div className="mt-1 font-num text-xl font-bold text-sky-950">{formatINR(summary.lubesCashAmount)}</div>
-          <div className="text-[11px] text-sky-800">Not merged with Retail cash</div>
-        </div>
-        <div className="bg-white border border-slate-200 rounded-lg p-4">
-          <div className="text-xs text-slate-500">Lubes Digital / Credit</div>
-          <div className="mt-1 font-num text-xl font-bold text-slate-900">
-            {formatINR(summary.lubesDigitalAmount + summary.lubesCreditAmount)}
-          </div>
-        </div>
-        <div className="bg-white border border-slate-200 rounded-lg p-4">
-          <div className="text-xs text-slate-500">2T Machine 1 Sales</div>
-          <div className="mt-1 font-num text-xl font-bold text-slate-900">{formatINR(summary.twoTMachineSalesAmount)}</div>
-        </div>
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <ColorfulStatCard
+          label={`Total Lubes Sales (${formatDateDDMMYYYY(businessDate)})`}
+          value={formatINR(summary.totalSalesAmount)}
+          subtext="All lubricant SKUs & 2T combined"
+          icon={Droplets}
+          tone="cyan"
+        />
+        <ColorfulStatCard
+          label="Lubes Cash (Separate Custody)"
+          value={formatINR(summary.lubesCashAmount)}
+          subtext="Not merged with Retail fuel cash"
+          icon={Banknote}
+          tone="sky"
+        />
+        <ColorfulStatCard
+          label="Lubes Digital / Credit"
+          value={formatINR(summary.lubesDigitalAmount + summary.lubesCreditAmount)}
+          subtext="UPI, Card & credit ledger sales"
+          icon={Wallet}
+          tone="indigo"
+        />
+        <ColorfulStatCard
+          label="2T Machine 1 Sales"
+          value={formatINR(summary.twoTMachineSalesAmount)}
+          subtext="Metered 2T dispenser output"
+          icon={Gauge}
+          tone="amber"
+        />
       </div>
+
+      {/* SKU Closing Stock Chart */}
+      <ChartCard
+        title="Lubricants Closing Stock by SKU (Units)"
+        subtitle="Top catalog SKUs showing current closing balance across bottles and packs"
+        icon={BarChart3}
+        tone="cyan"
+        heightClass="h-52"
+        empty={skuStockChartData.length === 0}
+        emptyMessage="Add lubricant SKUs in Super Admin → Lubricants Catalog to view live stock bars."
+      >
+        <ResponsiveContainer width="100%" height="100%">
+          <BarChart data={skuStockChartData} margin={{ top: 8, right: 16, left: 0, bottom: 4 }}>
+            <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+            <XAxis dataKey="name" tick={{ fontSize: 11, fill: '#64748b' }} />
+            <YAxis tick={{ fontSize: 11, fill: '#64748b' }} />
+            <Tooltip
+              labelFormatter={(_, payload) => payload?.[0]?.payload?.fullName || ''}
+              formatter={(val, name) => [
+                `${formatIndianNumber(Number(val ?? 0), 2)} units`,
+                name === 'closingStock' ? 'Closing Stock' : 'Sold Today',
+              ]}
+              contentStyle={{ borderRadius: '8px', border: '1px solid #e2e8f0', fontSize: '12px' }}
+            />
+            <Bar dataKey="closingStock" name="closingStock" fill="#06b6d4" radius={[5, 5, 0, 0]} maxBarSize={42} />
+            <Bar dataKey="soldQty" name="soldQty" fill="#f59e0b" radius={[5, 5, 0, 0]} maxBarSize={42} />
+          </BarChart>
+        </ResponsiveContainer>
+      </ChartCard>
 
       {/* Entry Forms */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">

@@ -51,21 +51,105 @@ interface NavItem {
   label: string;
   moduleKey?: keyof ModuleConfig;
   icon: React.ComponentType<{ className?: string }>;
+  iconBoxClass: string;
+  activeIconBoxClass: string;
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { id: 'dashboard', label: 'Dashboard', moduleKey: 'dashboard', icon: LayoutDashboard },
-  { id: 'retail', label: 'Retail MS & HSD', moduleKey: 'retail', icon: Fuel },
-  { id: 'tankStock', label: 'Tank Stock & Dip', moduleKey: 'tankStock', icon: Database },
-  { id: 'collections', label: 'Collections', moduleKey: 'collections', icon: Wallet },
-  { id: 'creditLedger', label: 'Credit Ledger', moduleKey: 'creditLedger', icon: BookOpen },
-  { id: 'cashDenominations', label: 'Cash Denominations', moduleKey: 'cashDenominations', icon: Banknote },
-  { id: 'expenses', label: 'Expenses', moduleKey: 'expenses', icon: Receipt },
-  { id: 'dailySummary', label: 'Daily Summary', moduleKey: 'dailySummary', icon: ClipboardCheck },
-  { id: 'lubricants', label: 'Lubricants', moduleKey: 'lubricants', icon: Droplets },
-  { id: 'reports', label: 'Reports & Audit', moduleKey: 'reports', icon: FileBarChart2 },
-  { id: 'admin', label: 'Admin Panel', icon: ShieldCheck },
-  { id: 'superAdmin', label: 'Super Admin', icon: Settings },
+  {
+    id: 'dashboard',
+    label: 'Dashboard',
+    moduleKey: 'dashboard',
+    icon: LayoutDashboard,
+    iconBoxClass: 'bg-indigo-500/15 text-indigo-300',
+    activeIconBoxClass: 'bg-indigo-500 text-white',
+  },
+  {
+    id: 'retail',
+    label: 'Retail MS & HSD',
+    moduleKey: 'retail',
+    icon: Fuel,
+    iconBoxClass: 'bg-amber-500/15 text-amber-300',
+    activeIconBoxClass: 'bg-amber-500 text-slate-950',
+  },
+  {
+    id: 'tankStock',
+    label: 'Tank Stock & Dip',
+    moduleKey: 'tankStock',
+    icon: Database,
+    iconBoxClass: 'bg-sky-500/15 text-sky-300',
+    activeIconBoxClass: 'bg-sky-500 text-white',
+  },
+  {
+    id: 'collections',
+    label: 'Collections',
+    moduleKey: 'collections',
+    icon: Wallet,
+    iconBoxClass: 'bg-emerald-500/15 text-emerald-300',
+    activeIconBoxClass: 'bg-emerald-500 text-white',
+  },
+  {
+    id: 'creditLedger',
+    label: 'Credit Ledger',
+    moduleKey: 'creditLedger',
+    icon: BookOpen,
+    iconBoxClass: 'bg-violet-500/15 text-violet-300',
+    activeIconBoxClass: 'bg-violet-500 text-white',
+  },
+  {
+    id: 'cashDenominations',
+    label: 'Cash Denominations',
+    moduleKey: 'cashDenominations',
+    icon: Banknote,
+    iconBoxClass: 'bg-teal-500/15 text-teal-300',
+    activeIconBoxClass: 'bg-teal-500 text-white',
+  },
+  {
+    id: 'expenses',
+    label: 'Expenses',
+    moduleKey: 'expenses',
+    icon: Receipt,
+    iconBoxClass: 'bg-rose-500/15 text-rose-300',
+    activeIconBoxClass: 'bg-rose-500 text-white',
+  },
+  {
+    id: 'dailySummary',
+    label: 'Daily Summary',
+    moduleKey: 'dailySummary',
+    icon: ClipboardCheck,
+    iconBoxClass: 'bg-blue-500/15 text-blue-300',
+    activeIconBoxClass: 'bg-blue-500 text-white',
+  },
+  {
+    id: 'lubricants',
+    label: 'Lubricants',
+    moduleKey: 'lubricants',
+    icon: Droplets,
+    iconBoxClass: 'bg-cyan-500/15 text-cyan-300',
+    activeIconBoxClass: 'bg-cyan-500 text-white',
+  },
+  {
+    id: 'reports',
+    label: 'Reports & Audit',
+    moduleKey: 'reports',
+    icon: FileBarChart2,
+    iconBoxClass: 'bg-fuchsia-500/15 text-fuchsia-300',
+    activeIconBoxClass: 'bg-fuchsia-500 text-white',
+  },
+  {
+    id: 'admin',
+    label: 'Admin Panel',
+    icon: ShieldCheck,
+    iconBoxClass: 'bg-orange-500/15 text-orange-300',
+    activeIconBoxClass: 'bg-orange-500 text-white',
+  },
+  {
+    id: 'superAdmin',
+    label: 'Super Admin',
+    icon: Settings,
+    iconBoxClass: 'bg-yellow-500/15 text-yellow-300',
+    activeIconBoxClass: 'bg-amber-500 text-slate-950',
+  },
 ];
 
 const SIDEBAR_WIDTH_KEY = 'fv360_sidebar_width';
@@ -199,7 +283,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                 FuelVision 360
               </div>
               <div className="text-[11px] font-semibold text-amber-300 truncate">
-                {station?.name || 'DURAI ENERGY FUELS'}
+                {station?.name || 'Fuel Station'}
               </div>
             </div>
           )}
@@ -250,13 +334,20 @@ export const AppShell: React.FC<AppShellProps> = ({
               onClick={() => handleNavClick(item.id)}
               title={item.label}
               aria-current={isActive ? 'page' : undefined}
-              className={`w-full flex items-center ${collapsed ? 'justify-center px-2' : 'gap-3 px-3'} py-2.5 rounded-md text-sm font-medium transition-colors whitespace-nowrap ${
+              className={`w-full flex items-center ${collapsed ? 'justify-center px-2' : 'gap-2.5 px-2.5'} py-2 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
                 isActive
-                  ? 'bg-slate-800 text-white'
+                  ? 'bg-slate-800 text-white shadow-xs'
                   : 'text-slate-300 hover:bg-slate-800/60 hover:text-white'
               }`}
             >
-              <Icon className={`w-4 h-4 shrink-0 ${isActive ? 'text-amber-400' : 'text-slate-400'}`} />
+              <span
+                className={`w-7 h-7 rounded-md inline-flex items-center justify-center shrink-0 transition-colors ${
+                  isActive ? item.activeIconBoxClass : item.iconBoxClass
+                }`}
+                aria-hidden="true"
+              >
+                <Icon className="w-3.5 h-3.5" />
+              </span>
               {!collapsed && <span className="truncate">{item.label}</span>}
             </button>
           );

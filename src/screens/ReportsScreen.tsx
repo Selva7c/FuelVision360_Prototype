@@ -1,13 +1,45 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Banknote,
+  BarChart3,
+  CalendarDays,
+  ClipboardCheck,
+  CreditCard,
+  Database,
   Download,
+  Droplets,
+  FileBarChart2,
   FileSpreadsheet,
   FileText,
+  Fuel,
+  Gauge,
   Printer,
+  Receipt,
   ShieldAlert,
+  ShieldCheck,
+  TrendingUp,
+  Truck,
+  Wallet,
 } from 'lucide-react';
+import {
+  Area,
+  AreaChart,
+  CartesianGrid,
+  Legend,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
 import { ScreenToastBar, useScreenToast } from '../components/AppShell';
+import {
+  ChartCard,
+  ColorfulStatCard,
+  IconBadge,
+  ScreenHeroBanner,
+  type VisualTone,
+} from '../components/ScreenVisuals';
 import {
   evaluateReportExportEligibility,
   REPORT_APPROVAL_LABELS,
@@ -56,6 +88,28 @@ import {
 } from '../utils/formatting';
 
 type PeriodMode = 'date' | 'month' | 'year' | 'custom';
+
+const REPORT_VISUAL_META: Record<
+  ReportTypeId,
+  { icon: React.ComponentType<{ className?: string }>; tone: VisualTone }
+> = {
+  daily_sales: { icon: Fuel, tone: 'amber' },
+  monthly_ms: { icon: Fuel, tone: 'emerald' },
+  monthly_hsd: { icon: Fuel, tone: 'orange' },
+  combined_fuel: { icon: TrendingUp, tone: 'sky' },
+  day_wise_register: { icon: CalendarDays, tone: 'blue' },
+  nozzle_wise_register: { icon: Gauge, tone: 'indigo' },
+  payment_mode_collections: { icon: Wallet, tone: 'emerald' },
+  cash_denomination: { icon: Banknote, tone: 'teal' },
+  expense_register: { icon: Receipt, tone: 'rose' },
+  tank_stock_dip_reconciliation: { icon: Database, tone: 'sky' },
+  tanker_receipt_register: { icon: Truck, tone: 'blue' },
+  credit_ledger_statement: { icon: CreditCard, tone: 'violet' },
+  lubricants_stock_sales: { icon: Droplets, tone: 'cyan' },
+  daily_closing_reconciliation: { icon: ClipboardCheck, tone: 'indigo' },
+  monthly_summary: { icon: FileBarChart2, tone: 'fuchsia' },
+  audit_trail_exceptions: { icon: ShieldCheck, tone: 'rose' },
+};
 
 interface ReportsScreenProps {
   stationId: string;
@@ -290,9 +344,32 @@ export const ReportsScreen: React.FC<ReportsScreenProps> = ({
   );
 
   const generatedTimestamp = useMemo(() => formatTimestampIST(new Date()), [reportType, startDate, endDate]);
-  const stationName = masterData.station?.name || 'DURAI ENERGY FUELS';
+  const stationName = masterData.station?.name || 'Fuel Station';
   const stationAddress = masterData.station?.address || '';
   const reportingPeriodLabel = `${formatDateDDMMYYYY(startDate)} to ${formatDateDDMMYYYY(endDate)}`;
+  const resolvedReportHeader = useMemo(() => {
+    const raw = (activeConfig.headerText || '').trim();
+    if (!raw) return activeConfig.reportName;
+    return raw.replace(/^DURAI ENERGY FUELS\s*[—-]\s*/i, '');
+  }, [activeConfig.headerText, activeConfig.reportName]);
+  const resolvedFooterNote = useMemo(() => {
+    const raw =
+      activeConfig.footerText ||
+      masterData.config?.reportFooterNote ||
+      'Generated from FuelVision 360 authoritative records.';
+    return raw.replace(/\s*[—-]\s*DURAI ENERGY FUELS/gi, '');
+  }, [activeConfig.footerText, masterData.config?.reportFooterNote]);
+
+  const periodTrendData = useMemo(() => {
+    return auditReport.dayRows
+      .filter((d) => d.completeness !== 'missing')
+      .map((d) => ({
+        date: d.businessDate.slice(5),
+        sales: Number(d.totalSales.toFixed(2)),
+        collections: Number((d.cashCollections + d.digitalCollections).toFixed(2)),
+        expenses: Number(d.totalExpenses.toFixed(2)),
+      }));
+  }, [auditReport.dayRows]);
 
   const activeTable = useMemo((): {
     title: string;
@@ -654,7 +731,7 @@ export const ReportsScreen: React.FC<ReportsScreenProps> = ({
 
     const payload: ExportTablePayload = {
       title: activeTable.title,
-      headerText: activeConfig.headerText,
+      headerText: resolvedReportHeader,
       stationName,
       stationAddress,
       reportingPeriod: reportingPeriodLabel,
@@ -662,10 +739,7 @@ export const ReportsScreen: React.FC<ReportsScreenProps> = ({
       summaryLines: activeTable.summaryLines,
       columns: activeTable.columns,
       rows: activeTable.rows,
-      footerNote:
-        activeConfig.footerText ||
-        masterData.config?.reportFooterNote ||
-        'Generated from FuelVision 360 authoritative records.',
+      footerNote: resolvedFooterNote,
       fileBaseName: activeTable.fileSlug,
       auditMeta: {
         reportId: activeConfig.reportId,
@@ -697,64 +771,189 @@ export const ReportsScreen: React.FC<ReportsScreenProps> = ({
     <div className="space-y-6">
       <ScreenToastBar toasts={toasts} onDismiss={dismiss} />
 
-      {/* Controls Bar */}
-      <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4 no-print">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h2 className="font-display text-base font-bold text-slate-900">
-              Accounts &amp; Audit Reports (16 Configured Reports)
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Governed by Report Configuration (v{activeConfig.configVersion}) · Approval Rule: <strong>{REPORT_APPROVAL_LABELS[activeConfig.requiredApprovalState]}</strong>
-            </p>
-          </div>
+      {/* Hero Banner with Export Actions (Hidden in Print) */}
+      <div className="no-print space-y-5">
+        <ScreenHeroBanner
+          title="Accounts & Audit Reports (16 Configured Reports)"
+          subtitle={
+            <>
+              Governed by Report Configuration (v{activeConfig.configVersion}) · Approval Rule:{' '}
+              <strong className="text-white">{REPORT_APPROVAL_LABELS[activeConfig.requiredApprovalState]}</strong>
+            </>
+          }
+          icon={FileBarChart2}
+          tone="fuchsia"
+          image="audit"
+          imageAlt="Financial audit reports and compliance dashboard"
+          actions={
+            <div className="flex flex-wrap items-center gap-2">
+              {(['excel', 'pdf', 'csv', 'print'] as const).map((fmt) => {
+                const evalRes = exportStatusByFormat[fmt];
+                const isFormatEnabled = activeConfig.availableExportFormats.includes(fmt);
+                const blockedByIncomplete = effectiveDatasetIncomplete;
+                const isAllowed = evalRes.allowed && !blockedByIncomplete;
+                const blockTip = blockedByIncomplete
+                  ? 'Export blocked: one or more Firestore collections failed to load or were truncated. Refresh until complete.'
+                  : evalRes.blockReason;
+                return (
+                  <button
+                    key={fmt}
+                    type="button"
+                    disabled={!isAllowed}
+                    title={isAllowed ? `Export as ${fmt.toUpperCase()}` : blockTip}
+                    onClick={() => void handleExport(fmt)}
+                    className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed ${
+                      fmt === 'excel'
+                        ? 'text-white bg-emerald-600 hover:bg-emerald-500'
+                        : fmt === 'pdf'
+                        ? 'text-white bg-indigo-600 hover:bg-indigo-500'
+                        : 'text-white bg-white/15 border border-white/25 hover:bg-white/25'
+                    }`}
+                  >
+                    {fmt === 'excel' && <FileSpreadsheet className="w-3.5 h-3.5" />}
+                    {fmt === 'pdf' && <FileText className="w-3.5 h-3.5" />}
+                    {fmt === 'csv' && <Download className="w-3.5 h-3.5" />}
+                    {fmt === 'print' && <Printer className="w-3.5 h-3.5" />}
+                    {fmt.toUpperCase()}
+                    {!isFormatEnabled && ' (Off)'}
+                  </button>
+                );
+              })}
+            </div>
+          }
+        />
 
-          <div className="flex flex-wrap items-center gap-2">
-            {(['excel', 'pdf', 'csv', 'print'] as const).map((fmt) => {
-              const evalRes = exportStatusByFormat[fmt];
-              const isFormatEnabled = activeConfig.availableExportFormats.includes(fmt);
-              const blockedByIncomplete = effectiveDatasetIncomplete;
-              const isAllowed = evalRes.allowed && !blockedByIncomplete;
-              const blockTip = blockedByIncomplete
-                ? 'Export blocked: one or more Firestore collections failed to load or were truncated. Refresh until complete.'
-                : evalRes.blockReason;
+        {/* Period Financial KPI Strip */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <ColorfulStatCard
+            label="Combined Fuel Sales"
+            value={formatINR(auditReport.totals.totalSales)}
+            icon={Fuel}
+            tone="amber"
+            subtext={
+              <span className="font-num">
+                {formatIndianNumber(auditReport.totals.totalLitres, 2)} L (MS + HSD)
+              </span>
+            }
+          />
+          <ColorfulStatCard
+            label="Cash & Digital Inflow"
+            value={formatINR(
+              auditReport.totals.cashCollections +
+                auditReport.totals.upiCollections +
+                auditReport.totals.cardPosCollections
+            )}
+            icon={Wallet}
+            tone="emerald"
+            subtext={
+              <span className="font-num">
+                Cash {formatINR(auditReport.totals.cashCollections)} · Digital{' '}
+                {formatINR(auditReport.totals.upiCollections + auditReport.totals.cardPosCollections)}
+              </span>
+            }
+          />
+          <ColorfulStatCard
+            label="Period Operating Expenses"
+            value={formatINR(auditReport.totals.totalExpenses)}
+            icon={Receipt}
+            tone="rose"
+            subtext={
+              <span className="font-num">
+                {auditReport.completeOperatingDays} / {auditReport.operatingDays} operating days complete
+              </span>
+            }
+          />
+          <ColorfulStatCard
+            label="Net Cash Reconciliation Diff"
+            value={formatINR(auditReport.totals.netCashDifference)}
+            icon={ShieldCheck}
+            tone={Math.abs(auditReport.totals.netCashDifference) < 0.01 ? 'teal' : 'orange'}
+            valueClassName={
+              Math.abs(auditReport.totals.netCashDifference) < 0.01
+                ? 'text-emerald-700 dark:text-emerald-400'
+                : 'text-rose-700 dark:text-rose-400'
+            }
+            subtext={
+              Math.abs(auditReport.totals.netCashDifference) < 0.01
+                ? 'Reconciled cleanly across period'
+                : 'Review Cash Diff anomalies below'
+            }
+          />
+        </div>
+
+        {/* Period Sales vs Collections & Expenses Trend Chart */}
+        <ChartCard
+          title="Period Sales, Collections & Expenses Trend"
+          subtitle={`Daily financial performance for ${reportingPeriodLabel}`}
+          icon={BarChart3}
+          tone="indigo"
+          empty={periodTrendData.length === 0}
+          emptyMessage="No recorded operating days found in this date range to plot trend lines."
+        >
+          <ResponsiveContainer width="100%" height="100%">
+            <AreaChart data={periodTrendData} margin={{ top: 10, right: 12, left: 4, bottom: 0 }}>
+              <defs>
+                <linearGradient id="reportSalesFill" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="5%" stopColor="#0284c7" stopOpacity={0.28} />
+                  <stop offset="95%" stopColor="#0284c7" stopOpacity={0.02} />
+                </linearGradient>
+                <linearGradient id="reportCollFill" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="5%" stopColor="#10b981" stopOpacity={0.22} />
+                  <stop offset="95%" stopColor="#10b981" stopOpacity={0.02} />
+                </linearGradient>
+              </defs>
+              <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+              <XAxis dataKey="date" tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} tickLine={false} />
+              <YAxis tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} tickLine={false} />
+              <Tooltip formatter={(val) => formatINR(Number(val ?? 0))} />
+              <Legend wrapperStyle={{ fontSize: 11 }} />
+              <Area type="monotone" dataKey="sales" name="Fuel Sales" stroke="#0284c7" strokeWidth={2} fill="url(#reportSalesFill)" />
+              <Area type="monotone" dataKey="collections" name="Cash + Digital" stroke="#10b981" strokeWidth={2} fill="url(#reportCollFill)" />
+              <Area type="monotone" dataKey="expenses" name="Expenses" stroke="#f43f5e" strokeWidth={2} fill="none" />
+            </AreaChart>
+          </ResponsiveContainer>
+        </ChartCard>
+      </div>
+
+      {/* Controls & Colourful 16-Report Gallery */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4 no-print">
+        <div>
+          <div className="text-xs font-semibold text-slate-700 dark:text-slate-300 mb-2.5">
+            Quick Report Switcher ({visibleReports.length} Available for {ROLE_LABELS[effectiveRole]})
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+            {visibleReports.map((r) => {
+              const meta = REPORT_VISUAL_META[r.reportId] || { icon: FileBarChart2, tone: 'indigo' as VisualTone };
+              const isSelected = r.reportId === reportType;
               return (
                 <button
-                  key={fmt}
+                  key={r.reportId}
                   type="button"
-                  disabled={!isAllowed}
-                  title={isAllowed ? `Export as ${fmt.toUpperCase()}` : blockTip}
-                  onClick={() => void handleExport(fmt)}
-                  className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed ${
-                    fmt === 'excel'
-                      ? 'text-white bg-emerald-700 hover:bg-emerald-800'
-                      : fmt === 'pdf'
-                      ? 'text-white bg-slate-900 hover:bg-slate-800'
-                      : 'text-slate-700 bg-white border border-slate-300 hover:bg-slate-50'
+                  onClick={() => setReportType(r.reportId)}
+                  className={`flex items-center gap-2.5 px-3 py-2 rounded-lg border text-left transition-colors ${
+                    isSelected
+                      ? 'bg-indigo-50/90 dark:bg-indigo-950/60 border-indigo-400 dark:border-indigo-500 text-indigo-950 dark:text-indigo-100 font-semibold'
+                      : 'bg-slate-50/60 dark:bg-slate-950/40 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70'
                   }`}
                 >
-                  {fmt === 'excel' && <FileSpreadsheet className="w-3.5 h-3.5" />}
-                  {fmt === 'pdf' && <FileText className="w-3.5 h-3.5" />}
-                  {fmt === 'csv' && <Download className="w-3.5 h-3.5" />}
-                  {fmt === 'print' && <Printer className="w-3.5 h-3.5" />}
-                  {fmt.toUpperCase()}
-                  {!isFormatEnabled && ' (Off)'}
+                  <IconBadge icon={meta.icon} tone={meta.tone} size="sm" />
+                  <span className="text-xs leading-snug line-clamp-2">{r.reportName}</span>
                 </button>
               );
             })}
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-12 gap-4 pt-4 border-t border-slate-200">
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-4 pt-4 border-t border-slate-200 dark:border-slate-800">
           <div className="md:col-span-5">
-            <label htmlFor="report-select" className="block text-xs font-medium text-slate-700 mb-1">
+            <label htmlFor="report-select" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
               Report Type ({visibleReports.length} of 16 Available for {ROLE_LABELS[effectiveRole]})
             </label>
             <select
               id="report-select"
               value={reportType}
               onChange={(e) => setReportType(e.target.value as ReportTypeId)}
-              className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-md"
+              className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
             >
               {visibleReports.map((r) => (
                 <option key={r.reportId} value={r.reportId}>
@@ -890,7 +1089,7 @@ export const ReportsScreen: React.FC<ReportsScreenProps> = ({
             <div className="font-display text-lg font-bold text-slate-900">{stationName}</div>
             {stationAddress && <div className="text-xs text-slate-500 mt-0.5">{stationAddress}</div>}
             <div className="mt-2 font-display text-base font-semibold text-slate-800">
-              {activeConfig.headerText || activeTable.title}
+              {resolvedReportHeader}
             </div>
           </div>
           <div className="text-xs text-slate-600 space-y-1 text-left sm:text-right">
@@ -1077,11 +1276,7 @@ export const ReportsScreen: React.FC<ReportsScreenProps> = ({
         })()}
 
         <div className="px-6 py-3.5 bg-slate-50 border-t border-slate-200 text-xs text-slate-500 flex flex-wrap items-center justify-between gap-2">
-          <span>
-            {activeConfig.footerText ||
-              masterData.config?.reportFooterNote ||
-              'Generated from FuelVision 360 Firestore daily records. Historical records remain unaltered.'}
-          </span>
+          <span>{resolvedFooterNote}</span>
           <span className="font-num">FuelVision 360 · {activeConfig.reportId} (v{activeConfig.configVersion})</span>
         </div>
       </div>

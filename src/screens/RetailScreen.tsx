@@ -2,13 +2,17 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
+  BarChart3,
   Database,
   Edit2,
+  Flame,
   Fuel,
+  Gauge,
   Info,
   Link2,
   ShieldAlert,
   SlidersHorizontal,
+  TrendingUp,
   Truck,
   CheckCircle2,
   Lock,
@@ -19,9 +23,21 @@ import {
   Trash2,
   Unlock,
 } from 'lucide-react';
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  Legend,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
 import { buildFriendlyTankMappingGuide } from '../utils/tankMappingGuidance';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { ScreenToastBar, useScreenToast } from '../components/AppShell';
+import { ChartCard, ColorfulStatCard, IconBadge, ScreenHeroBanner } from '../components/ScreenVisuals';
 import { parseFriendlyError } from '../firebase';
 import {
   canApproveSubmittedRecord,
@@ -565,36 +581,111 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
     );
   }
 
+  const nozzleChartData = useMemo(
+    () =>
+      evaluatedRows.map((item) => ({
+        name: item.row.nozzleNumber || 'Nozzle',
+        product: item.row.productCode,
+        litres: Math.max(0, Number(item.calc.netLitres || 0)),
+        amount: Math.max(0, Number(item.calc.salesAmount || 0)),
+      })),
+    [evaluatedRows]
+  );
+
   return (
     <div className="space-y-6">
       <ScreenToastBar toasts={toasts} onDismiss={dismiss} />
 
-      {/* Shift Selector Strip */}
-      <div className="bg-white border border-slate-200 rounded-lg p-5">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h2 className="font-display text-base font-semibold text-slate-900">
-              Combined MS &amp; HSD Sales — {formatDateDDMMYYYY(businessDate)}
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Net Litres = Closing Meter − Opening Meter − Testing · Amount = Net Litres × Applicable Rate · Lifecycle: DRAFT → SUBMITTED → APPROVED
-            </p>
-          </div>
+      {/* Retail Forecourt Hero Banner */}
+      <ScreenHeroBanner
+        title={`Retail MS & HSD Sales — ${formatDateDDMMYYYY(businessDate)}`}
+        icon={Fuel}
+        tone="amber"
+        image="station"
+        imageAlt="Fuel dispensers on petrol pump forecourt"
+        subtitle="Net Litres = Closing Meter − Opening Meter − Testing · Amount = Net Litres × Applicable Rate · Lifecycle: DRAFT → SUBMITTED → APPROVED"
+        actions={
           <button
             type="button"
             onClick={() => {
               setSelectedTxId(null);
             }}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 transition-colors whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-950 bg-amber-400 hover:bg-amber-300 rounded-lg transition-colors whitespace-nowrap"
           >
             <Plus className="w-3.5 h-3.5" aria-hidden="true" />
             New Shift Entry
           </button>
-        </div>
+        }
+      />
 
-        {dateTransactions.length > 0 && (
-          <div className="mt-4 pt-4 border-t border-slate-200">
-            <div className="text-xs font-medium text-slate-600 mb-2">
+      {/* Colourful Live Shift KPI Strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <ColorfulStatCard
+          label="MS (Petrol) Shift Sales"
+          value={formatINR(liveTotals.msAmount)}
+          subtext={`${formatIndianNumber(liveTotals.msLitres, 2)} Litres`}
+          icon={Fuel}
+          tone="emerald"
+        />
+        <ColorfulStatCard
+          label="HSD (Diesel) Shift Sales"
+          value={formatINR(liveTotals.hsdAmount)}
+          subtext={`${formatIndianNumber(liveTotals.hsdLitres, 2)} Litres`}
+          icon={Flame}
+          tone="amber"
+        />
+        <ColorfulStatCard
+          label="Combined Shift Revenue"
+          value={formatINR(liveTotals.totalAmount)}
+          subtext={`${formatIndianNumber(liveTotals.totalLitres, 2)} Litres total`}
+          icon={TrendingUp}
+          tone="indigo"
+        />
+        <ColorfulStatCard
+          label="Active Nozzles & Shifts"
+          value={`${evaluatedRows.length} Nozzles`}
+          subtext={`${dateTransactions.length} shift(s) saved today`}
+          icon={Gauge}
+          tone="sky"
+        />
+      </div>
+
+      {/* Live Nozzle Output Chart */}
+      <ChartCard
+        title="Nozzle-by-Nozzle Volume (Litres)"
+        subtitle="Live comparison across active MS (green) and HSD (amber) nozzles in the current shift"
+        icon={BarChart3}
+        tone="amber"
+        heightClass="h-52"
+        empty={nozzleChartData.every((d) => d.litres <= 0)}
+        emptyMessage="Enter opening and closing meter readings below to visualize nozzle output live."
+      >
+        <ResponsiveContainer width="100%" height="100%">
+          <BarChart data={nozzleChartData} margin={{ top: 8, right: 16, left: 4, bottom: 4 }}>
+            <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+            <XAxis dataKey="name" tick={{ fontSize: 11, fill: '#64748b' }} />
+            <YAxis tick={{ fontSize: 11, fill: '#64748b' }} tickFormatter={(v) => `${v} L`} />
+            <Tooltip
+              formatter={(val, _name, item) => [
+                `${formatIndianNumber(Number(val ?? 0), 2)} L (${formatINR(Number(item?.payload?.amount ?? 0))})`,
+                item?.payload?.product === 'MS' ? 'MS Petrol' : 'HSD Diesel',
+              ]}
+              contentStyle={{ borderRadius: '8px', border: '1px solid #e2e8f0', fontSize: '12px' }}
+            />
+            <Bar dataKey="litres" radius={[6, 6, 0, 0]} maxBarSize={52}>
+              {nozzleChartData.map((entry, idx) => (
+                <Cell key={`${entry.name}-${idx}`} fill={entry.product === 'MS' ? '#10b981' : '#f59e0b'} />
+              ))}
+            </Bar>
+          </BarChart>
+        </ResponsiveContainer>
+      </ChartCard>
+
+      {/* Shift Selector Strip */}
+      {dateTransactions.length > 0 && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+          <div>
+            <div className="text-xs font-semibold text-slate-700 dark:text-slate-300 mb-2">
               Saved Shifts for {formatDateDDMMYYYY(businessDate)}
             </div>
             <div className="flex flex-wrap gap-2">
@@ -624,8 +715,8 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
               })}
             </div>
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
       {/* Hard-Lock & Submitted Status Banners */}
       {isApprovedLocked && (
@@ -1435,9 +1526,66 @@ export const TankStockScreen: React.FC<TankStockScreenProps> = ({
     );
   }
 
+  const tankChartData = useMemo(
+    () =>
+      tankCalcs.map((tc) => ({
+        name: tc.tankName,
+        Book: Math.max(0, Number(tc.closingBookStock || 0)),
+        PhysicalDip: tc.physicalDipLitres !== null ? Math.max(0, Number(tc.physicalDipLitres)) : 0,
+        Capacity: Math.max(0, Number(tc.tankCapacityLitres || 0)),
+      })),
+    [tankCalcs]
+  );
+
+  const totalBookStock = useMemo(
+    () => tankCalcs.reduce((sum, t) => sum + Math.max(0, t.closingBookStock), 0),
+    [tankCalcs]
+  );
+  const totalCapacity = useMemo(
+    () => tankCalcs.reduce((sum, t) => sum + Math.max(0, t.tankCapacityLitres), 0),
+    [tankCalcs]
+  );
+
   return (
     <div className="space-y-6">
       <ScreenToastBar toasts={toasts} onDismiss={dismiss} />
+
+      {/* Tank Depot Hero Banner */}
+      <ScreenHeroBanner
+        title={`Fuel Tank Stock, Dips & Tanker Receipts — ${formatDateDDMMYYYY(businessDate)}`}
+        icon={Database}
+        tone="sky"
+        image="tanks"
+        imageAlt="Stainless steel fuel storage depot tanks and gauges"
+        subtitle={`${tankCalcs.length} active underground tank(s) · Total Book Stock: ${formatIndianNumber(totalBookStock, 0)} L of ${formatIndianNumber(totalCapacity, 0)} L capacity (${totalCapacity > 0 ? Math.round((totalBookStock / totalCapacity) * 100) : 0}% filled)`}
+      />
+
+      {/* Tank Stock vs Physical Dip Chart */}
+      <ChartCard
+        title="Tank Book Stock vs Physical Dip & Capacity (Litres)"
+        subtitle="Compare live book inventory against physical dip measurements and total tank capacity"
+        icon={BarChart3}
+        tone="sky"
+        heightClass="h-56"
+        empty={tankChartData.length === 0}
+        emptyMessage="Add active tanks in Super Admin → Fuel Tanks to visualize capacity and dip stock."
+      >
+        <ResponsiveContainer width="100%" height="100%">
+          <BarChart data={tankChartData} margin={{ top: 8, right: 16, left: 6, bottom: 4 }}>
+            <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+            <XAxis dataKey="name" tick={{ fontSize: 11, fill: '#64748b' }} />
+            <YAxis tick={{ fontSize: 11, fill: '#64748b' }} tickFormatter={(v) => `${Math.round(Number(v) / 1000)}k L`} />
+            <Tooltip
+              formatter={(val, name) => [`${formatIndianNumber(Number(val ?? 0), 2)} L`, String(name)]}
+              contentStyle={{ borderRadius: '8px', border: '1px solid #e2e8f0', fontSize: '12px' }}
+            />
+            <Legend wrapperStyle={{ fontSize: '12px' }} />
+            <Bar dataKey="Book" name="Book Stock" fill="#0284c7" radius={[5, 5, 0, 0]} maxBarSize={40} />
+            <Bar dataKey="PhysicalDip" name="Physical Dip" fill="#10b981" radius={[5, 5, 0, 0]} maxBarSize={40} />
+            <Bar dataKey="Capacity" name="Capacity" fill="#cbd5e1" radius={[5, 5, 0, 0]} maxBarSize={40} />
+          </BarChart>
+        </ResponsiveContainer>
+      </ChartCard>
 
       {/* Friendly Non-Technical Tank-to-Nozzle Setup Helper (deduplicated per fuel type) */}
       {unmappedGuides.map(({ productCode, guide }) => (
@@ -1530,19 +1678,36 @@ export const TankStockScreen: React.FC<TankStockScreenProps> = ({
 
       {/* Tank Stock Overview Cards */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        {tankCalcs.map((tc) => (
+        {tankCalcs.map((tc) => {
+          const fillPct =
+            tc.tankCapacityLitres > 0
+              ? Math.min(100, Math.max(0, Math.round((tc.closingBookStock / tc.tankCapacityLitres) * 100)))
+              : 0;
+          const barColor =
+            fillPct <= 15
+              ? 'bg-rose-500'
+              : tc.productCode === 'MS'
+                ? 'bg-emerald-500'
+                : 'bg-amber-500';
+          return (
           <div
             key={tc.tankId}
             onClick={() => setSelectedTankId(tc.tankId)}
-            className={`bg-white border rounded-lg p-5 cursor-pointer transition-colors ${
-              selectedTank?.id === tc.tankId ? 'border-slate-900 ring-1 ring-slate-900 dark:border-amber-400 dark:ring-amber-400' : 'border-slate-200 hover:border-slate-400'
+            className={`bg-white dark:bg-slate-900 border rounded-xl p-5 cursor-pointer transition-colors ${
+              selectedTank?.id === tc.tankId ? 'border-slate-900 ring-1 ring-slate-900 dark:border-amber-400 dark:ring-amber-400' : 'border-slate-200 dark:border-slate-800 hover:border-slate-400'
             }`}
           >
             <div className="flex items-center justify-between gap-2">
-              <div>
-                <h3 className="font-display text-sm font-bold text-slate-900">{tc.tankName}</h3>
-                <div className="text-xs text-slate-500">
-                  Product: <strong className={tc.productCode === 'MS' ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'}>{tc.productCode}</strong> · Capacity: <span className="font-num">{formatIndianNumber(tc.tankCapacityLitres, 0)} L</span>
+              <div className="flex items-center gap-3 min-w-0">
+                <IconBadge
+                  icon={tc.productCode === 'MS' ? Fuel : Flame}
+                  tone={tc.productCode === 'MS' ? 'emerald' : 'amber'}
+                />
+                <div className="min-w-0">
+                  <h3 className="font-display text-sm font-bold text-slate-900 dark:text-slate-100 truncate">{tc.tankName}</h3>
+                  <div className="text-xs text-slate-500 dark:text-slate-400">
+                    Product: <strong className={tc.productCode === 'MS' ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'}>{tc.productCode}</strong> · Capacity: <span className="font-num">{formatIndianNumber(tc.tankCapacityLitres, 0)} L</span>
+                  </div>
                 </div>
               </div>
               {tc.abnormalVariance && (
@@ -1550,6 +1715,20 @@ export const TankStockScreen: React.FC<TankStockScreenProps> = ({
                   <AlertTriangle className="w-3 h-3" /> Abnormal Variance
                 </span>
               )}
+            </div>
+
+            {/* Visual Tank Fill Gauge Bar */}
+            <div className="mt-3.5 space-y-1">
+              <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 font-num">
+                <span>Fill Level</span>
+                <span className="font-semibold text-slate-700 dark:text-slate-200">{fillPct}%</span>
+              </div>
+              <div className="w-full h-2.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                <div
+                  className={`h-full rounded-full transition-all ${barColor}`}
+                  style={{ width: `${fillPct}%` }}
+                />
+              </div>
             </div>
 
             {tc.mappingError && (
@@ -1624,7 +1803,8 @@ export const TankStockScreen: React.FC<TankStockScreenProps> = ({
               </span>
             </div>
           </div>
-        ))}
+          );
+        })}
       </div>
 
       {/* Tanker Receipt + Tank Dip Forms */}

@@ -1,7 +1,30 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, Lock, RotateCcw, Save, Send } from 'lucide-react';
+import {
+  Banknote,
+  BarChart3,
+  BookOpen,
+  CheckCircle2,
+  Coins,
+  CreditCard,
+  Lock,
+  RotateCcw,
+  Save,
+  Send,
+  Smartphone,
+} from 'lucide-react';
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { ScreenToastBar, useScreenToast } from '../components/AppShell';
+import { CHART_PALETTE, ChartCard, ColorfulStatCard, ScreenHeroBanner } from '../components/ScreenVisuals';
 import { parseFriendlyError } from '../firebase';
 import { canApproveSubmittedRecord, hasPermission } from '../utils/calculations';
 import { saveCashDenomination } from '../services/firestoreService';
@@ -159,37 +182,101 @@ export const CashDenominationsScreen: React.FC<CashDenominationsScreenProps> = (
     }
   };
 
+  const denomChartData = useMemo(() => {
+    const items: Array<{ label: string; value: number }> = DENOMINATION_SPEC.map((spec) => {
+      const qty = Number(counts[spec.key] || 0);
+      return {
+        label: String(spec.label),
+        value: Math.round(qty * spec.value * 100) / 100,
+      };
+    });
+    const looseCoins = Number(counts.looseCoinsAmount || 0);
+    if (looseCoins > 0) {
+      items.push({ label: 'Loose Coins', value: looseCoins });
+    }
+    return items;
+  }, [counts]);
+
   return (
     <div className="space-y-6">
       <ScreenToastBar toasts={toasts} onDismiss={dismiss} />
 
+      {/* Cash Denominations Hero Banner */}
+      <ScreenHeroBanner
+        title={`Cash Denominations & Drawer Reconciliation — ${formatDateDDMMYYYY(businessDate)}`}
+        icon={Banknote}
+        tone="teal"
+        image="audit"
+        imageAlt="Cash drawer denomination tally and audit desk"
+        subtitle={`Physical Count: ${formatINR(summary.physicalCashTotal)} · Expected Drawer: ${formatINR(expectedCash)} · Variance: ${formatINR(summary.difference)}`}
+      />
+
       {/* 5 Separate Custody Balances Strip (Section 9.3) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-3">
-        <div className="bg-white border border-slate-200 rounded-lg p-3.5">
-          <div className="text-[11px] font-medium text-slate-500">1. Cash Drawer (Expected)</div>
-          <div className="mt-1 font-num text-base font-bold text-slate-900">{formatINR(expectedCash)}</div>
-          <div className="text-[11px] text-slate-500">Excludes Petty Cash float</div>
-        </div>
-        <div className="bg-amber-50 border border-amber-200 rounded-lg p-3.5">
-          <div className="text-[11px] font-semibold text-amber-900">2. Petty Cash Float (Separate)</div>
-          <div className="mt-1 font-num text-base font-bold text-amber-950">{formatINR(pettyCashRemaining)}</div>
-          <div className="text-[11px] text-amber-800 font-num">
-            Float {formatINR(pettyCashFloat)} − Expenses {formatINR(dayExpenses.pettyCashExpenses)}
-          </div>
-        </div>
-        <div className="bg-white border border-slate-200 rounded-lg p-3.5">
-          <div className="text-[11px] font-medium text-sky-700">3. Digital Collections (UPI)</div>
-          <div className="mt-1 font-num text-base font-bold text-slate-900">{formatINR(dayCollections.paytmUpiTotal)}</div>
-        </div>
-        <div className="bg-white border border-slate-200 rounded-lg p-3.5">
-          <div className="text-[11px] font-medium text-indigo-700">4. Card / POS Collections</div>
-          <div className="mt-1 font-num text-base font-bold text-slate-900">{formatINR(dayCollections.cardTotal)}</div>
-        </div>
-        <div className="bg-white border border-slate-200 rounded-lg p-3.5">
-          <div className="text-[11px] font-medium text-amber-700">5. Credit Receivables</div>
-          <div className="mt-1 font-num text-base font-bold text-slate-900">{formatINR(dayCollections.creditReceivablesTotal)}</div>
-        </div>
+        <ColorfulStatCard
+          label="1. Cash Drawer (Expected)"
+          value={formatINR(expectedCash)}
+          subtext="Excludes Petty Cash float"
+          icon={Banknote}
+          tone="teal"
+        />
+        <ColorfulStatCard
+          label="2. Petty Cash Float (Separate)"
+          value={formatINR(pettyCashRemaining)}
+          subtext={`Float ${formatINR(pettyCashFloat)} − Exp ${formatINR(dayExpenses.pettyCashExpenses)}`}
+          icon={Coins}
+          tone="amber"
+        />
+        <ColorfulStatCard
+          label="3. Digital Collections (UPI)"
+          value={formatINR(dayCollections.paytmUpiTotal)}
+          subtext="Bank/UPI receipts"
+          icon={Smartphone}
+          tone="sky"
+        />
+        <ColorfulStatCard
+          label="4. Card / POS Collections"
+          value={formatINR(dayCollections.cardTotal)}
+          subtext="POS terminal swipes"
+          icon={CreditCard}
+          tone="indigo"
+        />
+        <ColorfulStatCard
+          label="5. Credit Receivables"
+          value={formatINR(dayCollections.creditReceivablesTotal)}
+          subtext="Customer credit invoices"
+          icon={BookOpen}
+          tone="violet"
+        />
       </div>
+
+      {/* Live Cash Denomination Distribution Chart */}
+      <ChartCard
+        title="Physical Cash Breakdown by Note & Coin Denomination"
+        subtitle="Updates live as you enter note quantities and loose coins below"
+        icon={BarChart3}
+        tone="teal"
+        heightClass="h-48"
+        empty={denomChartData.every((d) => d.value <= 0)}
+        emptyMessage="Enter note quantities below to visualize your physical cash drawer composition."
+      >
+        <ResponsiveContainer width="100%" height="100%">
+          <BarChart data={denomChartData} margin={{ top: 8, right: 16, left: 6, bottom: 4 }}>
+            <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+            <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#64748b' }} />
+            <YAxis tick={{ fontSize: 11, fill: '#64748b' }} tickFormatter={(v) => `₹${v}`} />
+            <Tooltip
+              formatter={(val) => [formatINR(Number(val ?? 0)), 'Total Value']}
+              contentStyle={{ borderRadius: '8px', border: '1px solid #e2e8f0', fontSize: '12px' }}
+            />
+            <Bar dataKey="value" radius={[6, 6, 0, 0]} maxBarSize={44}>
+              {denomChartData.map((entry, idx) => (
+                <Cell key={entry.label} fill={CHART_PALETTE[idx % CHART_PALETTE.length]} />
+              ))}
+            </Bar>
+          </BarChart>
+        </ResponsiveContainer>
+      </ChartCard>
 
       {isReadOnly && (
         <div className="p-3.5 rounded-md border border-amber-200 bg-amber-50 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950">
