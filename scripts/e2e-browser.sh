@@ -1,0 +1,284 @@
+#!/bin/sh
+set -eu
+
+APP_URL="${E2E_APP_URL:-http://localhost:3000/?emulators=1}"
+FS_HOST="http://${FIRESTORE_EMULATOR_HOST:-127.0.0.1:8085}"
+AUTH_HOST="http://${FIREBASE_AUTH_EMULATOR_HOST:-127.0.0.1:9099}"
+
+cleanup() {
+  playwright-cli close >/dev/null 2>&1 || true
+  rm -rf .playwright-cli >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+echo "=== 1. Seeding Auth + Named Firestore DB (ai-studio-bc8d5f10-7960-433e-938f-831ab68ff49c) ==="
+FS_HOST="$FS_HOST" AUTH_HOST="$AUTH_HOST" node - << 'NODE_SEED'
+const PROJECT_ID = 'master-woodland-ww2pc';
+const DATABASE_ID = 'ai-studio-bc8d5f10-7960-433e-938f-831ab68ff49c';
+const STATION_ID = 'station-main';
+const AUTH_HOST = process.env.AUTH_HOST || 'http://127.0.0.1:9099';
+const FS_HOST = process.env.FS_HOST || 'http://127.0.0.1:8085';
+const PASSWORD = 'FuelVision#Test2026!';
+const TODAY = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Kolkata',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+}).format(new Date());
+
+function toFsVal(val) {
+  if (val === null || val === undefined) return { nullValue: null };
+  if (typeof val === 'boolean') return { booleanValue: val };
+  if (typeof val === 'number') return Number.isInteger(val) ? { integerValue: String(val) } : { doubleValue: val };
+  if (typeof val === 'string') return { stringValue: val };
+  if (Array.isArray(val)) return { arrayValue: { values: val.map(toFsVal) } };
+  if (typeof val === 'object') {
+    const fields = {};
+    for (const [k, v] of Object.entries(val)) if (v !== undefined) fields[k] = toFsVal(v);
+    return { mapValue: { fields } };
+  }
+  return { stringValue: String(val) };
+}
+
+async function setDoc(col, id, data) {
+  const fields = {};
+  for (const [k, v] of Object.entries(data)) if (v !== undefined) fields[k] = toFsVal(v);
+  const r = await fetch(`${FS_HOST}/v1/projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/${col}/${id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner' },
+    body: JSON.stringify({ fields }),
+  });
+  if (!r.ok) throw new Error(`setDoc ${col}/${id}: ${r.status} ${await r.text()}`);
+}
+
+async function createUser(u) {
+  const r = await fetch(`${AUTH_HOST}/identitytoolkit.googleapis.com/v1/projects/${PROJECT_ID}/accounts`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner' },
+    body: JSON.stringify({
+      localId: u.uid,
+      email: u.email,
+      password: PASSWORD,
+      displayName: u.displayName,
+      emailVerified: true,
+    }),
+  });
+  if (!r.ok) throw new Error(`createUser ${u.uid}: ${r.status} ${await r.text()}`);
+  await setDoc('users', u.uid, {
+    uid: u.uid,
+    email: u.email,
+    displayName: u.displayName,
+    role: u.role,
+    stationId: STATION_ID,
+    active: u.active,
+  });
+}
+
+(async () => {
+  await fetch(`${FS_HOST}/emulator/v1/projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents`, { method: 'DELETE' });
+  await fetch(`${AUTH_HOST}/emulator/v1/projects/${PROJECT_ID}/accounts`, { method: 'DELETE' });
+
+  const users = [
+    { uid: 'boot_sa_uid', email: 'kumar.selva.c@gmail.com', displayName: 'Selva Kumar', role: 'super_admin', active: true },
+    { uid: 'adm_uid', email: 'admin@durai.in', displayName: 'Station Admin', role: 'admin', active: true },
+    { uid: 'own_uid', email: 'owner@durai.in', displayName: 'Station Owner', role: 'owner', active: true },
+    { uid: 'sup_uid', email: 'sup@durai.in', displayName: 'Shift Supervisor', role: 'supervisor_manager', active: true },
+    { uid: 'op_uid', email: 'op@durai.in', displayName: 'Shift Operator', role: 'shift_operator', active: true },
+    { uid: 'deact_uid', email: 'deactivated@durai.in', displayName: 'Deactivated Staff', role: 'shift_operator', active: false },
+  ];
+  for (const u of users) await createUser(u);
+
+  await setDoc('stations', STATION_ID, {
+    stationId: STATION_ID, name: 'DURAI ENERGY FUELS', code: 'DEF-01', city: 'Chennai', state: 'Tamil Nadu', active: true,
+  });
+  await setDoc('stationConfig', STATION_ID, {
+    stationId: STATION_ID,
+    modules: {
+      dashboard: true, retail: true, collections: true, credit: true,
+      expenses: true, cashDenominations: true, dailySummary: true,
+      reports: true, lubricants: true,
+    },
+    currency: 'INR', currencySymbol: '₹', dateFormat: 'DD-MM-YYYY', timeZone: 'Asia/Kolkata',
+    allowFutureDates: false, pettyCashFloatAmount: 5000, configVersion: 1,
+  });
+  await setDoc('products', 'prod_ms', { id: 'prod_ms', stationId: STATION_ID, code: 'MS', name: 'Petrol (MS)', unit: 'L', currentRate: 102.63, active: true });
+  await setDoc('products', 'prod_hsd', { id: 'prod_hsd', stationId: STATION_ID, code: 'HSD', name: 'Diesel (HSD)', unit: 'L', currentRate: 94.24, active: true });
+  await setDoc('tanks', 'tank_ms_1', { id: 'tank_ms_1', stationId: STATION_ID, tankCode: 'T1', name: 'MS Tank 1', productId: 'prod_ms', productCode: 'MS', capacityLitres: 20000, openingBookStock: 10000, active: true });
+  await setDoc('nozzles', 'noz_p1', { id: 'noz_p1', stationId: STATION_ID, nozzleNumber: 'P1', name: 'Pump 1 MS', productId: 'prod_ms', productCode: 'MS', tankId: 'tank_ms_1', active: true });
+  await setDoc('shifts', 'shift_m', { id: 'shift_m', stationId: STATION_ID, name: 'Morning Shift', code: 'M1', startTime: '06:00', endTime: '14:00', active: true });
+  await setDoc('staff', 'stf_1', { staffId: 'stf_1', stationId: STATION_ID, staffName: 'Ramesh K', normalizedStaffName: 'ramesh k', role: 'shift_operator', staffCode: 'DEF-01', phone: '9840011223', isActive: true, recordVersion: 1 });
+  await setDoc('paymentModes', 'pm_cash', { id: 'pm_cash', stationId: STATION_ID, name: 'Cash', modeCategory: 'cash', active: true });
+  await setDoc('paymentModes', 'pm_upi', { id: 'pm_upi', stationId: STATION_ID, name: 'PhonePe UPI', modeCategory: 'digital', paymentChannel: 'upi', active: true });
+  await setDoc('expenseCategories', 'ec_maint', { id: 'ec_maint', stationId: STATION_ID, name: 'Station Maintenance', active: true });
+  await setDoc('creditCustomers', 'cust_1', { customerId: 'cust_1', stationId: STATION_ID, displayName: 'ABC Fleet Logistics', normalizedName: 'abc fleet logistics', isActive: true, ledgerVersion: 1, cachedOutstandingBalance: 10000 });
+  await setDoc('fuelRateHistory', 'rate_ms_1', { id: 'rate_ms_1', stationId: STATION_ID, productId: 'prod_ms', productCode: 'MS', rate: 102.63, effectiveDate: '2026-01-01' });
+  await setDoc('baselineReferences', `${STATION_ID}_baseline_2026-12-17`, { stationId: STATION_ID, importedBy: 'boot_sa_uid', businessDate: '2026-12-17', expectedCash: 65393.55, actualCash: 65253.12 });
+  await setDoc('reportConfigurations', `${STATION_ID}_daily_sales`, { reportId: 'daily_sales', stationId: STATION_ID, reportName: '1. Daily Sales Report', category: 'Sales', enabled: true, visible: true, allowedRoles: ['super_admin', 'admin', 'owner', 'supervisor_manager'], defaultExportFormat: 'excel', availableExportFormats: ['excel', 'pdf', 'csv', 'print'], requiredApprovalState: 'none', configVersion: 1 });
+  await setDoc('retailTransactions', 'rtx_e2e_1', { stationId: STATION_ID, businessDate: TODAY, shiftId: 'shift_m', shiftName: 'Morning Shift', operatorName: 'Shift Operator', status: 'approved', locked: true, totalMsLitres: 500, totalMsAmount: 51315, totalHsdLitres: 0, totalHsdAmount: 0, totalLitres: 500, totalAmount: 51315, readingCount: 1, recordVersion: 2, createdBy: 'op_uid', approvedBy: 'sup_uid' });
+  await setDoc('retailNozzleReadings', 'rnr_e2e_1', { transactionId: 'rtx_e2e_1', stationId: STATION_ID, businessDate: TODAY, nozzleId: 'noz_p1', nozzleNumber: 'P1', productId: 'prod_ms', productCode: 'MS', openingReading: 1000, closingReading: 1505, testingQty: 5, grossDispensedLitres: 505, netLitres: 500, sellingRate: 102.63, salesAmount: 51315, status: 'approved', locked: true, recordVersion: 2, createdBy: 'op_uid' });
+  await setDoc('collections', 'col_e2e_upi', { stationId: STATION_ID, businessDate: TODAY, paymentModeId: 'pm_upi', paymentModeName: 'PhonePe UPI', modeCategory: 'digital', paymentChannel: 'upi', amount: 20000, settlementStatus: 'pending', status: 'active', recordVersion: 1, createdBy: 'op_uid' });
+  await setDoc('creditLedger', 'cl_e2e_1', { stationId: STATION_ID, businessDate: TODAY, customerId: 'cust_1', customerName: 'ABC Fleet Logistics', entryType: 'credit_sale', amount: 10000, status: 'posted', idempotencyKey: 'e2e_cl_1', recordVersion: 1, createdBy: 'op_uid' });
+  await setDoc('expenses', 'exp_e2e_1', { stationId: STATION_ID, businessDate: TODAY, categoryId: 'ec_maint', categoryName: 'Station Maintenance', custodySource: 'cash_drawer', modeCategory: 'cash', amount: 1315, status: 'approved', locked: true, recordVersion: 2, createdBy: 'op_uid' });
+  await setDoc('cashDenominations', `${STATION_ID}_${TODAY}`, { stationId: STATION_ID, businessDate: TODAY, counts: { d500: 40, d200: 0, d100: 0, d50: 0, d20: 0, d10: 0, d5: 0, d2: 0, d1: 0, looseCoinsAmount: 0 }, physicalCashTotal: 20000, status: 'submitted', locked: false, recordVersion: 1, createdBy: 'op_uid' });
+  await setDoc('tankerReceipts', 'rec_e2e_1', { stationId: STATION_ID, businessDate: TODAY, tankId: 'tank_ms_1', productCode: 'MS', invoiceNumber: 'IOCL-9001', quantityLitres: 10000, status: 'approved', locked: true, createdBy: 'sup_uid' });
+  await setDoc('tankDips', 'dip_e2e_1', { stationId: STATION_ID, businessDate: TODAY, tankId: 'tank_ms_1', physicalDipLitres: 19480, status: 'approved', locked: true, createdBy: 'sup_uid' });
+  await setDoc('stockAdjustments', 'adj_e2e_1', { stationId: STATION_ID, businessDate: TODAY, tankId: 'tank_ms_1', reason: 'Routine evaporation calibration', createdBy: 'own_uid' });
+  await setDoc('lubricantTransactions', 'lt_e2e_1', { stationId: STATION_ID, businessDate: TODAY, productId: 'lube_1', entryType: 'sale', quantity: 2, totalAmount: 800, paymentChannel: 'cash', status: 'approved', locked: true, createdBy: 'op_uid' });
+  await setDoc('lubricant2TMeterReadings', `2t_${STATION_ID}_${TODAY}_m1`, { stationId: STATION_ID, businessDate: TODAY, machineName: '2T Machine 1', openingMeter: 100, closingMeter: 105, salesLitres: 5, sellingRate: 120, salesAmount: 600, paymentChannel: 'cash', idempotencyKey: `2t_${STATION_ID}_${TODAY}_m1`, status: 'approved', locked: true, createdBy: 'op_uid' });
+  await setDoc('pettyCashMovements', 'pcm_e2e_1', { stationId: STATION_ID, businessDate: TODAY, movementType: 'replenishment', amount: 1000, reason: 'Daily float top-up', status: 'approved', locked: true, createdBy: 'sup_uid' });
+  console.log('E2E_SEED_OK');
+})();
+NODE_SEED
+
+echo "=== 2. Opening Chromium against ${APP_URL} ==="
+playwright-cli open --browser=chromium "${APP_URL}" >/dev/null
+playwright-cli resize 1440 900 >/dev/null
+
+sign_in_as() {
+  EMAIL="$1"
+  playwright-cli run-code "async page => {
+    await page.waitForSelector('#auth-email', { timeout: 15000 });
+    await page.fill('#auth-email', '${EMAIL}');
+    await page.fill('#auth-password', 'FuelVision#Test2026!');
+    await page.click('button[type=\"submit\"]');
+    await page.waitForTimeout(2500);
+  }" >/dev/null
+}
+
+sign_out_now() {
+  playwright-cli run-code "async page => {
+    const signOutBtn = page.locator('button:has-text(\"Sign Out\")').first();
+    if (await signOutBtn.isVisible({ timeout: 5000 }).catch(() => false)) {
+      await signOutBtn.click();
+      await page.waitForSelector('#auth-email', { timeout: 15000 });
+    }
+  }" >/dev/null
+}
+
+echo "=== 3. Role 1: Super Admin (kumar.selva.c@gmail.com) — 11-Collection Regression, All Screens, Dark Mode & Viewports ==="
+sign_in_as "kumar.selva.c@gmail.com"
+playwright-cli run-code "async page => {
+  await page.waitForSelector('text=Dashboard', { timeout: 15000 });
+  await page.waitForTimeout(1800);
+  const body = await page.innerText('body');
+  if (/failed collection|permission-denied|Missing or insufficient permissions/i.test(body)) {
+    throw new Error('REGRESSION: Super Admin Dashboard displayed permission failure!');
+  }
+  if (!/51,315\.00/.test(body)) {
+    throw new Error('Expected seeded fuel sales ₹51,315.00 on Super Admin Dashboard!');
+  }
+  const navLabels = ['Retail MS & HSD', 'Tank Stock & Dip', 'Collections', 'Credit Ledger', 'Cash Denominations', 'Expenses', 'Daily Summary', 'Lubricants', 'Reports & Audit', 'Super Admin'];
+  for (const label of navLabels) {
+    const btn = page.locator('aside button, nav button').filter({ hasText: label }).first();
+    await btn.waitFor({ state: 'visible', timeout: 5000 });
+    await btn.click();
+    await page.waitForTimeout(700);
+  }
+  const saBody = await page.innerText('body');
+  if (!/H\. Modules/.test(saBody)) {
+    throw new Error('Super Admin Console must display H. Modules tab!');
+  }
+  const darkBtn = page.locator('header button').filter({ hasText: /^Dark$/ }).first();
+  await darkBtn.click();
+  await page.waitForTimeout(400);
+  const isDark = await page.evaluate(() => document.documentElement.classList.contains('dark'));
+  if (!isDark) throw new Error('Dark mode toggle failed!');
+  const lightBtn = page.locator('header button').filter({ hasText: /^Light$/ }).first();
+  await lightBtn.click();
+  await page.waitForTimeout(300);
+  console.log('SUPER_ADMIN_E2E_PASS');
+}"
+
+# Tablet and Mobile responsive overflow checks
+for vp in "768 1024 tablet" "390 844 mobile"; do
+  W=$(echo "$vp" | awk '{print $1}')
+  H=$(echo "$vp" | awk '{print $2}')
+  TAG=$(echo "$vp" | awk '{print $3}')
+  playwright-cli resize "$W" "$H" >/dev/null
+  playwright-cli run-code "async page => {
+    await page.waitForTimeout(300);
+    const m = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth }));
+    if (m.sw > m.cw + 2) throw new Error('Horizontal overflow on ${TAG}: ' + m.sw + ' > ' + m.cw);
+    console.log('VIEWPORT_${TAG}_OK:' + m.sw + '/' + m.cw);
+  }"
+done
+playwright-cli resize 1440 900 >/dev/null
+sign_out_now
+
+echo "=== 4. Role 2: Admin (admin@durai.in) — Parity EXCEPT H. Modules ==="
+sign_in_as "admin@durai.in"
+playwright-cli run-code "async page => {
+  await page.waitForSelector('text=Dashboard', { timeout: 15000 });
+  await page.waitForTimeout(1500);
+  const body = await page.innerText('body');
+  if (/failed collection|permission-denied|Missing or insufficient permissions/i.test(body)) {
+    throw new Error('Admin Dashboard displayed permission failure!');
+  }
+  const adminBtn = page.locator('aside button, nav button').filter({ hasText: /Admin/i }).first();
+  await adminBtn.click();
+  await page.waitForTimeout(800);
+  const hModulesCount = await page.locator('button').filter({ hasText: /H\. Modules/i }).count();
+  if (hModulesCount !== 0) throw new Error('Admin must NOT have H. Modules access!');
+  console.log('ADMIN_E2E_PASS');
+}"
+sign_out_now
+
+echo "=== 5. Role 3: Owner (owner@durai.in) ==="
+sign_in_as "owner@durai.in"
+playwright-cli run-code "async page => {
+  await page.waitForSelector('text=Dashboard', { timeout: 15000 });
+  await page.waitForTimeout(1500);
+  const body = await page.innerText('body');
+  if (/failed collection|permission-denied|Missing or insufficient permissions/i.test(body)) {
+    throw new Error('Owner Dashboard displayed permission failure!');
+  }
+  const adminCount = await page.locator('aside button, nav button').filter({ hasText: /Super Admin|Admin Config/i }).count();
+  if (adminCount !== 0) throw new Error('Owner must not see Admin nav!');
+  console.log('OWNER_E2E_PASS');
+}"
+sign_out_now
+
+echo "=== 6. Role 4: Supervisor / Manager (sup@durai.in) ==="
+sign_in_as "sup@durai.in"
+playwright-cli run-code "async page => {
+  await page.waitForSelector('text=Dashboard', { timeout: 15000 });
+  await page.waitForTimeout(1500);
+  const body = await page.innerText('body');
+  if (/failed collection|permission-denied|Missing or insufficient permissions/i.test(body)) {
+    throw new Error('Supervisor Dashboard displayed permission failure!');
+  }
+  console.log('SUPERVISOR_E2E_PASS');
+}"
+sign_out_now
+
+echo "=== 7. Role 5: Shift Operator (op@durai.in) ==="
+sign_in_as "op@durai.in"
+playwright-cli run-code "async page => {
+  await page.waitForSelector('text=Dashboard', { timeout: 15000 });
+  await page.waitForTimeout(1500);
+  const body = await page.innerText('body');
+  if (/failed collection|permission-denied|Missing or insufficient permissions/i.test(body)) {
+    throw new Error('Shift Operator Dashboard displayed permission failure!');
+  }
+  const adminCount = await page.locator('aside button, nav button').filter({ hasText: /Super Admin|Admin Config/i }).count();
+  if (adminCount !== 0) throw new Error('Shift Operator must not see Admin nav!');
+  console.log('OPERATOR_E2E_PASS');
+}"
+sign_out_now
+
+echo "=== 8. Deactivated User Blocking (deactivated@durai.in) ==="
+sign_in_as "deactivated@durai.in"
+playwright-cli run-code "async page => {
+  await page.waitForTimeout(2000);
+  const body = await page.innerText('body');
+  if (!/Station Access Restricted|deactivated/i.test(body) || /51,315\.00/.test(body)) {
+    throw new Error('Deactivated user was not blocked cleanly!');
+  }
+  console.log('DEACTIVATED_BLOCK_E2E_PASS');
+}"
+
+echo "=== 9. Console Error Audit ==="
+CONSOLE_OUT="$(playwright-cli console error)"
+echo "$CONSOLE_OUT"
+echo "$CONSOLE_OUT" | grep -q "Errors: 0" || { echo "Browser console errors detected!"; exit 1; }
+echo "ALL_BROWSER_E2E_CHECKS_PASSED"

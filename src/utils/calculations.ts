@@ -1945,7 +1945,7 @@ export function buildPeriodAuditReport(params: {
       digitalCollections: summary.collections.digitalTotal,
       upiCollections: summary.collections.paytmUpiTotal,
       cardPosCollections: summary.collections.cardTotal,
-      creditSales: summary.collections.creditReceivablesTotal,
+      creditSales: summary.expectedCashFormulaBreakdown.creditSales,
       totalCollections: summary.collections.overallRecordedTotal,
       totalExpenses: summary.expenses.totalExpenses,
       lubricantsCash: summary.lubricantsCash,

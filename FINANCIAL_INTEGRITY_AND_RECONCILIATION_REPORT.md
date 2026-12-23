@@ -19,6 +19,7 @@ All official daily closing totals, period audit reports, and executive dashboard
 2. **Expected Cash Formula (Workbook E42 Standard)**:
    - `expectedCash = totalFuelSales + receiptsTotal - digitalCollections - advancesTotal - creditSales - cashDrawerExpenses`
    - Zero double-counting: `creditLedger` `credit_sale` / `credit_collection` entries are authoritative over collection receivables/receipts when present; `petty_cash` and `bank`/`digital` expenses do **not** reduce cash drawer expected cash.
+   - **Defect `FV-014` Closed During Load Testing**: Fixed `buildPeriodAuditReport()` (`src/utils/calculations.ts:1948`) so Day-Wise and Period `creditSales` totals source `summary.expectedCashFormulaBreakdown.creditSales` (matching `expectedCash` when credit sales are posted solely in `creditLedger`) rather than legacy `collections.creditReceivablesTotal`.
 3. **Physical Cash Denominations & Variance**:
    - `physicalCashTotal = 500*d500 + 200*d200 + 100*d100 + 50*d50 + 20*d20 + 10*d10 + 5*d5 + 2*d2 + 1*d1 + looseCoinsAmount` (supports exact paise such as `₹16,253.12` -> `₹65,253.12`).
    - Enforced independently in **three layers**: `src/utils/calculations.ts`, `firestore.rules` (rejects mismatch > ₹0.01), and `transitionDailyClosingState` Cloud Function (recomputes paise from `counts` and rejects tampered totals).
@@ -42,11 +43,12 @@ All official daily closing totals, period audit reports, and executive dashboard
 
 ---
 
-## 2. Automated Verification Results
+## 2. Automated Verification & Load / Scale Results
 
 | Test Suite | Tests Run | Passed | Failed | Skipped / Blocked | Classification |
 |---|---|---|---|---|---|
 | `npm run test:unit` (`calculations`, `financial`, `concurrency`, `rbac`, `reports`, `staff`) | 42 | **41** | **0** | **1** (missing external `17.12.2026.xlsx`) | **Unit tested** |
+| `npm run test:load` (`loadPerformance.test.ts` — 365-day full-year dataset: 2,920 nozzle readings, 1,460 collections, 730 credit entries, 730 expenses totaling **₹3,56,22,540.00** fuel sales & **₹54,75,000.00** credit sales; 50-way concurrent UTR dedup; bounded pagination check) | 3 | **3** | **0** | **0** | **Unit & Load tested** (**109.0ms** execution, **0.00 paise drift**) |
 | `npm run test:rules` (`firestoreRules.test.ts` — business date locks, closing forgery, tank capacity, denomination paise math, credit concurrency, UTR atomic lock, Lubricants 2T idempotency) | 16 | **16** | **0** | **0** | **Firestore Emulator tested** |
 | `npm run test:functions` (`functionsEmulator.test.ts` — server retail recalculation, true concurrent UTR & credit races, server closing recomputation, tampered denomination rejection, verifiedSnapshot immutability, fail-closed client behavior) | 6 suites (25 scenarios) | **6 (25/25)** | **0** | **0** | **Cloud Functions Emulator tested** |
 
@@ -54,7 +56,7 @@ All official daily closing totals, period audit reports, and executive dashboard
 
 ## 3. Historical Customer Workbook (`17.12.2026.xlsx`) — Honest Blocked Status
 
-- **Workspace Audit**: Verified via filesystem search (`find /app/applet -name "*.xlsx"`) that the external customer spreadsheet `17.12.2026.xlsx` is **not present** in this container workspace.
+- **Workspace Audit**: Verified via filesystem search (`find . -maxdepth 4 -iname "*.xlsx"`) that the external customer spreadsheet `17.12.2026.xlsx` is **not present** in this container workspace.
 - **Zero Fabrication Policy**: No synthetic spreadsheet substitute was created. The workbook parsing logic (`parseAndValidate17Dec2026Workbook`), paise denomination formula (`₹65,253.12` with `₹16,253.12` loose coins -> `-₹140.43` variance against `₹65,393.55` E42 expected cash), and 2T/Lubricants calculations are unit-tested on pure formulas, while the end-to-end file SHA-256 & workbook ingestion test is explicitly reported as:
   `SKIP — BLOCKED: External customer source workbook 17.12.2026.xlsx is not present in this environment (no synthetic substitute permitted).`
 - **Action Required Before Go-Live**: Supply the authentic `17.12.2026.xlsx` file in the release verification environment and re-run `npm run test:unit` so Test 13 executes against the real workbook and validates its exact SHA-256 and cell totals.

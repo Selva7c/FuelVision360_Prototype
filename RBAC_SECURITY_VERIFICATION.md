@@ -3,6 +3,7 @@
 **Station:** DURAI ENERGY FUELS  
 **Firebase Project:** `master-woodland-ww2pc`  
 **Named Firestore Database:** `ai-studio-bc8d5f10-7960-433e-938f-831ab68ff49c`  
+**Functions Region:** `us-central1`  
 **Audit Date:** 2026-12-23 (UTC)
 
 ---
@@ -20,7 +21,7 @@ FuelVision 360 enforces an exact 5-role model across **four independent layers**
 ### Enforcement Layers Audited
 - **Layer 1 (UI / Navigation & Controls)**: `src/utils/calculations.ts` (`hasPermission`, `canEditField`, `resolveEffectiveRole`) + `src/components/AppShell.tsx` + `src/screens/SuperAdminScreen.tsx`.
 - **Layer 2 (Firestore Security Rules)**: `/firestore.rules` (all 33 collections, explicit catch-all deny, single-pass `effectiveRole()` + `matchesStaffStation(sid)`).
-- **Layer 3 (Cloud Functions Server Authority)**: `/functions/src/index.ts` (`resolveVerifiedCaller`, `requireRoles`, `assertStationScope`, `assertNotSelfApproval`, `syncUserRoleClaims`, `assignStaffUserRole`, `updateStationModulesSuperAdminOnly`).
+- **Layer 3 (Cloud Functions Server Authority)**: `/functions/src/index.ts` (`resolveVerifiedCaller`, `requireRoles`, `assertStationScope`, `assertNotSelfApproval`, `syncUserRoleClaims`, `assignStaffUserRole`, `updateStationModulesSuperAdminOnly`, and all financial callables).
 - **Layer 4 (Firebase Auth Token & Custom Claims)**: Email verification required (`email_verified == true`), immediate `setCustomUserClaims` + `revokeRefreshTokens` on role change or deactivation.
 
 ---
@@ -31,18 +32,39 @@ FuelVision 360 enforces an exact 5-role model across **four independent layers**
 |---|---|---|---|
 | **Unauthenticated Denial** | Catch-all `allow read, write: if false;` + `isSignedIn()` on all 33 collections + `request.auth` check in all callables | `test:rules` Test 1 & 16; `test:functions` Scenario 1 (`unauthenticated`); Live REST API HTTP 403 on all 11 collections | **Firestore Emulator tested / Cloud Functions Emulator tested / Live Firebase verified (REST 403)** |
 | **Email Verification Enforcement** | `request.auth.token.email_verified == true` required in rules, callables, and `ensureUserProfile()` | `test:rules` Test 16; `test:functions` Scenario 2 (`permission-denied`) | **Firestore Emulator tested / Cloud Functions Emulator tested** |
-| **Account Deactivation & Token Revocation** | `active == true` checked on `/users/{uid}` even for bootstrap email; `assignStaffUserRole` & `syncUserRoleClaims` set `{ role: 'revoked', active: false }` and call `revokeRefreshTokens(uid)` | `test:rules` Test 13 & 16; `test:functions` Scenario 3 & 25 (verified Auth Emulator `customAttributes.role == 'revoked'` AND `validSince` strictly advanced); Browser E2E deactivated user saw "Station Access Restricted" | **Firestore Emulator tested / Cloud Functions Emulator tested / Browser end-to-end tested** |
+| **Account Deactivation & Token Revocation** | `active == true` checked on `/users/{uid}` even for bootstrap email; `assignStaffUserRole` & `syncUserRoleClaims` set `{ role: 'revoked', active: false }` and call `revokeRefreshTokens(uid)` | `test:rules` Test 13 & 16; `test:functions` Scenario 3 & 25 (`customAttributes.role == 'revoked'` AND `validSince` advanced); `npm run test:e2e` deactivated user saw "Station Access Restricted" | **Firestore Emulator tested / Cloud Functions Emulator tested / Browser end-to-end tested** |
 | **Privilege Escalation Prevention** | Admin cannot create/promote/demote/deactivate `super_admin` in `users` or `staff`, nor modify `roleModuleAccess.super_admin`; sole active Super Admin self-deactivation lockout blocked | `test:unit` (`rbac.test.ts`, `staff.test.ts`); `test:rules` Test 2 & 3; `test:functions` Scenario 5 & sole-SA lockout check | **Unit tested / Firestore Emulator tested / Cloud Functions Emulator tested** |
-| **Admin vs. Super Admin `H. Modules` Separation** | Rules compare `incoming().modules == existing().modules` for Admin; `updateStationModulesSuperAdminOnly` strictly allows `['super_admin']`; UI hides `H. Modules` tab from Admin | `test:rules` Test 2; `test:functions` Scenario 19; Browser E2E verified `ADMIN_H_MODULES_BUTTON_COUNT=0` for Admin and visible for Super Admin | **Firestore Emulator tested / Cloud Functions Emulator tested / Browser end-to-end tested** |
-| **Cross-Station Isolation** | `matchesStaffStation(sid)` in rules + `assertStationScope()` in callables + cross-station `tankId` (tankerReceipts) and `customerId` (creditLedger) guards | `test:rules` Test 9, 10, 13, 16; `test:functions` Scenario 6 & 15 | **Firestore Emulator tested / Cloud Functions Emulator tested** |
+| **Admin vs. Super Admin `H. Modules` Separation** | Rules compare `incoming().modules == existing().modules` for Admin; `updateStationModulesSuperAdminOnly` strictly allows `['super_admin']`; UI hides `H. Modules` tab from Admin | `test:rules` Test 2; `test:functions` Scenario 19; `npm run test:e2e` verified `H. Modules` count = 0 for Admin and visible for Super Admin | **Firestore Emulator tested / Cloud Functions Emulator tested / Browser end-to-end tested** |
+| **Cross-Station Isolation** | `matchesStaffStation(sid)` in rules + `assertStationScope()` in callables + cross-station `tankId` (`tankerReceipts`) and `customerId` (`creditLedger`) guards | `test:rules` Test 9, 10, 13, 16; `test:functions` Scenario 6 & 15 | **Firestore Emulator tested / Cloud Functions Emulator tested** |
 | **Separation of Duties (SoD)** | Creator cannot approve own retail shift, 2T reading, petty cash movement, or close/verify own daily closing; Super Admin override requires explicit flag + reason ≥ 10 chars | `test:unit` (`rbac.test.ts`); `test:rules` Test 4 & 14; `test:functions` Scenario 8 & 17 | **Unit tested / Firestore Emulator tested / Cloud Functions Emulator tested** |
 | **Audit Log Integrity** | Append-only (`allow update, delete: if false`); client writes restricted to whitelisted non-financial `client_telemetry` events matching `actorUid == request.auth.uid`; all financial/role audits written by Cloud Functions with `auditSource: 'server_function'` | `test:rules` Test 11; `test:functions` Scenario 20 | **Firestore Emulator tested / Cloud Functions Emulator tested** |
+| **Repository Secret & Credential Scan** | Automated script `/scripts/secret-scan.mjs` scans all tracked source/config files for service-account private keys, Gemini/OAuth secrets, JWTs, GitHub PATs, and hardcoded production credentials (explicitly allowing standard public Firebase web config) | `npm run security:scan`: **0 secret leaks across 67 scanned repository files** | **CI Gate 12 verified locally** |
 | **XSS / Client Storage Hygiene** | Static grep verified **0 occurrences** of `dangerouslySetInnerHTML`, `innerHTML`, or `eval` across `src/`; `localStorage` stores ONLY UI theme/sidebar preferences and local diagnostic error log buffer (never roles or permissions) | Static codebase inspection | **Implemented / Static audit verified** |
 | **Rules Static Lint** | `@firebase/eslint-plugin-security-rules` | `npm run lint:rules`: **0 errors, 0 warnings** | **Lint verified** |
 
 ---
 
-## 3. Dependency Vulnerability Audit
+## 3. Deterministic Dependency Installation & Vulnerability Audit
 
-- **Root `package.json`**: `npm audit --omit=dev` returned `ENOLOCK` because the workspace uses `bun.lock` without a root `package-lock.json`. Generating and committing `package-lock.json` is recommended before enabling `npm ci` in GitHub Actions.
-- **Cloud Functions (`functions/package.json`)**: `npm --prefix functions audit --omit=dev` reported **0 critical, 0 high, 8 moderate** transitive advisories (`uuid <11.1.1` GHSA-w5hq-g745-h8pq via `firebase-admin@^13.0.0` -> `@google-cloud/firestore`/`gaxios`). Remediation requires upgrading `firebase-admin` to v14 (breaking change) in a dedicated post-validation maintenance PR.
+Both root and Cloud Functions lockfiles were verified in an isolated clean directory:
+- **Clean Root Install (`npm ci`)**: **PASS** (435 packages installed cleanly from `/package-lock.json`).
+- **Clean Functions Install (`npm --prefix functions ci`)**: **PASS** (255 packages installed cleanly from `/functions/package-lock.json`).
+- **Resolved `esbuild` Advisory**: Updated `esbuild` from `^0.25.0` -> `^0.28.1` in `package.json`, resolving both the `vite@8.4.5` peer conflict (`ERESOLVE`) and low advisory `GHSA-g7r4-m6w7-qqqr`.
+
+### Exact `npm audit --omit=dev` Findings (Transparent Disclosure)
+1. **Root (`package-lock.json`)**: **0 critical, 1 high, 0 moderate, 0 low**
+   - **`xlsx@0.18.5`** (`GHSA-4r6h-8v6p-xvw6` Prototype Pollution & `GHSA-5pgg-2g8v-p4x9` ReDoS — *No fix available on public npm registry*; SheetJS distributes patched builds off-npm).
+   - **Compensating Security Control**: Excel workbook ingestion is strictly restricted to authenticated `admin` and `super_admin` station personnel (never unauthenticated or public untrusted file uploads). Recommended follow-up: migrate Excel import/export to `exceljs` or the official SheetJS signed tarball before general release.
+2. **Cloud Functions (`functions/package-lock.json`)**: **0 critical, 0 high, 9 moderate, 0 low**
+   - **`uuid <11.1.1`** (`GHSA-w5hq-g745-h8pq` transitive inside `firebase-admin@^13.0.0` -> `@google-cloud/firestore` / `gaxios` / `google-gax`).
+   - **Remediation Path**: Requires breaking upgrade to `firebase-admin@14.7.0` in a dedicated maintenance PR with full emulator regression.
+
+---
+
+## 4. Operational Security, Monitoring, Alerting & Quota Controls (Pre-Production Checklist)
+
+The following GCP/Firebase operational controls are documented in `/PRODUCTION_DEPLOYMENT_AND_ROLLBACK_GUIDE.md` and must be enabled by the GCP project owner on `master-woodland-ww2pc` before production traffic:
+- **Firebase App Check (reCAPTCHA Enterprise)**: Register the production web app in Firebase Console → App Check and enable enforcement on Firestore and callable Cloud Functions after smoke verification to throttle automated/abusive traffic.
+- **Cloud Functions Concurrency & Rate Limits**: Set `maxInstances` caps on all 7 Gen-2 callables/triggers (e.g., `maxInstances: 10`) and configure GCP Billing Budget alerts (50%, 80%, 100%) to prevent runaway quota exhaustion.
+- **Cloud Monitoring & Error Alerting**: Configure alerting policies on Cloud Functions `execution_count` (status != `ok`), `PERMISSION_DENIED` spikes in Cloud Audit Logs, and Firestore read/write quota thresholds (>70% daily tier).
+- **Bounded Client Queries**: Verified via `npm run test:load` Test 3 that `src/services/firestoreService.ts` bounds collection reads with explicit `limit(...)` and `orderBy(documentId())` pagination rather than unbounded collection scans.

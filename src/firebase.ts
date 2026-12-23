@@ -35,15 +35,20 @@ const resolvedConfig: ResolvedFirebaseConfig = {
   firestoreDatabaseId: viteEnv.VITE_FIREBASE_DATABASE_ID || appletConfig.firestoreDatabaseId || '',
 };
 
+const configuredDatabaseId = (resolvedConfig.firestoreDatabaseId || '').trim();
+
 export const isFirebaseConfigured = Boolean(
   resolvedConfig.apiKey &&
   resolvedConfig.projectId &&
   resolvedConfig.appId &&
-  resolvedConfig.projectId !== 'remixed-project-id'
+  resolvedConfig.projectId !== 'remixed-project-id' &&
+  configuredDatabaseId.length > 0 &&
+  configuredDatabaseId !== '(default)'
 );
 
 export const firebaseProjectId = resolvedConfig.projectId;
-export const firestoreDatabaseId = resolvedConfig.firestoreDatabaseId || '(default)';
+export const firestoreDatabaseId = configuredDatabaseId;
+export const firebaseFunctionsRegion = (viteEnv.VITE_FIREBASE_FUNCTIONS_REGION || 'us-central1').trim();
 
 function shouldUseLocalEmulators(): boolean {
   if (typeof window === 'undefined') return false;
@@ -79,11 +84,10 @@ if (isFirebaseConfigured) {
     messagingSenderId: resolvedConfig.messagingSenderId,
     appId: resolvedConfig.appId,
   });
-  dbInstance = resolvedConfig.firestoreDatabaseId
-    ? getFirestore(app, resolvedConfig.firestoreDatabaseId)
-    : getFirestore(app);
+  // Strict named-database binding — never fall back silently to (default)
+  dbInstance = getFirestore(app, configuredDatabaseId);
   authInstance = getAuth(app);
-  functionsInstance = getFunctions(app);
+  functionsInstance = getFunctions(app, firebaseFunctionsRegion);
 
   if (usingFirebaseEmulators) {
     connectAuthEmulator(authInstance, 'http://127.0.0.1:9099', { disableWarnings: true });

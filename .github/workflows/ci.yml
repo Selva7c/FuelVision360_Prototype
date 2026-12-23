@@ -1,4 +1,4 @@
-name: FuelVision 360 CI Verification
+name: FuelVision 360 Release Gate CI
 
 on:
   push:
@@ -14,10 +14,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify:
-    name: Typecheck, Rules Lint, Build, Unit & Firebase Emulator Suites
+  release-gate:
+    name: Full 12-Gate Verification (Lockfiles, Lint, Build, Unit, Load, Emulators, Browser E2E, Audit & Secrets)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -28,6 +28,9 @@ jobs:
         with:
           node-version: '22'
           cache: 'npm'
+          cache-dependency-path: |
+            package-lock.json
+            functions/package-lock.json
 
       - name: Setup Java 21 (Temurin) for Firebase Emulators
         uses: actions/setup-java@v4
@@ -35,32 +38,69 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Install root dependencies
+      # Gate 1: Reproducible root dependency install
+      - name: Gate 1 — Root npm ci
         run: npm ci
 
-      - name: Install Cloud Functions dependencies
+      # Gate 2: Reproducible Cloud Functions dependency install
+      - name: Gate 2 — Functions npm ci
         run: npm --prefix functions ci
 
-      - name: Install Firebase CLI
-        run: npm install -g firebase-tools
-
-      - name: TypeScript typecheck (frontend & tests)
+      # Gate 3: TypeScript typecheck
+      - name: Gate 3 — TypeScript static check
         run: npm run lint
 
-      - name: Firestore Security Rules ESLint audit
+      # Gate 4: Firestore Security Rules ESLint
+      - name: Gate 4 — Firestore rules lint
         run: npm run lint:rules
 
-      - name: Build frontend production bundle
+      # Gate 5: Frontend production build
+      - name: Gate 5 — Frontend production build
         run: npm run build
 
-      - name: Build Cloud Functions (TypeScript)
+      # Gate 6: Cloud Functions production build
+      - name: Gate 6 — Cloud Functions production build
         run: npm run build:functions
 
-      - name: Run unit & financial calculation tests
-        run: npm run test:unit
+      # Gate 7: Unit, Financial & Load/Scale tests
+      - name: Gate 7 — Unit, financial & load tests
+        run: |
+          npm run test:unit
+          npm run test:load
 
-      - name: Run Firestore Security Rules Emulator suite
+      - name: Install Firebase CLI & Playwright CLI (Chromium)
+        run: |
+          npm install -g firebase-tools @playwright/cli
+          npx playwright install --with-deps chromium
+
+      # Gate 8: Firestore Security Rules Emulator suite
+      - name: Gate 8 — Firestore security rules emulator tests
         run: npm run test:rules
 
-      - name: Run Cloud Functions + Auth + Named Firestore DB Emulator integration suite
+      # Gate 9: Actual Cloud Functions + Auth + Named Firestore DB Emulator suite
+      - name: Gate 9 — Cloud Functions emulator integration tests (25 scenarios)
         run: npm run test:functions
+
+      # Gate 10: Automated Browser End-to-End tests against emulator-backed app
+      - name: Gate 10 — Browser end-to-end tests (all 5 roles + 11-collection regression)
+        run: |
+          npx vite preview --port 3000 --host 127.0.0.1 &
+          PREVIEW_PID=$!
+          trap 'kill "$PREVIEW_PID" 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3000 >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          E2E_APP_URL="http://127.0.0.1:3000/?emulators=1" npm run test:e2e
+
+      # Gate 11: Dependency vulnerability audit (fail on critical; report all moderate/high transparently)
+      - name: Gate 11 — Dependency vulnerability audit
+        run: |
+          npm audit --omit=dev --audit-level=critical
+          npm --prefix functions audit --omit=dev --audit-level=high
+          npm audit --omit=dev || true
+          npm --prefix functions audit --omit=dev || true
+
+      # Gate 12: Repository secret & credential boundary scan
+      - name: Gate 12 — Repository secret scan
+        run: npm run security:scan

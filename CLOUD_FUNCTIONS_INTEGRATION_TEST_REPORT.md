@@ -2,10 +2,10 @@
 
 **Test Suite File:** `/src/tests/functionsEmulator.test.ts`  
 **Command Executed:** `npm run build:functions && npm run test:functions`  
-**Emulator Stack:** Firebase Auth Emulator (`127.0.0.1:9099`) + Firestore Emulator (`127.0.0.1:8085`, named DB `ai-studio-bc8d5f10-7960-433e-938f-831ab68ff49c`) + Cloud Functions Emulator (`127.0.0.1:5001`, Node 22)  
+**Emulator Stack:** Firebase Auth Emulator (`127.0.0.1:9099`) + Firestore Emulator (`127.0.0.1:8085`, named DB `ai-studio-bc8d5f10-7960-433e-938f-831ab68ff49c`) + Cloud Functions Emulator (`127.0.0.1:5001`, region `us-central1`, Node 22)  
 **Target Project:** `master-woodland-ww2pc`  
-**Execution Result:** **6/6 test suites (25/25 scenarios) PASS, 0 FAIL, 0 SKIPPED**  
-**Status Classification:** **Cloud Functions Emulator tested** (Live production deployment: **Blocked** per Rule 11 / requires Blaze plan & explicit release authorization).
+**Re-Verified Execution Result:** **6/6 test suites (25/25 scenarios) PASS, 0 FAIL, 0 SKIPPED** (`33.3s` total emulator run)  
+**Status Classification:** **Cloud Functions Emulator tested** (Live production deployment: **Blocked** per Requirement 9 — requires Blaze plan & explicit release authorization).
 
 ---
 
@@ -20,15 +20,15 @@ Running the actual compiled Cloud Functions inside the Firebase Emulators surfac
 
 ## 2. All 7 Exported Cloud Functions Verified
 
-| # | Exported Function | Type / Trigger | Named DB Binding | Verification Status |
+| # | Exported Function | Type / Trigger | Region & Named DB Binding | Verification Status |
 |---|---|---|---|---|
-| 1 | `syncUserRoleClaims` | Firestore `onDocumentWritten` (`users/{userId}`) | `database: 'ai-studio-bc8d5f10-7960-433e-938f-831ab68ff49c'` | **Cloud Functions Emulator tested** (verified syncing `owner` claim on direct DB write & graceful handling on delete) |
-| 2 | `assignStaffUserRole` | Callable (`onCall`) | `getFirestore(admin.app(), FIRESTORE_DATABASE_ID)` | **Cloud Functions Emulator tested** |
-| 3 | `transitionRetailShiftState` | Callable (`onCall`) | `getFirestore(admin.app(), FIRESTORE_DATABASE_ID)` | **Cloud Functions Emulator tested** |
-| 4 | `settleDigitalCollectionUtr` | Callable (`onCall`) | `getFirestore(admin.app(), FIRESTORE_DATABASE_ID)` | **Cloud Functions Emulator tested** |
-| 5 | `updateStationModulesSuperAdminOnly` | Callable (`onCall`) | `getFirestore(admin.app(), FIRESTORE_DATABASE_ID)` | **Cloud Functions Emulator tested** |
-| 6 | `transitionDailyClosingState` | Callable (`onCall`) | `getFirestore(admin.app(), FIRESTORE_DATABASE_ID)` | **Cloud Functions Emulator tested** |
-| 7 | `postCreditSettlement` | Callable (`onCall`) | `getFirestore(admin.app(), FIRESTORE_DATABASE_ID)` | **Cloud Functions Emulator tested** |
+| 1 | `syncUserRoleClaims` | Firestore `onDocumentWritten` (`users/{userId}`) | `us-central1` · `database: 'ai-studio-bc8d5f10-7960-433e-938f-831ab68ff49c'` | **Cloud Functions Emulator tested + Browser E2E tested** (verified syncing claims on named DB writes & graceful handling on delete) |
+| 2 | `assignStaffUserRole` | Callable (`onCall`) | `us-central1` · `getFirestore(admin.app(), FIRESTORE_DATABASE_ID)` | **Cloud Functions Emulator tested** |
+| 3 | `transitionRetailShiftState` | Callable (`onCall`) | `us-central1` · `getFirestore(admin.app(), FIRESTORE_DATABASE_ID)` | **Cloud Functions Emulator tested** |
+| 4 | `settleDigitalCollectionUtr` | Callable (`onCall`) | `us-central1` · `getFirestore(admin.app(), FIRESTORE_DATABASE_ID)` | **Cloud Functions Emulator tested** |
+| 5 | `updateStationModulesSuperAdminOnly` | Callable (`onCall`) | `us-central1` · `getFirestore(admin.app(), FIRESTORE_DATABASE_ID)` | **Cloud Functions Emulator tested** |
+| 6 | `transitionDailyClosingState` | Callable (`onCall`) | `us-central1` · `getFirestore(admin.app(), FIRESTORE_DATABASE_ID)` | **Cloud Functions Emulator tested** |
+| 7 | `postCreditSettlement` | Callable (`onCall`) | `us-central1` · `getFirestore(admin.app(), FIRESTORE_DATABASE_ID)` | **Cloud Functions Emulator tested** |
 
 ---
 

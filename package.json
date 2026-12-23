@@ -12,8 +12,11 @@
     "lint:rules": "eslint firestore.rules",
     "build:functions": "npm --prefix functions run build",
     "test:unit": "tsx --test src/utils/calculations.test.ts src/tests/rbac.test.ts src/tests/staff.test.ts src/tests/reports.test.ts src/tests/financial.test.ts src/tests/concurrency.test.ts",
+    "test:load": "tsx --test src/tests/loadPerformance.test.ts",
     "test:rules": "firebase emulators:exec --only firestore --project master-woodland-ww2pc \"npx tsx --test src/tests/firestoreRules.test.ts\"",
-    "test:functions": "npm run build:functions && firebase emulators:exec --only auth,firestore,functions --project master-woodland-ww2pc \"npx tsx --test src/tests/functionsEmulator.test.ts\""
+    "test:functions": "npm run build:functions && firebase emulators:exec --only auth,firestore,functions --project master-woodland-ww2pc \"npx tsx --test src/tests/functionsEmulator.test.ts\"",
+    "test:e2e": "firebase emulators:exec --only auth,firestore,functions --project master-woodland-ww2pc \"sh scripts/e2e-browser.sh\"",
+    "security:scan": "node scripts/secret-scan.mjs"
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
@@ -40,7 +43,7 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
-    "esbuild": "^0.25.0",
+    "esbuild": "^0.28.1",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2"
