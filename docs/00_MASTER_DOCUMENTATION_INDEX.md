@@ -14,6 +14,7 @@
 3. Read [Business & Operational Workflows](./01_BUSINESS_AND_OPERATIONAL_WORKFLOWS.md) to understand the petrol-pump processes.
 4. Read [Technology Guide for Beginners](./02_TECHNOLOGY_GUIDE_FOR_BEGINNERS.md) to understand React, Firebase, Firestore, Cloud Functions, security and CI.
 5. Read [Production, Testing, Excel and Migration Handbook](./03_PRODUCTION_TESTING_EXCEL_MIGRATION_HANDBOOK.md) before any real-station rollout.
+- `04_PRODUCTION_READINESS_AUDIT.md` — evidence-based audit findings, blockers and remediation sequence.
 
 ## Documentation map
 
