@@ -123,7 +123,35 @@ Required action:
 - Re-run all 12 gates and inspect the actual results.
 - Record the new commit SHA and run URL.
 
-## 6. Security checklist
+## 6. CI gates — what each checkpoint means
+
+A **gate** is a named pass/fail checkpoint in the build/test/release workflow. A required gate should block release if it fails. A gate may run many individual test cases.
+
+FuelVision currently configures 12 gates:
+1. Root `npm ci`: reproducible frontend dependency install.
+2. Functions `npm ci`: reproducible backend dependency install.
+3. TypeScript check: catches type errors.
+4. Firestore Rules lint: checks rules-file lint issues; not behavioral proof.
+5. Frontend build: creates the production web bundle.
+6. Functions build: compiles server-side functions.
+7. Unit, financial, OOXML and load tests: checks business logic, workbook parsing and synthetic load.
+8. Firestore Rules emulator: checks database allow/deny decisions.
+9. Functions emulator integration: checks Auth, callable Functions and named Firestore database behavior together.
+10. Browser E2E: exercises actual user journeys in a browser.
+11. Dependency audit: checks known package vulnerabilities.
+12. Secret scan: scans repository files for likely credentials.
+
+**PASS** means the configured check completed. **FAIL** means it ran and failed. **SKIP** means it did not run; it is not a pass. **BLOCKED** means required evidence or input was unavailable. Record partial outcomes as PASS WITH EXCEPTION.
+
+There is no universal gate count for every project. Identify project risks first, group related checks, ensure every material risk has an effective check, and make critical financial/security/data-loss checks release-blocking. Add gates when new risks appear, such as payments, Excel import, multi-tenancy or external integrations. Gate count is not a quality score.
+
+### Owner-supplied local results (23 December 2026)
+
+The owner reports Gates 1–6 passed; Gate 7 had 45 unit tests and 3/3 load tests pass but one workbook test was skipped/blocked because `17.12.2026.xlsx` was missing; Gate 8 passed 16/16; Gate 9 passed 25/25; Gate 10 passed locally; Gate 11 had no critical/high findings but nine moderate transitive UUID findings in Functions; Gate 12 found no likely secrets in 69 scanned files. These results have not been independently reproduced in this review. Gate 7 is PASS WITH EXCEPTION until the workbook test is run with an approved/sanitized fixture.
+
+The checked-in GitHub workflow still uses `npx playwright install --with-deps chromium`, while the previous hosted failure reported that Playwright CLI expected `chrome-for-testing`. A local browser pass does not prove hosted CI setup. Fix the install step without weakening tests, then verify a new hosted run where all 12 gates execute.
+
+## 7. Security checklist
 
 ### Identity and access
 - Require verified identity.
