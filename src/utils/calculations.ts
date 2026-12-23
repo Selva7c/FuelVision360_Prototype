@@ -393,6 +393,9 @@ export interface TankStockCalculationResult {
   stockVarianceLitres: number | null; // physicalDipLitres - closingBookStock
   abnormalVariance: boolean;
   capacityExceeded: boolean;
+  /** Nozzle IDs/numbers lacking explicit tank mapping (never equal-split across multiple tanks) */
+  unmappedNozzleIds: string[];
+  mappingError: string | null;
 }
 
 function getTankReductionLitres(reading: RetailNozzleReading): number {
@@ -408,9 +411,11 @@ function getTankReductionLitres(reading: RetailNozzleReading): number {
 }
 
 /**
- * Authoritative Stock Formula (Corrections 4, 13 & 14):
+ * Authoritative Stock Formula (Corrections 4, 7, 13 & 14):
  * - Opening Book Stock carries forward strictly from APPROVED prior receipts, APPROVED prior dispensed fuel,
  *   and APPROVED prior stock adjustments. Draft/submitted entries NEVER alter official book stock.
+ * - Tank consumption uses explicit tank-to-nozzle mapping (`reading.tankId` or `nozzle.tankId`).
+ *   NEVER splits consumption equally across multiple tanks of the same product; flags `mappingError` if ambiguous.
  * - Tank stock reduces by actual physical fuel dispensed (grossDispensedLitres, including testing),
  *   unless reading.testingReturnedToTank === true is explicitly documented.
  * - Tank capacity is read from station-configured tank.capacityLitres (never hardcoded to 20,000 L).
@@ -423,6 +428,9 @@ export function calculateTankBookAndVariance(params: {
   readings: RetailNozzleReading[];
   stockAdjustments: StockAdjustment[];
   tankDips: TankDip[];
+  nozzles?: import('../types/models').Nozzle[];
+  allProductTanks?: FuelTank[];
+  /** @deprecated Do NOT equal-split across tanks; pass `nozzles` and `allProductTanks` for explicit mapping */
   totalTanksForProduct?: number;
 }): TankStockCalculationResult {
   const { tank, businessDate } = params;
@@ -437,27 +445,71 @@ export function calculateTankBookAndVariance(params: {
   const receiptsOnDate = receiptsUpToDate.filter((r) => r.businessDate === businessDate);
   const priorReceipts = receiptsUpToDate.filter((r) => r.businessDate < businessDate);
 
-  // ONLY APPROVED readings reduce official book stock (split across tanks of same product only if multiple tanks exist)
-  const productCount = Math.max(1, params.totalTanksForProduct ?? 1);
-  const allProductReadingsUpToDate = params.readings.filter(
+  // Explicit Tank-to-Nozzle Mapping (Defect 7: NEVER invent an equal split across multiple tanks)
+  const nozzleTankMap = new Map<string, string>();
+  for (const n of params.nozzles || []) {
+    if (n.tankId && n.tankId.trim()) {
+      nozzleTankMap.set(n.id, n.tankId.trim());
+    }
+  }
+  const sameProductTankCount = params.allProductTanks
+    ? params.allProductTanks.filter((t) => t.productCode === tank.productCode && t.active !== false).length
+    : Math.max(1, params.totalTanksForProduct ?? 1);
+
+  const productReadingsUpToDate = params.readings.filter(
     (r) => r.productCode === tank.productCode && r.businessDate <= businessDate
   );
-  const approvedReadingsUpToDate = allProductReadingsUpToDate.filter(
+
+  const unmappedSet = new Set<string>();
+  const mappedReadingsForTank: RetailNozzleReading[] = [];
+
+  for (const r of productReadingsUpToDate) {
+    const resolvedTankId = (r.tankId && r.tankId.trim()) || nozzleTankMap.get(r.nozzleId) || '';
+    if (resolvedTankId) {
+      if (resolvedTankId === tank.id) {
+        mappedReadingsForTank.push(r);
+      }
+    } else if (sameProductTankCount === 1) {
+      // Unambiguous single-tank station for this product: safe backward compatibility with legacy readings
+      mappedReadingsForTank.push(r);
+    } else {
+      // Multiple tanks share this product and nozzle has no tankId -> DO NOT equal-split; flag explicit mapping error!
+      unmappedSet.add(r.nozzleNumber || r.nozzleId);
+    }
+  }
+
+  // Also detect any active nozzles of this product missing tankId when multiple tanks exist
+  if (sameProductTankCount > 1 && params.nozzles) {
+    for (const n of params.nozzles) {
+      if (n.productCode === tank.productCode && n.active !== false && !n.tankId?.trim()) {
+        unmappedSet.add(n.nozzleNumber || n.id);
+      }
+    }
+  }
+
+  const unmappedNozzleIds = Array.from(unmappedSet);
+  const mappingError =
+    unmappedNozzleIds.length > 0
+      ? `Ambiguous tank-to-nozzle mapping for ${tank.productCode}: configure Tank ID on nozzle(s) ${unmappedNozzleIds.join(', ')}. Equal-split allocation is prohibited.`
+      : null;
+
+  // ONLY APPROVED readings reduce official book stock
+  const approvedReadingsUpToDate = mappedReadingsForTank.filter(
     (r) => r.status === 'approved' || r.locked === true
   );
-  const unapprovedDayReadings = allProductReadingsUpToDate.filter(
+  const unapprovedDayReadings = mappedReadingsForTank.filter(
     (r) => r.businessDate === businessDate && r.status !== 'approved' && r.locked !== true
   );
 
   const priorDispensedLitres = roundTo(
     approvedReadingsUpToDate
       .filter((r) => r.businessDate < businessDate)
-      .reduce((acc, r) => acc + getTankReductionLitres(r), 0) / productCount,
+      .reduce((acc, r) => acc + getTankReductionLitres(r), 0),
     3
   );
   const dayApprovedReadings = approvedReadingsUpToDate.filter((r) => r.businessDate === businessDate);
   const dayDispensedLitres = roundTo(
-    dayApprovedReadings.reduce((acc, r) => acc + getTankReductionLitres(r), 0) / productCount,
+    dayApprovedReadings.reduce((acc, r) => acc + getTankReductionLitres(r), 0),
     3
   );
   const approvedGrossDispensedLitres = roundTo(
@@ -468,19 +520,19 @@ export function calculateTankBookAndVariance(params: {
           ? r.grossDispensedLitres
           : roundTo((r.netLitres || 0) + (r.testingQty || 0), 3)),
       0
-    ) / productCount,
+    ),
     3
   );
   const approvedTestingLitres = roundTo(
-    dayApprovedReadings.reduce((acc, r) => acc + (Number.isFinite(r.testingQty) ? r.testingQty : 0), 0) / productCount,
+    dayApprovedReadings.reduce((acc, r) => acc + (Number.isFinite(r.testingQty) ? r.testingQty : 0), 0),
     3
   );
   const approvedNetSalesLitres = roundTo(
-    dayApprovedReadings.reduce((acc, r) => acc + (Number.isFinite(r.netLitres) ? r.netLitres : 0), 0) / productCount,
+    dayApprovedReadings.reduce((acc, r) => acc + (Number.isFinite(r.netLitres) ? r.netLitres : 0), 0),
     3
   );
   const draftSalesExcludedLitres = roundTo(
-    unapprovedDayReadings.reduce((acc, r) => acc + getTankReductionLitres(r), 0) / productCount,
+    unapprovedDayReadings.reduce((acc, r) => acc + getTankReductionLitres(r), 0),
     3
   );
 
@@ -550,6 +602,8 @@ export function calculateTankBookAndVariance(params: {
     stockVarianceLitres,
     abnormalVariance,
     capacityExceeded,
+    unmappedNozzleIds,
+    mappingError,
   };
 }
 
@@ -833,7 +887,9 @@ export function calculateCustomerBalancesFromLedger(
   }
 
   for (const entry of filteredEntries) {
-    if (entry.status === 'reversed') continue;
+    // STRICT STATUS CHECK (Defect 9): Only explicitly 'posted' ledger entries affect balances.
+    // Reversed, draft, or arbitrary invalid status strings are strictly ignored.
+    if (entry.status !== 'posted') continue;
     const summary = map.get(entry.customerId) ?? {
       customerId: entry.customerId,
       displayName: entry.customerName,
@@ -846,16 +902,16 @@ export function calculateCustomerBalancesFromLedger(
       entryCount: 0,
     };
 
-    const amt = Number.isFinite(entry.amount) ? roundTo(entry.amount, 2) : 0;
+    const amtPaise = toPaise(Number.isFinite(entry.amount) ? entry.amount : 0);
     if (entry.entryType === 'credit_sale') {
-      summary.totalCreditSales = roundTo(summary.totalCreditSales + amt, 2);
-      summary.outstandingBalance = roundTo(summary.outstandingBalance + amt, 2);
+      summary.totalCreditSales = fromPaise(toPaise(summary.totalCreditSales) + amtPaise);
+      summary.outstandingBalance = fromPaise(toPaise(summary.outstandingBalance) + amtPaise);
     } else if (entry.entryType === 'credit_collection') {
-      summary.totalCreditCollections = roundTo(summary.totalCreditCollections + amt, 2);
-      summary.outstandingBalance = roundTo(summary.outstandingBalance - amt, 2);
+      summary.totalCreditCollections = fromPaise(toPaise(summary.totalCreditCollections) + amtPaise);
+      summary.outstandingBalance = fromPaise(toPaise(summary.outstandingBalance) - amtPaise);
     } else if (entry.entryType === 'adjustment') {
-      summary.totalAdjustments = roundTo(summary.totalAdjustments + amt, 2);
-      summary.outstandingBalance = roundTo(summary.outstandingBalance + amt, 2);
+      summary.totalAdjustments = fromPaise(toPaise(summary.totalAdjustments) + amtPaise);
+      summary.outstandingBalance = fromPaise(toPaise(summary.outstandingBalance) + amtPaise);
     }
     summary.entryCount += 1;
     if (!summary.lastActivityDate || entry.businessDate > summary.lastActivityDate) {
@@ -964,10 +1020,28 @@ export interface ExpensesBreakdown {
   digitalExpenses: number;
   creditExpenses: number;
   reversedCount: number;
+  /** Unapproved (draft/submitted/pending) expenses strictly excluded from official totals */
+  unapprovedCount: number;
+  provisionalTotalExpenses: number;
+  provisionalCashExpenses: number;
+  provisionalAdvancesTotal: number;
   byCategory: Array<{ categoryName: string; amount: number; count: number }>;
 }
 
-export function aggregateExpenses(expenses: ExpenseEntry[]): ExpensesBreakdown {
+export function isApprovedFinancialExpense(e: Pick<ExpenseEntry, 'status' | 'locked'>): boolean {
+  if (e.status === 'reversed' || e.status === 'cancelled') return false;
+  return e.status === 'approved' || e.status === 'locked' || e.locked === true;
+}
+
+export function isApprovedFinancialReading(r: Pick<RetailNozzleReading, 'status' | 'locked'>): boolean {
+  return r.status === 'approved' || r.locked === true;
+}
+
+export function aggregateExpenses(
+  expenses: ExpenseEntry[],
+  opts?: { includeUnapproved?: boolean }
+): ExpensesBreakdown {
+  const includeUnapproved = opts?.includeUnapproved === true;
   let totalExpensesPaise = 0;
   let cashExpensesPaise = 0;
   let advancesPaise = 0;
@@ -976,6 +1050,10 @@ export function aggregateExpenses(expenses: ExpenseEntry[]): ExpensesBreakdown {
   let digitalExpensesPaise = 0;
   let creditExpensesPaise = 0;
   let reversedCount = 0;
+  let unapprovedCount = 0;
+  let provisionalTotalExpensesPaise = 0;
+  let provisionalCashExpensesPaise = 0;
+  let provisionalAdvancesPaise = 0;
   const catMap = new Map<string, { categoryName: string; amountPaise: number; count: number }>();
 
   for (const e of expenses) {
@@ -990,6 +1068,22 @@ export function aggregateExpenses(expenses: ExpenseEntry[]): ExpensesBreakdown {
       (e.categoryName || '').trim().toLowerCase() === 'advance' ||
       (e.categoryName || '').trim().toLowerCase() === 'advances' ||
       (e.categoryName || '').trim().toLowerCase() === 'staff advance';
+    const isCashDrawer =
+      e.custodySource === 'cash_drawer' || (!e.custodySource && e.modeCategory === 'cash');
+
+    const approved = isApprovedFinancialExpense(e);
+    if (!approved) {
+      unapprovedCount += 1;
+      if (isAdv) {
+        provisionalAdvancesPaise += amtPaise;
+      } else {
+        provisionalTotalExpensesPaise += amtPaise;
+        if (isCashDrawer) provisionalCashExpensesPaise += amtPaise;
+      }
+      if (!includeUnapproved) {
+        continue;
+      }
+    }
 
     if (isAdv) {
       advancesPaise += amtPaise;
@@ -1025,6 +1119,10 @@ export function aggregateExpenses(expenses: ExpenseEntry[]): ExpensesBreakdown {
     digitalExpenses: fromPaise(digitalExpensesPaise),
     creditExpenses: fromPaise(creditExpensesPaise),
     reversedCount,
+    unapprovedCount,
+    provisionalTotalExpenses: fromPaise(provisionalTotalExpensesPaise),
+    provisionalCashExpenses: fromPaise(provisionalCashExpensesPaise),
+    provisionalAdvancesTotal: fromPaise(provisionalAdvancesPaise),
     byCategory: Array.from(catMap.values())
       .map((c) => ({ categoryName: c.categoryName, amount: fromPaise(c.amountPaise), count: c.count }))
       .sort((a, b) => b.amount - a.amount),
@@ -1053,6 +1151,8 @@ export interface LubricantSkuLedger {
 }
 
 export interface LubricantsDaySummary {
+  startDate?: string;
+  endDate?: string;
   totalSalesAmount: number;
   draftSalesAmountExcluded: number;
   lubesCashAmount: number; // Strictly separated from Retail cash custody
@@ -1064,64 +1164,88 @@ export interface LubricantsDaySummary {
 }
 
 /**
- * Authoritative Lubricants Formula (Corrections 11 & 14):
- * Closing Stock = Opening Stock + Approved Purchases − Approved Sales − Approved Write-offs ± Approved Adjustments
- * Draft and unapproved records NEVER alter official closing stock or official lubricant revenue.
+ * Authoritative Lubricants Formula (Corrections 11, 14 & Defect 15):
+ * - Supports single businessDate OR explicit [startDate, endDate] period + optional stationId filtering.
+ * - Period Opening Stock = Base Opening Stock + Approved Prior Movements (< periodStart).
+ * - Period Closing Stock = Period Opening Stock + Approved Purchases − Approved Sales − Approved Write-offs ± Approved Adjustments (within [periodStart, periodEnd]).
+ * - Draft and unapproved records NEVER alter official closing stock or official lubricant revenue.
  */
 export function calculateLubricantsSummary(params: {
   products: LubricantProduct[];
   transactions: LubricantTransaction[];
   twoTReadings: Lubricant2TMeterReading[];
   businessDate?: string;
+  startDate?: string;
+  endDate?: string;
+  stationId?: string;
 }): LubricantsDaySummary {
-  const targetDate = params.businessDate;
-  const relevantTx = targetDate
-    ? params.transactions.filter((t) => t.businessDate <= targetDate)
+  const periodStart = params.startDate ?? params.businessDate;
+  const periodEnd = params.endDate ?? params.businessDate;
+
+  const stationTx = params.stationId
+    ? params.transactions.filter((t) => t.stationId === params.stationId)
     : params.transactions;
-  const dayTx = targetDate
-    ? params.transactions.filter((t) => t.businessDate === targetDate)
-    : params.transactions;
-  const day2T = targetDate
-    ? params.twoTReadings.filter((r) => r.businessDate === targetDate)
+  const station2T = params.stationId
+    ? params.twoTReadings.filter((r) => r.stationId === params.stationId)
     : params.twoTReadings;
+  const stationProducts = params.stationId
+    ? params.products.filter((p) => p.stationId === params.stationId)
+    : params.products;
+
+  const inPeriod = (d: string) =>
+    (!periodStart || d >= periodStart) && (!periodEnd || d <= periodEnd);
+  const beforePeriod = (d: string) => Boolean(periodStart && d < periodStart);
+
+  const periodTx = stationTx.filter((t) => inPeriod(t.businessDate));
+  const priorTx = stationTx.filter((t) => beforePeriod(t.businessDate));
+  const period2T = station2T.filter((r) => inPeriod(r.businessDate));
 
   const isApproved = (rec: { status?: string; locked?: boolean }) =>
     rec.status === 'approved' || rec.locked === true;
 
-  const skuLedgers: LubricantSkuLedger[] = params.products.map((prod) => {
-    const pTx = relevantTx.filter((t) => t.productId === prod.id);
-    const pDayTx = dayTx.filter((t) => t.productId === prod.id);
+  const skuLedgers: LubricantSkuLedger[] = stationProducts.map((prod) => {
+    const pPriorTx = priorTx.filter((t) => t.productId === prod.id);
+    const pPeriodTx = periodTx.filter((t) => t.productId === prod.id);
+
+    let priorNet = 0;
+    for (const tx of pPriorTx) {
+      if (!isApproved(tx)) continue;
+      const q = Number.isFinite(tx.quantity) ? tx.quantity : 0;
+      if (tx.entryType === 'purchase') priorNet += q;
+      else if (tx.entryType === 'sale') priorNet -= q;
+      else if (tx.entryType === 'write_off') priorNet -= q;
+      else if (tx.entryType === 'adjustment') priorNet += q;
+    }
+    const periodOpeningStock = roundTo(prod.openingStock + priorNet, 3);
+
     let purchasesQty = 0;
     let salesQty = 0;
     let approvedWriteOffsQty = 0;
     let approvedAdjustmentsQty = 0;
     let draftQtyExcluded = 0;
+    let salesPaise = 0;
+    let cashSalesPaise = 0;
+    let nonCashSalesPaise = 0;
 
-    for (const tx of pTx) {
+    for (const tx of pPeriodTx) {
       const q = Number.isFinite(tx.quantity) ? tx.quantity : 0;
       if (!isApproved(tx)) {
         draftQtyExcluded += q;
         continue;
       }
       if (tx.entryType === 'purchase') purchasesQty += q;
-      else if (tx.entryType === 'sale') salesQty += q;
-      else if (tx.entryType === 'write_off') approvedWriteOffsQty += q;
+      else if (tx.entryType === 'sale') {
+        salesQty += q;
+        const p = toPaise(tx.totalAmount);
+        salesPaise += p;
+        if (tx.paymentChannel === 'cash') cashSalesPaise += p;
+        else nonCashSalesPaise += p;
+      } else if (tx.entryType === 'write_off') approvedWriteOffsQty += q;
       else if (tx.entryType === 'adjustment') approvedAdjustmentsQty += q;
     }
 
-    let salesPaise = 0;
-    let cashSalesPaise = 0;
-    let nonCashSalesPaise = 0;
-    for (const tx of pDayTx) {
-      if (tx.entryType !== 'sale' || !isApproved(tx)) continue;
-      const p = toPaise(tx.totalAmount);
-      salesPaise += p;
-      if (tx.paymentChannel === 'cash') cashSalesPaise += p;
-      else nonCashSalesPaise += p;
-    }
-
     const closingStock = roundTo(
-      prod.openingStock + purchasesQty - salesQty - approvedWriteOffsQty + approvedAdjustmentsQty,
+      periodOpeningStock + purchasesQty - salesQty - approvedWriteOffsQty + approvedAdjustmentsQty,
       3
     );
 
@@ -1131,7 +1255,7 @@ export function calculateLubricantsSummary(params: {
       productName: prod.name,
       packSize: prod.packSize,
       mrp: prod.mrp,
-      openingStock: prod.openingStock,
+      openingStock: periodOpeningStock,
       purchasesQty: roundTo(purchasesQty, 3),
       salesQty: roundTo(salesQty, 3),
       approvedWriteOffsQty: roundTo(approvedWriteOffsQty, 3),
@@ -1148,7 +1272,7 @@ export function calculateLubricantsSummary(params: {
   let lubesDigitalPaise = 0;
   let lubesCreditPaise = 0;
   let draftSalesPaise = 0;
-  for (const tx of dayTx) {
+  for (const tx of periodTx) {
     if (tx.entryType !== 'sale') continue;
     const p = toPaise(tx.totalAmount);
     if (!isApproved(tx)) {
@@ -1162,7 +1286,7 @@ export function calculateLubricantsSummary(params: {
 
   let twoTSalesPaise = 0;
   let twoTCashPaise = 0;
-  for (const r of day2T) {
+  for (const r of period2T) {
     const p = toPaise(r.salesAmount);
     if (!isApproved(r)) {
       draftSalesPaise += p;
@@ -1178,6 +1302,8 @@ export function calculateLubricantsSummary(params: {
   const totalSalesPaise = totalLubesCashPaise + lubesDigitalPaise + lubesCreditPaise;
 
   return {
+    startDate: periodStart,
+    endDate: periodEnd,
     totalSalesAmount: fromPaise(totalSalesPaise),
     draftSalesAmountExcluded: fromPaise(draftSalesPaise),
     lubesCashAmount: fromPaise(totalLubesCashPaise),
@@ -1255,11 +1381,39 @@ export interface CustodyBalances {
   advancesTotal: number;
 }
 
+export interface ProvisionalDayTotals {
+  hasProvisionalRecords: boolean;
+  unapprovedReadingCount: number;
+  unapprovedExpenseCount: number;
+  retail: RetailTotals;
+  expenses: ExpensesBreakdown;
+  expectedCashInHand: number;
+}
+
+export function getStationTodayISO(timeZone = 'Asia/Kolkata', now: Date = new Date()): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: timeZone || 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(now);
+  } catch {
+    // Fallback to IST (UTC+05:30)
+    const istMs = now.getTime() + 330 * 60 * 1000;
+    return new Date(istMs).toISOString().slice(0, 10);
+  }
+}
+
 export interface ConsolidatedDailySummary {
   businessDate: string;
+  /** Authoritative APPROVED-ONLY retail totals (draft/submitted excluded) */
   retail: RetailTotals;
   collections: CollectionsBreakdown;
+  /** Authoritative APPROVED-ONLY expense totals (draft/submitted excluded) */
   expenses: ExpensesBreakdown;
+  /** Separate provisional figures including draft/submitted records for live operator visibility */
+  provisional: ProvisionalDayTotals;
   pettyCashLedger: PettyCashLedgerSummary;
   lubricantsCash: number;
   lubricantsSales: number;
@@ -1268,7 +1422,7 @@ export interface ConsolidatedDailySummary {
   advancesTotal: number;
   custody: CustodyBalances;
   /**
-   * Authoritative Workbook E42 Expected Cash:
+   * Authoritative Workbook E42 Expected Cash (APPROVED-ONLY sources):
    * Expected Cash = Fuel Sales + Receipts − Digital Collections (UPI + Card/POS) − Advances − Credit Sales − Cash Drawer Expenses
    * (Falls back to Cash Collections − Cash Drawer Expenses only when Fuel Sales = 0 on a cash-only day.)
    */
@@ -1285,6 +1439,7 @@ export interface ConsolidatedDailySummary {
   };
   actualPhysicalCash: number;
   hasDenominationRecord: boolean;
+  denominationApproved: boolean;
   cashDifference: number; // actualPhysicalCash - expectedCashInHand (Excel E43 = F38 - E42)
   cashDifferenceLabel:
     | 'Matched'
@@ -1316,9 +1471,16 @@ export function buildDailySummary(params: {
   pettyCashFloat?: number;
   approvedHistoricalExceptions?: HistoricalExceptionRecord[];
 }): ConsolidatedDailySummary {
-  const retail = aggregateRetailReadings(params.readings);
+  // DEFECT 1 FIX: Official financial totals MUST use APPROVED records ONLY.
+  // Draft/submitted records are aggregated separately in `provisional` so they never contaminate official totals.
+  const approvedReadings = params.readings.filter((r) => isApprovedFinancialReading(r));
+  const unapprovedReadings = params.readings.filter((r) => !isApprovedFinancialReading(r));
+
+  const retail = aggregateRetailReadings(approvedReadings);
+  const provisionalRetail = aggregateRetailReadings(params.readings);
   const collections = aggregateCollections(params.collections);
-  const expenses = aggregateExpenses(params.expenses);
+  const expenses = aggregateExpenses(params.expenses, { includeUnapproved: false });
+  const provisionalExpenses = aggregateExpenses(params.expenses, { includeUnapproved: true });
 
   const pettyCashLedger = calculatePettyCashLedger({
     openingFloat: params.pettyCashFloat ?? DEFAULT_PETTY_CASH_FLOAT,
@@ -1335,8 +1497,9 @@ export function buildDailySummary(params: {
     businessDate: params.businessDate,
   });
 
+  // STRICT STATUS CHECK (Defect 9): Only explicitly 'posted' credit ledger entries affect official balances
   const dayCreditLedger = (params.creditLedger || []).filter(
-    (e) => e.businessDate === params.businessDate && e.status !== 'reversed'
+    (e) => e.businessDate === params.businessDate && e.status === 'posted'
   );
   const creditCollectionsPaise = dayCreditLedger
     .filter((e) => e.entryType === 'credit_collection')
@@ -1367,16 +1530,28 @@ export function buildDailySummary(params: {
   const cashExpensesPaise = toPaise(expenses.cashExpenses);
   const fuelSalesPaise = toPaise(retail.totalAmount);
 
-  // Authoritative Workbook E42 Formula:
+  // Authoritative Workbook E42 Formula (APPROVED-ONLY sources):
   // Expected Cash = Fuel Sales + Receipts − Digital Collections − Advances − Credit Sales − Cash Expenses
-  // (Only fall back to Cash Collections − Cash Expenses when no fuel nozzle sales exist on the day.)
+  // (Only fall back to Cash Collections − Cash Expenses when no approved fuel nozzle sales exist on the day.)
   const useWorkbookFormula = fuelSalesPaise > 0;
   const expectedCashPaise = useWorkbookFormula
     ? fuelSalesPaise + receiptsPaise - digitalPaise - advancesPaise - creditSalesPaise - cashExpensesPaise
     : toPaise(collections.cashTotal) - cashExpensesPaise;
   const expectedCashInHand = fromPaise(expectedCashPaise);
 
+  // Separate provisional expected cash (including pending drafts/submissions) for operator live preview only
+  const provFuelPaise = toPaise(provisionalRetail.totalAmount);
+  const provAdvPaise = toPaise(provisionalExpenses.advancesTotal);
+  const provCashExpPaise = toPaise(provisionalExpenses.cashExpenses);
+  const provisionalExpectedCashPaise =
+    provFuelPaise > 0
+      ? provFuelPaise + receiptsPaise - digitalPaise - provAdvPaise - creditSalesPaise - provCashExpPaise
+      : toPaise(collections.cashTotal) - provCashExpPaise;
+
   const hasDenominationRecord = params.denomination !== null;
+  const denominationApproved = Boolean(
+    params.denomination && (params.denomination.status === 'approved' || params.denomination.locked === true)
+  );
   const actualPhysicalPaise = params.denomination ? toPaise(params.denomination.physicalCashTotal) : 0;
   const actualPhysicalCash = fromPaise(actualPhysicalPaise);
   const cashDiffPaise = hasDenominationRecord ? actualPhysicalPaise - expectedCashPaise : 0;
@@ -1432,6 +1607,14 @@ export function buildDailySummary(params: {
     retail,
     collections,
     expenses,
+    provisional: {
+      hasProvisionalRecords: unapprovedReadings.length > 0 || expenses.unapprovedCount > 0,
+      unapprovedReadingCount: unapprovedReadings.length,
+      unapprovedExpenseCount: expenses.unapprovedCount,
+      retail: provisionalRetail,
+      expenses: provisionalExpenses,
+      expectedCashInHand: fromPaise(provisionalExpectedCashPaise),
+    },
     pettyCashLedger,
     lubricantsCash: lubesSummary.lubesCashAmount,
     lubricantsSales: lubesSummary.totalSalesAmount,
@@ -1466,6 +1649,7 @@ export function buildDailySummary(params: {
     },
     actualPhysicalCash,
     hasDenominationRecord,
+    denominationApproved,
     cashDifference,
     cashDifferenceLabel,
     salesVsAccountedDifference,
@@ -2282,26 +2466,20 @@ export function isModuleEnabledForRole(
 
 /**
  * Determines whether `actorRole` is allowed to toggle `moduleKey` for `targetRole` in the Roles x Modules Matrix.
- * - Super Admin: may toggle any non-exclusive module for Shift Operator, Supervisor/Manager, Owner, and Admin.
- * - Admin: may toggle ONLY Shift Operator, Supervisor/Manager, and Owner (never Admin or Super Admin,
- *   never H. Modules, and never a module Super Admin disabled for Admin).
+ * - Super Admin & Admin: full functional parity across all non-exclusive modules for Shift Operator,
+ *   Supervisor/Manager, Owner, and Admin — NEVER `super_admin` column and NEVER `adminTab:modules` (H. Modules).
  * - Other roles: read-only / no access.
  */
 export function canActorEditModuleForRole(
   actorRole: UserRole,
   targetRole: UserRole,
   moduleKey: ConfigurableModuleKey,
-  roleModuleAccess?: RoleModuleAccessMap,
-  adminTabVisibility?: AdminTabVisibilityMap
+  _roleModuleAccess?: RoleModuleAccessMap,
+  _adminTabVisibility?: AdminTabVisibilityMap
 ): boolean {
   if (targetRole === 'super_admin') return false;
   if (SUPER_ADMIN_ONLY_MODULE_KEYS.has(moduleKey)) return false;
-  if (actorRole === 'super_admin') return true;
-  if (actorRole === 'admin') {
-    if (targetRole === 'admin') return false;
-    // Admin cannot delegate a module that Super Admin disabled for Admin
-    return isModuleEnabledForRole('admin', moduleKey, roleModuleAccess, adminTabVisibility);
-  }
+  if (actorRole === 'super_admin' || actorRole === 'admin') return true;
   return false;
 }
 
@@ -2410,7 +2588,7 @@ export const DUMMY_TEST_ACCOUNTS: readonly DummyTestAccount[] = [
     displayName: 'Karthik Admin (Demo Admin)',
     email: 'admin.demo@duraienergyfuels.in',
     password: 'Durai@Adm2026!',
-    scopeSummary: 'Full operational + Admin console access (synced with Super Admin tab toggles), strictly excluding H. Modules, Report Configuration, Error Log, Reference Loader & Super Admin role.',
+    scopeSummary: 'Full Super Admin functional parity — including Master Data, Report Configuration (16 Reports), Error Log, Reference Data Loader, Roles & Permissions, and Shared Staff — excluding ONLY H. Modules and Super Admin identity creation/promotion.',
   },
 ] as const;
 
@@ -2434,7 +2612,7 @@ export const ROLE_RESPONSIBILITY_GUIDE: readonly RoleResponsibilityInfo[] = [
       'Enter morning/evening/night MS & HSD nozzle meter readings and testing litres.',
       'Record daily physical tank dips and tanker unloading receipts.',
       'Log cash, UPI/Paytm, Card/POS, and Credit sales collections during the shift.',
-      'Count physical ₹500–₹1 notes & coins and log daily station vouchers/expenses.',
+      'Count physical ₹500–₹1 notes & coins (including paise loose coins) and log daily station vouchers/expenses.',
       'Save work as DRAFT while shift is active and Submit for Review at handover.',
     ],
     cannotDo: [
@@ -2454,14 +2632,14 @@ export const ROLE_RESPONSIBILITY_GUIDE: readonly RoleResponsibilityInfo[] = [
       'Approve valid shifts (hard-locking them) or Return for Correction with a mandatory reason.',
       'Verify bank statement UTRs and move digital collections PENDING → SETTLED.',
       'Approve tank dips, cash denomination sheets, and expense vouchers.',
-      'Reconcile Expected vs Actual Drawer Cash on Daily Summary and mark day CLOSED.',
+      'Reconcile Expected vs Actual Drawer Cash on Daily Summary and close submitted business days.',
     ],
     cannotDo: [
       'Cannot approve their own submitted shifts (separation of duties).',
       'Cannot reopen CLOSED/VERIFIED days or delete approved records.',
       'Cannot access Admin/Super Admin configuration, H. Modules, or Reference Loaders.',
     ],
-    realWorldExample: 'Suresh checks Ramesh’s submitted shift, verifies the Paytm UTR on the bank portal, marks it SETTLED, approves the cash count, and closes 21-12-2026.',
+    realWorldExample: 'Suresh checks Ramesh’s submitted shift, verifies the Paytm UTR on the bank portal, marks it SETTLED, approves the cash count, and closes the submitted business day.',
   },
   {
     role: 'owner',
@@ -2475,43 +2653,41 @@ export const ROLE_RESPONSIBILITY_GUIDE: readonly RoleResponsibilityInfo[] = [
       'Authorize exceptional unlocks, day reopens, stock adjustments, and payment/credit/expense reversals with full audit reason.',
     ],
     cannotDo: [
-      'Cannot toggle H. Modules or execute 17-12-2026 Reference Data Loaders.',
-      'Cannot modify Super Admin-only protected configuration fields or escalate roles.',
+      'Cannot toggle H. Modules or execute Reference Data Loaders.',
+      'Cannot modify Admin/Super Admin configuration catalogs or escalate roles.',
     ],
-    realWorldExample: 'Owner reviews the December audit notice, sees a ₹300 short cash variance, verifies the explanation, and marks the closed business day VERIFIED.',
+    realWorldExample: 'Owner reviews the period audit notice, checks an approved exception variance, and marks the closed business day VERIFIED.',
   },
   {
     role: 'admin',
     label: 'Admin',
-    tagline: 'Operations & staff administrator (governed by Super Admin toggles)',
-    canSeeScreens: ['All Operational Screens', 'Admin Panel (every tab enabled by Super Admin)'],
+    tagline: 'Full station administrator (identical to Super Admin except H. Modules)',
+    canSeeScreens: ['All Operational Screens', 'Full Admin Console (All Administrative Tabs except H. Modules)'],
     keyResponsibilities: [
-      'Manage the shared Staff Directory (add/edit/deactivate staff and assign roles up to Admin).',
-      'Perform full operational entries, approvals, settlements, daily closings, and verifications.',
-      'View all permitted Admin panel tabs dynamically controlled by Super Admin.',
-      'Review immutable Audit Logs and operational guides.',
+      'Full add/edit/enable/disable/delete control over Station Details, Fuel Products, Lubricants Catalog, Dispensers, Nozzles, Tanks, Fuel Rates, Shifts, Payment Modes, Expense Categories, and General Settings.',
+      'Manage Report Configuration (16 Reports), System Error Log, Reference Data Loader, Roles & Permissions Matrix, and Shared Staff Directory (roles up to Admin).',
+      'Perform full operational entries, approvals, settlements, daily closings, verifications, unlocks, and reversals.',
     ],
     cannotDo: [
-      'Strictly excluded from H. Modules, Report Configuration (16 Reports), System Error Log, and Reference Data Loaders.',
-      'Cannot see any Admin tab disabled by Super Admin (e.g., if Fuel Products or Lubricants Catalog are disabled).',
-      'Cannot grant, edit, or revoke Super Admin privileges or edit Super Admin-only protected fields.',
+      'Strictly excluded from H. Modules (Super Admin exclusive feature-flag control).',
+      'Cannot create, promote, modify, or impersonate a Super Admin identity (separate Super Admin identity safeguard).',
     ],
-    realWorldExample: 'Karthik adds a new operator "Arun" in the shared Staff Directory (immediately available on Retail dropdowns), but cannot open H. Modules, Report Config, or Error Log.',
+    realWorldExample: 'Karthik updates MS fuel rates, configures Report #10 approval requirements, inspects Error Log, and manages staff roles up to Admin — while H. Modules and Super Admin accounts remain exclusively protected.',
   },
   {
     role: 'super_admin',
     label: 'Super Admin',
-    tagline: 'Full system governor & master configuration owner',
-    canSeeScreens: ['Every Operational Screen', 'Full Super Admin Console (All 18 Tabs)'],
+    tagline: 'Full system governor, H. Modules owner & identity bootstrap authority',
+    canSeeScreens: ['Every Operational Screen', 'Full Super Admin Console (All Tabs including H. Modules)'],
     keyResponsibilities: [
-      'Full add/edit/enable/disable/delete control over Station Details, Fuel Products, Lubricants Catalog, Dispensers, Nozzles, Tanks, Fuel Rates, Shifts, Payment Modes, Expense Categories, and General Settings.',
-      'Exclusive control over H. Modules, Admin Tab Visibility toggles, Report Configuration (16 Reports), System Error Log, 17-12-2026 Reference Data Loader, and Super Admin role assignments.',
-      'Exclusive editability on protected rate/config fields across the application.',
+      'All Admin capabilities plus exclusive control over H. Modules (global module feature flags).',
+      'Exclusive authority to create, promote, or revoke Super Admin identities.',
+      'Audited emergency single-operator override (requires explicit emergency reason >= 10 characters).',
     ],
     cannotDo: [
       'Audit Logs and historical 17-12-2026 baseline records remain append-only and cannot be silently erased.',
     ],
-    realWorldExample: 'Selva Kumar disables Fuel Products & Lubricants Catalog for Admin, configures Report #10 to require CLOSED days, inspects any system error in Error Log, and updates MS/HSD rates.',
+    realWorldExample: 'Selva Kumar enables or disables the Lubricants module in H. Modules, manages Super Admin identities, and audits system-wide logs.',
   },
 ] as const;
 
@@ -2529,23 +2705,30 @@ export function canAssignRole(actorRole: UserRole, targetRole: UserRole, existin
 }
 
 /**
- * Separation of duties (Correction 12):
+ * Separation of duties (Correction 12 — Consistent Across UI, Firestore Rules, and Cloud Functions):
  * - Shift Operator can NEVER approve records.
- * - Self-approval is prohibited consistently across Supervisor/Manager, Owner, and Admin
- *   (actorUid !== submittedByUid). Only Super Admin may perform an explicitly flagged
- *   single-operator emergency override (which is always logged in the audit trail).
+ * - Self-approval is prohibited consistently across ALL roles (Supervisor/Manager, Owner, Admin, AND Super Admin by default).
+ * - Super Admin emergency self-approval is permitted ONLY with explicit `allowEmergencySuperAdminSelfApproval = true`
+ *   AND (when reason is checked) a mandatory `emergencyReason` >= 10 characters recorded in the audit trail.
  */
 export function canApproveSubmittedRecord(
   actorRole: UserRole,
   actorUid: string,
   submittedByUid?: string,
   permission: PermissionKey = 'approve.retailShift',
-  allowEmergencySuperAdminSelfApproval = false
+  allowEmergencySuperAdminSelfApproval = false,
+  emergencyReason?: string
 ): boolean {
   if (!hasPermission(actorRole, permission)) return false;
   if (actorRole === 'shift_operator') return false;
   if (submittedByUid && submittedByUid === actorUid) {
-    return actorRole === 'super_admin' && allowEmergencySuperAdminSelfApproval;
+    if (actorRole !== 'super_admin' || !allowEmergencySuperAdminSelfApproval) {
+      return false;
+    }
+    if (emergencyReason !== undefined && emergencyReason.trim().length < 10) {
+      return false;
+    }
+    return true;
   }
   return true;
 }

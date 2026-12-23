@@ -684,3 +684,197 @@ test('Petty Cash Movement & Replenishment Model + Non-Operating Days vs Missing 
   assert.equal(period.dayRows.find((r) => r.businessDate === '2026-12-17')?.completeness, 'non_operating');
   assert.equal(period.dayRows.find((r) => r.businessDate === '2026-12-16')?.completeness, 'missing');
 });
+
+test('Defect 7: Explicit tank-to-nozzle mapping (no equal-splitting) & explicit mappingError when unmapped across multiple tanks', () => {
+  const tank1: FuelTank = {
+    id: 'tank_ms_1', stationId: 's1', name: 'MS Tank 1', productId: 'p_ms', productCode: 'MS',
+    capacityLitres: 20000, openingBookStock: 10000, active: true,
+  };
+  const tank2: FuelTank = {
+    id: 'tank_ms_2', stationId: 's1', name: 'MS Tank 2', productId: 'p_ms', productCode: 'MS',
+    capacityLitres: 15000, openingBookStock: 8000, active: true,
+  };
+  const nozzles = [
+    { id: 'n1', stationId: 's1', dispenserId: 'd1', dispenserName: 'D1', nozzleNumber: 'N1', productId: 'p_ms', productCode: 'MS' as const, tankId: 'tank_ms_1', active: true },
+    { id: 'n2', stationId: 's1', dispenserId: 'd1', dispenserName: 'D1', nozzleNumber: 'N2', productId: 'p_ms', productCode: 'MS' as const, tankId: 'tank_ms_2', active: true },
+    { id: 'n_unmapped', stationId: 's1', dispenserId: 'd2', dispenserName: 'D2', nozzleNumber: 'N3', productId: 'p_ms', productCode: 'MS' as const, active: true },
+  ];
+
+  // Mapped readings: 300 L on tank_ms_1, 700 L on tank_ms_2 (MUST NOT split 500/500!)
+  const mappedReadings: RetailNozzleReading[] = [
+    {
+      id: 'r1', stationId: 's1', transactionId: 't1', businessDate: '2026-12-17', shiftId: 'sh1',
+      dispenserId: 'd1', dispenserName: 'D1', nozzleId: 'n1', nozzleNumber: 'N1', tankId: 'tank_ms_1',
+      productCode: 'MS', openingReading: 100, closingReading: 400, grossDispensedLitres: 300, testingQty: 0,
+      netLitres: 300, sellingRate: 102.63, salesAmount: 30789, status: 'approved', createdBy: 'u1', updatedBy: 'u2',
+    },
+    {
+      id: 'r2', stationId: 's1', transactionId: 't1', businessDate: '2026-12-17', shiftId: 'sh1',
+      dispenserId: 'd1', dispenserName: 'D1', nozzleId: 'n2', nozzleNumber: 'N2', tankId: 'tank_ms_2',
+      productCode: 'MS', openingReading: 200, closingReading: 900, grossDispensedLitres: 700, testingQty: 0,
+      netLitres: 700, sellingRate: 102.63, salesAmount: 71841, status: 'approved', createdBy: 'u1', updatedBy: 'u2',
+    },
+  ];
+
+  const mappedNozzles = nozzles.slice(0, 2);
+  const t1Calc = calculateTankBookAndVariance({
+    tank: tank1, businessDate: '2026-12-17', tankerReceipts: [], readings: mappedReadings,
+    stockAdjustments: [], tankDips: [], nozzles: mappedNozzles, allProductTanks: [tank1, tank2],
+  });
+  const t2Calc = calculateTankBookAndVariance({
+    tank: tank2, businessDate: '2026-12-17', tankerReceipts: [], readings: mappedReadings,
+    stockAdjustments: [], tankDips: [], nozzles: mappedNozzles, allProductTanks: [tank1, tank2],
+  });
+  assert.equal(t1Calc.meterSalesLitres, 300);
+  assert.equal(t1Calc.closingBookStock, 9700);
+  assert.equal(t1Calc.mappingError, null);
+  assert.equal(t2Calc.meterSalesLitres, 700);
+  assert.equal(t2Calc.closingBookStock, 7300);
+  assert.equal(t2Calc.mappingError, null);
+
+  // Unmapped reading across multi-tank MS -> MUST surface mappingError & unmappedNozzleIds (never guess!)
+  const unmappedReadings: RetailNozzleReading[] = [
+    ...mappedReadings,
+    {
+      id: 'r3', stationId: 's1', transactionId: 't1', businessDate: '2026-12-17', shiftId: 'sh1',
+      dispenserId: 'd2', dispenserName: 'D2', nozzleId: 'n_unmapped', nozzleNumber: 'N3',
+      productCode: 'MS', openingReading: 0, closingReading: 150, grossDispensedLitres: 150, testingQty: 0,
+      netLitres: 150, sellingRate: 102.63, salesAmount: 15394.5, status: 'approved', createdBy: 'u1', updatedBy: 'u2',
+    },
+  ];
+  const errCalc = calculateTankBookAndVariance({
+    tank: tank1, businessDate: '2026-12-17', tankerReceipts: [], readings: unmappedReadings,
+    stockAdjustments: [], tankDips: [], nozzles, allProductTanks: [tank1, tank2],
+  });
+  assert.ok(errCalc.mappingError && errCalc.mappingError.includes('Ambiguous tank-to-nozzle mapping'));
+  assert.deepEqual(errCalc.unmappedNozzleIds, ['N3']);
+  assert.equal(errCalc.meterSalesLitres, 300); // Still does NOT silently absorb the unmapped 150 L
+});
+
+test('Defect 9: Credit Ledger strictly accepts only posted entries (rejects arbitrary status strings)', () => {
+  const customers: CreditCustomer[] = [
+    {
+      customerId: 'c1', stationId: 's1', displayName: 'Strict Ledger Fleet', normalizedName: 'strict ledger fleet',
+      openingBalance: 1000, creditLimit: 50000, isActive: true, createdBy: 'sa', updatedBy: 'sa',
+    },
+  ];
+  const ledger = [
+    {
+      id: 'l0', stationId: 's1', businessDate: '2026-12-01', customerId: 'c1', customerName: 'Strict Ledger Fleet',
+      entryType: 'adjustment' as const, amount: 1000, referenceNo: 'OPEN', status: 'posted' as const,
+      idempotencyKey: 'k0', createdBy: 'sa', updatedBy: 'sa',
+    },
+    {
+      id: 'l1', stationId: 's1', businessDate: '2026-12-17', customerId: 'c1', customerName: 'Strict Ledger Fleet',
+      entryType: 'credit_sale' as const, amount: 500, referenceNo: 'REF1', status: 'posted' as const,
+      idempotencyKey: 'k1', createdBy: 'op1', updatedBy: 'op1',
+    },
+    {
+      id: 'l2', stationId: 's1', businessDate: '2026-12-17', customerId: 'c1', customerName: 'Strict Ledger Fleet',
+      entryType: 'credit_sale' as const, amount: 9999, referenceNo: 'REF2',
+      status: 'pending_fake_status' as unknown as 'posted',
+      idempotencyKey: 'k2', createdBy: 'op1', updatedBy: 'op1',
+    },
+    {
+      id: 'l3', stationId: 's1', businessDate: '2026-12-17', customerId: 'c1', customerName: 'Strict Ledger Fleet',
+      entryType: 'credit_collection' as const, amount: 300, referenceNo: 'SET1', status: 'reversed' as const,
+      idempotencyKey: 'k3', createdBy: 'op1', updatedBy: 'own1',
+    },
+    {
+      id: 'l4', stationId: 's1', businessDate: '2026-12-17', customerId: 'c1', customerName: 'Strict Ledger Fleet',
+      entryType: 'credit_collection' as const, amount: 200, referenceNo: 'SET2', status: 'posted' as const,
+      idempotencyKey: 'k4', createdBy: 'op1', updatedBy: 'op1',
+    },
+  ];
+
+  const [bal] = calculateCustomerBalancesFromLedger(customers, ledger);
+  // 1000 opening + 500 posted sale - 200 posted settlement = 1300 (ignores 'pending_fake_status' 9999 and 'reversed' 300!)
+  assert.equal(bal.totalCreditSales, 500);
+  assert.equal(bal.totalCreditCollections, 200);
+  assert.equal(bal.outstandingBalance, 1300);
+});
+
+test('Defect 15: Lubricants period report strictly scopes purchases, sales, and 2T readings by startDate/endDate/stationId', () => {
+  const products: LubricantProduct[] = [
+    {
+      id: 'lube_1', stationId: 's1', skuCode: 'HP-20W40', name: 'HP Racer 20W40',
+      packSize: '1L', unit: 'Units', mrp: 400, openingStock: 50, active: true,
+    },
+  ];
+  const tx: LubricantTransaction[] = [
+    // Prior period (Nov 2026) -> reduces period opening stock from 50 to 45!
+    {
+      id: 'lt_nov', stationId: 's1', businessDate: '2026-11-28', productId: 'lube_1',
+      productName: 'HP Racer 20W40', skuCode: 'HP-20W40', entryType: 'sale',
+      quantity: 5, unitRate: 400, totalAmount: 2000, paymentChannel: 'cash', status: 'approved',
+      createdBy: 'u1', updatedBy: 'u2',
+    },
+    // Selected period (Dec 1-10) -> 10 purchased, 3 sold
+    {
+      id: 'lt_dec_p', stationId: 's1', businessDate: '2026-12-03', productId: 'lube_1',
+      productName: 'HP Racer 20W40', skuCode: 'HP-20W40', entryType: 'purchase',
+      quantity: 10, unitRate: 300, totalAmount: 3000, paymentChannel: 'cash', status: 'approved',
+      createdBy: 'u1', updatedBy: 'u2',
+    },
+    {
+      id: 'lt_dec_s', stationId: 's1', businessDate: '2026-12-05', productId: 'lube_1',
+      productName: 'HP Racer 20W40', skuCode: 'HP-20W40', entryType: 'sale',
+      quantity: 3, unitRate: 400, totalAmount: 1200, paymentChannel: 'cash', status: 'approved',
+      createdBy: 'u1', updatedBy: 'u2',
+    },
+    // Out-of-range future period (Dec 20) -> MUST NOT appear in Dec 1-10 report!
+    {
+      id: 'lt_dec_late', stationId: 's1', businessDate: '2026-12-20', productId: 'lube_1',
+      productName: 'HP Racer 20W40', skuCode: 'HP-20W40', entryType: 'sale',
+      quantity: 20, unitRate: 400, totalAmount: 8000, paymentChannel: 'cash', status: 'approved',
+      createdBy: 'u1', updatedBy: 'u2',
+    },
+    // Different station -> MUST NOT leak into s1!
+    {
+      id: 'lt_other_station', stationId: 's2', businessDate: '2026-12-05', productId: 'lube_1',
+      productName: 'HP Racer 20W40', skuCode: 'HP-20W40', entryType: 'sale',
+      quantity: 7, unitRate: 400, totalAmount: 2800, paymentChannel: 'cash', status: 'approved',
+      createdBy: 'u1', updatedBy: 'u2',
+    },
+  ];
+  const twoT = [
+    {
+      id: '2t_dec5', stationId: 's1', businessDate: '2026-12-05', machineName: '2T Machine 1',
+      openingMeter: 100, closingMeter: 104, salesLitres: 4, sellingRate: 120, salesAmount: 480,
+      paymentChannel: 'cash' as const, status: 'approved' as const, idempotencyKey: 'k2t_1', createdBy: 'u1', updatedBy: 'u2',
+    },
+    {
+      id: '2t_dec20', stationId: 's1', businessDate: '2026-12-20', machineName: '2T Machine 1',
+      openingMeter: 104, closingMeter: 120, salesLitres: 16, sellingRate: 120, salesAmount: 1920,
+      paymentChannel: 'cash' as const, status: 'approved' as const, idempotencyKey: 'k2t_2', createdBy: 'u1', updatedBy: 'u2',
+    },
+  ];
+
+  const dec1to10 = calculateLubricantsSummary({
+    products, transactions: tx, twoTReadings: twoT,
+    startDate: '2026-12-01', endDate: '2026-12-10', stationId: 's1',
+  });
+  assert.equal(dec1to10.skuLedgers[0].openingStock, 45); // 50 - 5 from Nov
+  assert.equal(dec1to10.skuLedgers[0].purchasesQty, 10);
+  assert.equal(dec1to10.skuLedgers[0].salesQty, 3);
+  assert.equal(dec1to10.skuLedgers[0].closingStock, 52); // 45 + 10 - 3
+  assert.equal(dec1to10.skuLedgers[0].salesAmount, 1200);
+  assert.equal(dec1to10.twoTMachineSalesAmount, 480);
+  assert.equal(dec1to10.totalSalesAmount, 1680); // 1200 + 480 (excludes Nov 2000, Dec 20 8000+1920, s2 2800!)
+});
+
+test('Defect 11: invokeTrustedCallable fails closed by default when backend callable fails or is undeployed (never silently falls back)', async () => {
+  const { invokeTrustedCallable } = await import('../services/firestoreService');
+  await assert.rejects(
+    () => invokeTrustedCallable('transitionDailyClosingState', { stationId: 's1', businessDate: '2026-12-17' }),
+    /Trusted backend operation|Cloud Functions unavailable|fail-closed/i
+  );
+  // Explicit opt-in fallback still works only when allowUndeployedFallback === true
+  const explicitOptIn = await invokeTrustedCallable(
+    'nonFinancialTelemetryOp',
+    { ok: true },
+    { allowUndeployedFallback: true }
+  );
+  assert.equal(explicitOptIn.invoked, false);
+});
+

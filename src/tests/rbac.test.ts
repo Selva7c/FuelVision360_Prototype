@@ -154,9 +154,13 @@ test('RBAC: Super Admin & Admin field editability (Admin equals Super Admin exce
   assert.equal(canApproveSubmittedRecord('admin', 'u1', 'u1', 'approve.retailShift'), false);
   assert.equal(canApproveSubmittedRecord('owner', 'u2', 'u1', 'approve.retailShift'), true);
   assert.equal(canApproveSubmittedRecord('admin', 'u2', 'u1', 'approve.retailShift'), true);
-  // Even Super Admin cannot silently self-approve without explicit emergency override flag
+  // Even Super Admin cannot silently self-approve without explicit emergency override flag & valid reason
   assert.equal(canApproveSubmittedRecord('super_admin', 'u1', 'u1', 'approve.retailShift'), false);
-  assert.equal(canApproveSubmittedRecord('super_admin', 'u1', 'u1', 'approve.retailShift', true), true);
+  assert.equal(canApproveSubmittedRecord('super_admin', 'u1', 'u1', 'approve.retailShift', true, 'short'), false);
+  assert.equal(
+    canApproveSubmittedRecord('super_admin', 'u1', 'u1', 'approve.retailShift', true, 'Emergency night audit sign-off'),
+    true
+  );
 });
 
 test('RBAC: Modules x Roles Matrix controls all roles and enforces Super Admin vs Admin edit boundaries', () => {
@@ -187,7 +191,7 @@ test('RBAC: Modules x Roles Matrix controls all roles and enforces Super Admin v
   assert.equal(canAccessScreen('shift_operator', 'admin', customMatrix), true);
   assert.equal(canAccessAdminTab('shift_operator', 'productGuide', undefined, customMatrix), true);
   assert.equal(canAccessAdminTab('shift_operator', 'station', undefined, customMatrix), false);
-  // Admin loses tabs disabled by Super Admin
+  // Admin respects roleMatrix disables
   assert.equal(canAccessAdminTab('admin', 'products', undefined, customMatrix), false);
   assert.equal(canAccessAdminTab('admin', 'lubricantsCatalog', undefined, customMatrix), false);
   assert.equal(canAccessAdminTab('admin', 'station', undefined, customMatrix), true);
@@ -202,13 +206,18 @@ test('RBAC: Modules x Roles Matrix controls all roles and enforces Super Admin v
   assert.equal(canActorEditModuleForRole('super_admin', 'super_admin', 'screen:dashboard', customMatrix), false);
   assert.equal(canActorEditModuleForRole('super_admin', 'admin', 'adminTab:modules', customMatrix), false);
 
-  // Admin can edit Shift Operator, Supervisor, Owner — NEVER Admin or Super Admin, NEVER modules disabled for Admin
+  // Defect 16: Admin has full parity with Super Admin across all non-Super-Admin roles EXCEPT H. Modules (adminTab:modules)
   assert.equal(canActorEditModuleForRole('admin', 'shift_operator', 'screen:reports', customMatrix), true);
   assert.equal(canActorEditModuleForRole('admin', 'supervisor_manager', 'screen:lubricants', customMatrix), true);
   assert.equal(canActorEditModuleForRole('admin', 'owner', 'adminTab:station', customMatrix), true);
-  assert.equal(canActorEditModuleForRole('admin', 'admin', 'adminTab:station', customMatrix), false);
-  assert.equal(canActorEditModuleForRole('admin', 'owner', 'adminTab:products', customMatrix), false); // disabled for Admin by SA!
+  assert.equal(canActorEditModuleForRole('admin', 'admin', 'adminTab:station', customMatrix), true);
+  assert.equal(canActorEditModuleForRole('admin', 'admin', 'adminTab:reportConfig', customMatrix), true);
+  assert.equal(canActorEditModuleForRole('admin', 'admin', 'adminTab:errorLog', customMatrix), true);
+  assert.equal(canActorEditModuleForRole('admin', 'admin', 'adminTab:referenceLoader', customMatrix), true);
+  assert.equal(canActorEditModuleForRole('admin', 'owner', 'adminTab:products', customMatrix), true);
+  assert.equal(canActorEditModuleForRole('admin', 'super_admin', 'screen:dashboard', customMatrix), false);
   assert.equal(canActorEditModuleForRole('admin', 'owner', 'adminTab:modules', customMatrix), false);
+  assert.equal(canActorEditModuleForRole('admin', 'admin', 'adminTab:modules', customMatrix), false);
   assert.equal(isModuleEnabledForRole('super_admin', 'adminTab:modules', customMatrix), true);
   assert.equal(isModuleEnabledForRole('admin', 'adminTab:modules', customMatrix), false);
 });

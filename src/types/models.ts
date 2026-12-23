@@ -450,6 +450,7 @@ export interface RetailNozzleReading {
   dispenserName: string;
   nozzleId: string;
   nozzleNumber: string;
+  tankId?: string; // Explicit tank-to-nozzle mapping (never equal-split across tanks)
   productCode: FuelProductCode;
   openingReading: number;
   closingReading: number;
@@ -714,6 +715,10 @@ export interface DailyClosing {
   verifiedSnapshot?: VerifiedClosingSnapshot;
   verifiedSnapshotHistory?: VerifiedClosingSnapshot[];
   reopenHistory?: UnlockAuditRecord[];
+  reopenApproved?: boolean; // Explicit authorized historical correction window
+  reopenReason?: string;
+  computedByServer?: boolean;
+  sourceRecordDigest?: string;
   sourceVersion?: number;
   recordVersion?: number;
   createdAt?: unknown;
@@ -927,7 +932,7 @@ export interface AuditLog {
   recordVersion?: number;
   approvalReference?: string;
   relatedTransactionIds?: string[];
-  auditSource?: 'server_function' | 'client_fallback';
+  auditSource?: 'server_function' | 'client_fallback' | 'client_telemetry';
 }
 
 export interface MasterDataBundle {
@@ -946,6 +951,10 @@ export interface MasterDataBundle {
   creditCustomers: CreditCustomer[];
   reportConfigurations: ReportConfiguration[];
   baselineReference: BaselineReference | null;
+  isIncomplete?: boolean;
+  incompleteCollections?: string[];
+  failedCollections?: string[];
+  fetchErrors?: Record<string, string>;
 }
 
 export interface StationOperationalBundle {
@@ -964,4 +973,6 @@ export interface StationOperationalBundle {
   lubricant2TReadings: Lubricant2TMeterReading[];
   isIncomplete?: boolean;
   incompleteCollections?: string[];
+  failedCollections?: string[];
+  fetchErrors?: Record<string, string>;
 }

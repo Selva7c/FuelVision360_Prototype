@@ -275,9 +275,16 @@ export const ExpensesScreen: React.FC<ExpensesScreenProps> = ({
       {/* Separated Custody Expense Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white border border-slate-200 rounded-lg p-4">
-          <div className="text-xs font-medium text-slate-500">Total Active Expenses</div>
+          <div className="text-xs font-medium text-slate-500">Approved Active Expenses</div>
           <div className="mt-1 font-num text-xl font-bold text-slate-900">{formatINR(summary.totalExpenses)}</div>
-          <div className="mt-1 text-xs text-slate-500">{dayExpenses.length} records</div>
+          <div className="mt-1 text-xs text-slate-500">
+            {dayExpenses.length} total records
+            {summary.unapprovedCount > 0 && (
+              <span className="ml-1.5 text-amber-700 font-semibold">
+                · {summary.unapprovedCount} pending ({formatINR(summary.provisionalTotalExpenses)})
+              </span>
+            )}
+          </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-lg p-4">

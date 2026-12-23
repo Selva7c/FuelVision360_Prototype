@@ -23,6 +23,7 @@ import type {
   ExpenseEntry,
   FuelTank,
   ModuleConfig,
+  Nozzle,
   RetailNozzleReading,
   RetailTransaction,
   StockAdjustment,
@@ -34,6 +35,7 @@ import {
   calculateCustomerBalancesFromLedger,
   calculateTankBookAndVariance,
   DEFAULT_PETTY_CASH_FLOAT,
+  isApprovedFinancialReading,
 } from '../utils/calculations';
 import { formatDateDDMMYYYY, formatINR, formatIndianNumber, roundTo } from '../utils/formatting';
 
@@ -42,6 +44,7 @@ interface DashboardScreenProps {
   modules: ModuleConfig;
   pettyCashFloat?: number;
   tanks?: FuelTank[];
+  nozzles?: Nozzle[];
   creditCustomers?: CreditCustomer[];
   transactions: RetailTransaction[];
   readings: RetailNozzleReading[];
@@ -63,6 +66,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
   modules,
   pettyCashFloat = DEFAULT_PETTY_CASH_FLOAT,
   tanks = [],
+  nozzles = [],
   creditCustomers = [],
   transactions,
   readings,
@@ -103,14 +107,15 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
         readings,
         stockAdjustments,
         tankDips,
-        totalTanksForProduct: activeTanks.filter((t) => t.productCode === tank.productCode).length,
+        nozzles,
+        allProductTanks: activeTanks,
       });
       if (tank.productCode === 'MS') msBook = roundTo(msBook + calc.closingBookStock, 2);
       else hsdBook = roundTo(hsdBook + calc.closingBookStock, 2);
       if (calc.physicalDipLitres !== null) dipLoggedToday = true;
     }
     return { activeCount: activeTanks.length, msBook, hsdBook, dipLoggedToday };
-  }, [tanks, tankerReceipts, readings, stockAdjustments, tankDips, businessDate]);
+  }, [tanks, nozzles, tankerReceipts, readings, stockAdjustments, tankDips, businessDate]);
 
   const creditOverview = useMemo(() => {
     const balances = calculateCustomerBalancesFromLedger(creditCustomers, creditLedger, businessDate);
@@ -150,11 +155,11 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
       }));
   }, [daySummary.collections.byMode]);
 
-  // Chart 3: Recent daily sales trend from actual Firestore readings (last 10 recorded days)
+  // Chart 3: Recent daily sales trend from APPROVED Firestore readings only (excludes drafts/unapproved)
   const recentDailySales = useMemo(() => {
     const byDate = new Map<string, { date: string; ms: number; hsd: number; total: number }>();
     for (const r of readings) {
-      if (!r.businessDate) continue;
+      if (!r.businessDate || !isApprovedFinancialReading(r)) continue;
       const existing = byDate.get(r.businessDate) ?? {
         date: r.businessDate,
         ms: 0,
@@ -214,6 +219,14 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
             <span>
               Shifts Saved: <strong className="font-num text-slate-900">{daySummary.shiftCount}</strong>
             </span>
+            {daySummary.provisional.hasProvisionalRecords && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="inline-flex items-center px-2 py-0.5 rounded bg-amber-100 text-amber-900 font-semibold">
+                  Pending Approval: {daySummary.provisional.unapprovedReadingCount} reading(s), {daySummary.provisional.unapprovedExpenseCount} expense(s) (excluded from official totals)
+                </span>
+              </>
+            )}
           </div>
         </div>
 

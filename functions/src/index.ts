@@ -149,13 +149,68 @@ function writeAuditInTx(
   return auditRef.id;
 }
 
+import * as crypto from 'node:crypto';
+
+function getStationTodayISO(timeZone = 'Asia/Kolkata'): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: timeZone || 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+  } catch {
+    return new Date(Date.now() + 330 * 60 * 1000).toISOString().slice(0, 10);
+  }
+}
+
+function toPaise(amount: number): number {
+  return Math.round((Number.isFinite(amount) ? amount : 0) * 100);
+}
+
+function fromPaise(paise: number): number {
+  return Math.round(paise) / 100;
+}
+
+function assertNotSelfApproval(
+  caller: ResolvedCaller,
+  creatorUid: string,
+  emergencySelfApproval?: boolean,
+  emergencySelfApprovalReason?: string,
+  actionLabel = 'approve this record'
+): void {
+  if (!creatorUid || creatorUid !== caller.uid) return;
+  if (
+    caller.role === 'super_admin' &&
+    emergencySelfApproval === true &&
+    typeof emergencySelfApprovalReason === 'string' &&
+    emergencySelfApprovalReason.trim().length >= 10
+  ) {
+    return;
+  }
+  throw new HttpsError(
+    'permission-denied',
+    `Separation of duties: cannot self-${actionLabel}. Super Admin emergency self-approval requires explicit override flag and reason (>= 10 characters).`
+  );
+}
+
+/**
+ * DEFECT 2 FIX: Authoritative business-date check in station timezone.
+ * Rejects closed/verified days AND previous dates lacking an explicit authorized reopen window (`reopenApproved === true`).
+ */
 async function assertBusinessDayOpenInTx(
   tx: admin.firestore.Transaction,
   stationId: string,
   businessDate: string
 ): Promise<void> {
   const closingRef = db.collection('dailyClosings').doc(`${stationId}_${businessDate}`);
-  const closingSnap = await tx.get(closingRef);
+  const cfgRef = db.collection('stationConfig').doc(stationId);
+  const [closingSnap, cfgSnap] = await Promise.all([tx.get(closingRef), tx.get(cfgRef)]);
+  const cfg = cfgSnap.exists ? cfgSnap.data() : undefined;
+  const stationTz = (cfg?.timeZone as string) || 'Asia/Kolkata';
+  const allowFutureDates = cfg?.allowFutureDates === true;
+  const stationToday = getStationTodayISO(stationTz);
+
   if (closingSnap.exists) {
     const status = closingSnap.data()?.status;
     if (status === 'closed' || status === 'verified') {
@@ -164,6 +219,26 @@ async function assertBusinessDayOpenInTx(
         `Business day ${businessDate} is ${String(status).toUpperCase()} and read-only. Authorized reopening is required first.`
       );
     }
+  }
+
+  if (businessDate < stationToday) {
+    const reopened =
+      closingSnap.exists &&
+      closingSnap.data()?.status === 'open' &&
+      closingSnap.data()?.reopenApproved === true;
+    if (!reopened) {
+      throw new HttpsError(
+        'failed-precondition',
+        `Previous business date ${businessDate} (station today: ${stationToday}) is read-only. An Owner/Admin/Super Admin must open an audited historical correction window first.`
+      );
+    }
+  }
+
+  if (businessDate > stationToday && !allowFutureDates) {
+    throw new HttpsError(
+      'failed-precondition',
+      `Future business date ${businessDate} is not permitted unless allowFutureDates is enabled in Station Configuration.`
+    );
   }
 }
 
@@ -276,26 +351,34 @@ export const assignStaffUserRole = onCall(async (request) => {
 });
 
 /**
- * 3. Trusted Retail Shift Approval / Exceptional Unlock (Atomic + Concurrency-Safe + Separation of Duties)
+ * 3. Trusted Retail Shift Approval / Exceptional Unlock
+ * Independently recalculates nozzle-level & parent totals inside the transaction, enforces SoD & business-date rules.
  */
 export const transitionRetailShiftState = onCall(async (request) => {
   const caller = await resolveVerifiedCaller(request);
-  const { transactionId, targetStatus, expectedVersion, reason, isExceptionalUnlock } = request.data as {
+  const {
+    transactionId,
+    targetStatus,
+    expectedVersion,
+    reason,
+    isExceptionalUnlock,
+    emergencySelfApproval,
+    emergencySelfApprovalReason,
+  } = request.data as {
     transactionId: string;
     targetStatus: 'draft' | 'submitted' | 'approved';
     expectedVersion?: number;
     reason?: string;
     isExceptionalUnlock?: boolean;
+    emergencySelfApproval?: boolean;
+    emergencySelfApprovalReason?: string;
   };
 
   const txRef = db.collection('retailTransactions').doc(transactionId);
-  const readingsSnap = await db
-    .collection('retailNozzleReadings')
-    .where('transactionId', '==', transactionId)
-    .get();
+  const readingsQuery = db.collection('retailNozzleReadings').where('transactionId', '==', transactionId);
 
   await db.runTransaction(async (tx) => {
-    const snap = await tx.get(txRef);
+    const [snap, readingsSnap] = await Promise.all([tx.get(txRef), tx.get(readingsQuery)]);
     if (!snap.exists) throw new HttpsError('not-found', 'Retail shift not found.');
     const cur = snap.data()!;
     assertStationScope(caller, cur.stationId as string);
@@ -323,15 +406,68 @@ export const transitionRetailShiftState = onCall(async (request) => {
       if (cur.status !== 'submitted') {
         throw new HttpsError('failed-precondition', 'Only SUBMITTED shifts can be approved.');
       }
-      // Consistent Separation of Duties across Supervisor, Owner, and Admin
-      if (caller.role !== 'super_admin' && cur.createdBy === caller.uid) {
-        throw new HttpsError(
-          'permission-denied',
-          'Separation of duties: cannot self-approve a shift you created or submitted.'
-        );
-      }
+      assertNotSelfApproval(
+        caller,
+        String(cur.createdBy || ''),
+        emergencySelfApproval,
+        emergencySelfApprovalReason,
+        'approve a retail shift'
+      );
     }
 
+    // Independent backend recalculation of every nozzle reading & parent totals (Section 5.2)
+    let totalMsLitres = 0;
+    let totalMsAmountPaise = 0;
+    let totalHsdLitres = 0;
+    let totalHsdAmountPaise = 0;
+
+    for (const rDoc of readingsSnap.docs) {
+      const r = rDoc.data();
+      const open = Number(r.openingReading);
+      const close = Number(r.closingReading);
+      const testQty = Number(r.testingQty) || 0;
+      const rate = Number(r.sellingRate);
+      const isRollover = r.isRollover === true;
+      const meterCap = Number(r.meterCapacity) || 999999.99;
+
+      if (!Number.isFinite(open) || !Number.isFinite(close) || open < 0 || close < 0 || testQty < 0) {
+        throw new HttpsError('invalid-argument', `Invalid meter numbers on nozzle ${r.nozzleNumber || rDoc.id}.`);
+      }
+      if (!isRollover && close < open) {
+        throw new HttpsError('invalid-argument', `Closing reading < opening reading on nozzle ${r.nozzleNumber || rDoc.id}.`);
+      }
+      if (!(rate > 0)) {
+        throw new HttpsError('invalid-argument', `Missing or non-positive selling rate on nozzle ${r.nozzleNumber || rDoc.id}.`);
+      }
+      const gross = isRollover ? (meterCap - open) + close : close - open;
+      if (testQty > gross + 0.0001) {
+        throw new HttpsError('invalid-argument', `Testing quantity exceeds gross dispensed on nozzle ${r.nozzleNumber || rDoc.id}.`);
+      }
+      const net = Math.round((gross - testQty) * 1000) / 1000;
+      const amtPaise = Math.round(net * toPaise(rate));
+
+      if (r.productCode === 'MS') {
+        totalMsLitres = Math.round((totalMsLitres + net) * 1000) / 1000;
+        totalMsAmountPaise += amtPaise;
+      } else {
+        totalHsdLitres = Math.round((totalHsdLitres + net) * 1000) / 1000;
+        totalHsdAmountPaise += amtPaise;
+      }
+
+      tx.update(rDoc.ref, {
+        grossDispensedLitres: Math.round(gross * 1000) / 1000,
+        netLitres: net,
+        salesAmount: fromPaise(amtPaise),
+        status: targetStatus,
+        locked: targetStatus === 'approved',
+        recordVersion: serverVersion + 1,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedBy: caller.uid,
+      });
+    }
+
+    const totalLitres = Math.round((totalMsLitres + totalHsdLitres) * 1000) / 1000;
+    const totalAmount = fromPaise(totalMsAmountPaise + totalHsdAmountPaise);
     const nextVersion = serverVersion + 1;
     const nextLocked = targetStatus === 'approved';
     const now = admin.firestore.FieldValue.serverTimestamp();
@@ -360,23 +496,21 @@ export const transitionRetailShiftState = onCall(async (request) => {
     tx.update(txRef, {
       status: targetStatus,
       locked: nextLocked,
+      totalMsLitres,
+      totalMsAmount: fromPaise(totalMsAmountPaise),
+      totalHsdLitres,
+      totalHsdAmount: fromPaise(totalHsdAmountPaise),
+      totalLitres,
+      totalAmount,
+      readingCount: readingsSnap.size,
       recordVersion: nextVersion,
       approvalReference: approvalRef,
       unlockHistory: nextUnlockHistory,
       ...(nextLocked ? { approvedBy: caller.uid, approvedByName: caller.displayName, approvedAt: now } : {}),
+      ...(emergencySelfApproval ? { emergencySelfApproval: true, emergencySelfApprovalReason: String(emergencySelfApprovalReason || '').trim().slice(0, 300) } : {}),
       updatedAt: now,
       updatedBy: caller.uid,
     });
-
-    for (const rDoc of readingsSnap.docs) {
-      tx.update(rDoc.ref, {
-        status: targetStatus,
-        locked: nextLocked,
-        recordVersion: nextVersion,
-        updatedAt: now,
-        updatedBy: caller.uid,
-      });
-    }
 
     writeAuditInTx(tx, {
       stationId: caller.stationId,
@@ -384,11 +518,11 @@ export const transitionRetailShiftState = onCall(async (request) => {
       entityId: transactionId,
       operation: isExceptionalUnlock ? 'unlock_retail_shift' : `retail_shift_${targetStatus}`,
       businessDate: cur.businessDate as string,
-      summary: `Retail shift ${transactionId} transitioned ${cur.status} -> ${targetStatus}`,
+      summary: `Retail shift ${transactionId} transitioned ${cur.status} -> ${targetStatus} (Server recomputed: ${totalLitres} L, ₹${totalAmount})`,
       caller,
       statusBefore: cur.status as string,
       statusAfter: targetStatus,
-      reason,
+      reason: emergencySelfApproval ? `[EMERGENCY SELF-APPROVAL] ${emergencySelfApprovalReason}` : reason,
       recordVersion: nextVersion,
     });
   });
@@ -531,7 +665,9 @@ export const updateStationModulesSuperAdminOnly = onCall(async (request) => {
 
 /**
  * 6. Trusted Daily Closing State Machine (OPEN -> SUBMITTED -> CLOSED -> VERIFIED)
- * Enforces strict transitions (no skipping), separation of duties, and verifiedSnapshot preservation on reopen.
+ * DEFECT 4 FIX: Independently queries and recomputes ALL financial totals from APPROVED Firestore
+ * source records inside the transaction. Never trusts client-provided summary payloads.
+ * Also supports authorized historical reopen (setting reopenApproved = true) preserving verifiedSnapshot.
  */
 export const transitionDailyClosingState = onCall(async (request) => {
   const caller = await resolveVerifiedCaller(request);
@@ -539,35 +675,20 @@ export const transitionDailyClosingState = onCall(async (request) => {
     stationId,
     businessDate,
     targetStatus,
-    summaryPayload,
     remarks,
     reason,
     expectedVersion,
+    emergencySelfApproval,
+    emergencySelfApprovalReason,
   } = request.data as {
     stationId: string;
     businessDate: string;
     targetStatus: 'open' | 'submitted' | 'closed' | 'verified';
-    summaryPayload: {
-      msLitres: number;
-      msAmount: number;
-      hsdLitres: number;
-      hsdAmount: number;
-      totalFuelSales: number;
-      lubesSalesTotal: number;
-      cashTotal: number;
-      digitalTotal: number;
-      creditTotal: number;
-      receiptsTotal?: number;
-      advancesTotal?: number;
-      expenseTotal: number;
-      pettyCashClosing?: number;
-      expectedCash: number;
-      actualCash: number;
-      cashDifference: number;
-    };
     remarks?: string;
     reason?: string;
     expectedVersion?: number;
+    emergencySelfApproval?: boolean;
+    emergencySelfApprovalReason?: string;
   };
 
   assertStationScope(caller, stationId);
@@ -577,11 +698,49 @@ export const transitionDailyClosingState = onCall(async (request) => {
 
   const closingId = `${stationId}_${businessDate}`;
   const closingRef = db.collection('dailyClosings').doc(closingId);
+  const cfgRef = db.collection('stationConfig').doc(stationId);
+
+  const readingsQ = db.collection('retailNozzleReadings').where('stationId', '==', stationId).where('businessDate', '==', businessDate);
+  const collectionsQ = db.collection('collections').where('stationId', '==', stationId).where('businessDate', '==', businessDate);
+  const creditQ = db.collection('creditLedger').where('stationId', '==', stationId).where('businessDate', '==', businessDate);
+  const expensesQ = db.collection('expenses').where('stationId', '==', stationId).where('businessDate', '==', businessDate);
+  const denomQ = db.collection('cashDenominations').where('stationId', '==', stationId).where('businessDate', '==', businessDate);
+  const pettyQ = db.collection('pettyCashMovements').where('stationId', '==', stationId).where('businessDate', '==', businessDate);
+  const lubeTxQ = db.collection('lubricantTransactions').where('stationId', '==', stationId).where('businessDate', '==', businessDate);
+  const lube2TQ = db.collection('lubricant2TMeterReadings').where('stationId', '==', stationId).where('businessDate', '==', businessDate);
+
+  let computedSummary: Record<string, unknown> = {};
 
   await db.runTransaction(async (tx) => {
-    const snap = await tx.get(closingRef);
+    const [
+      snap,
+      cfgSnap,
+      readingsSnap,
+      collectionsSnap,
+      creditSnap,
+      expensesSnap,
+      denomSnap,
+      pettySnap,
+      lubeTxSnap,
+      lube2TSnap,
+    ] = await Promise.all([
+      tx.get(closingRef),
+      tx.get(cfgRef),
+      tx.get(readingsQ),
+      tx.get(collectionsQ),
+      tx.get(creditQ),
+      tx.get(expensesQ),
+      tx.get(denomQ),
+      tx.get(pettyQ),
+      tx.get(lubeTxQ),
+      tx.get(lube2TQ),
+    ]);
+
     const cur = snap.exists ? snap.data()! : null;
     const currentStatus = (cur?.status as string) || 'open';
+    const cfg = cfgSnap.exists ? cfgSnap.data() : undefined;
+    const stationTz = (cfg?.timeZone as string) || 'Asia/Kolkata';
+    const stationToday = getStationTodayISO(stationTz);
 
     const serverVersion = typeof cur?.recordVersion === 'number' ? cur.recordVersion : 0;
     if (cur && typeof expectedVersion === 'number' && expectedVersion !== serverVersion) {
@@ -591,10 +750,17 @@ export const transitionDailyClosingState = onCall(async (request) => {
       );
     }
 
+    const isHistoricalReopen =
+      targetStatus === 'open' &&
+      (currentStatus === 'closed' || currentStatus === 'verified' || (!cur && businessDate < stationToday));
+
     // Strict state machine — NO skipping
     if (targetStatus === 'submitted') {
       if (currentStatus !== 'open') {
         throw new HttpsError('failed-precondition', `Cannot submit day from status "${currentStatus}".`);
+      }
+      if (businessDate < stationToday && !(cur?.reopenApproved === true)) {
+        throw new HttpsError('failed-precondition', `Previous business date ${businessDate} requires authorized historical reopen first.`);
       }
     } else if (targetStatus === 'closed') {
       requireRoles(caller, ['supervisor_manager', 'owner', 'admin', 'super_admin'], 'closeBusinessDay');
@@ -605,9 +771,7 @@ export const transitionDailyClosingState = onCall(async (request) => {
         );
       }
       const submitter = (cur?.submittedBy as string) || (cur?.createdBy as string) || '';
-      if (caller.role !== 'super_admin' && submitter === caller.uid) {
-        throw new HttpsError('permission-denied', 'Separation of duties: submitter cannot self-close the business day.');
-      }
+      assertNotSelfApproval(caller, submitter, emergencySelfApproval, emergencySelfApprovalReason, 'close the business day');
     } else if (targetStatus === 'verified') {
       requireRoles(caller, ['owner', 'admin', 'super_admin'], 'verifyBusinessDay');
       if (currentStatus !== 'closed') {
@@ -617,29 +781,197 @@ export const transitionDailyClosingState = onCall(async (request) => {
         );
       }
       const closer = (cur?.closedBy as string) || '';
-      if (caller.role !== 'super_admin' && closer === caller.uid) {
-        throw new HttpsError('permission-denied', 'Separation of duties: closer cannot self-verify the business day.');
-      }
+      assertNotSelfApproval(caller, closer, emergencySelfApproval, emergencySelfApprovalReason, 'verify the business day');
     } else if (targetStatus === 'open') {
       if (currentStatus === 'submitted') {
         requireRoles(caller, ['supervisor_manager', 'owner', 'admin', 'super_admin'], 'returnSubmittedDay');
-      } else if (currentStatus === 'closed' || currentStatus === 'verified') {
+      } else if (isHistoricalReopen) {
         requireRoles(caller, ['owner', 'admin', 'super_admin'], 'reopenBusinessDay');
         if (!reason || reason.trim().length < 5) {
-          throw new HttpsError('invalid-argument', 'Mandatory reason (>= 5 characters) required to reopen a closed/verified day.');
+          throw new HttpsError('invalid-argument', 'Mandatory reason (>= 5 characters) required to reopen a closed/verified/historical day.');
         }
       }
     }
 
+    // INDEPENDENT SERVER RECOMPUTATION FROM APPROVED SOURCE RECORDS (Integer Paise)
+    const digestItems: string[] = [];
+    let msLitres = 0;
+    let msAmountPaise = 0;
+    let hsdLitres = 0;
+    let hsdAmountPaise = 0;
+    for (const d of readingsSnap.docs) {
+      const r = d.data();
+      if (r.status !== 'approved' && r.locked !== true) continue;
+      digestItems.push(`r:${d.id}:v${r.recordVersion ?? 1}`);
+      const net = Number(r.netLitres) || 0;
+      const amtPaise = toPaise(Number(r.salesAmount) || 0);
+      if (r.productCode === 'MS') {
+        msLitres = Math.round((msLitres + net) * 1000) / 1000;
+        msAmountPaise += amtPaise;
+      } else {
+        hsdLitres = Math.round((hsdLitres + net) * 1000) / 1000;
+        hsdAmountPaise += amtPaise;
+      }
+    }
+    const fuelSalesPaise = msAmountPaise + hsdAmountPaise;
+
+    let cashTotalPaise = 0;
+    let digitalTotalPaise = 0;
+    let upiTotalPaise = 0;
+    let cardTotalPaise = 0;
+    let creditColReceivablesPaise = 0;
+    let explicitReceiptsPaise = 0;
+    for (const d of collectionsSnap.docs) {
+      const c = d.data();
+      if (c.status === 'reversed' || c.settlementStatus === 'reversed' || c.settlementStatus === 'rejected') continue;
+      digestItems.push(`c:${d.id}:v${c.recordVersion ?? 1}`);
+      const p = toPaise(Number(c.amount) || 0);
+      if (c.modeCategory === 'cash') {
+        cashTotalPaise += p;
+        if (c.paymentPurpose === 'other_receipt' || c.paymentPurpose === 'credit_recovery') {
+          explicitReceiptsPaise += p;
+        }
+      } else if (c.modeCategory === 'digital') {
+        digitalTotalPaise += p;
+        if (c.paymentChannel === 'card_pos') cardTotalPaise += p;
+        else upiTotalPaise += p;
+      } else if (c.modeCategory === 'credit') {
+        creditColReceivablesPaise += p;
+      }
+    }
+
+    let creditLedgerSalesPaise = 0;
+    let creditLedgerCollectionsPaise = 0;
+    for (const d of creditSnap.docs) {
+      const l = d.data();
+      if (l.status !== 'posted') continue;
+      digestItems.push(`cl:${d.id}:v${l.recordVersion ?? 1}`);
+      const p = toPaise(Number(l.amount) || 0);
+      if (l.entryType === 'credit_sale') creditLedgerSalesPaise += p;
+      else if (l.entryType === 'credit_collection') creditLedgerCollectionsPaise += p;
+    }
+
+    const creditSalesPaise = creditLedgerSalesPaise > 0 ? creditLedgerSalesPaise : creditColReceivablesPaise;
+    const receiptsPaise = creditLedgerCollectionsPaise > 0 ? creditLedgerCollectionsPaise : explicitReceiptsPaise;
+
+    let cashDrawerExpensesPaise = 0;
+    let pettyCashExpensesPaise = 0;
+    let bankDigitalExpensesPaise = 0;
+    let advancesPaise = 0;
+    let totalExpensesPaise = 0;
+    for (const d of expensesSnap.docs) {
+      const e = d.data();
+      if (e.status !== 'approved' && e.status !== 'locked' && e.locked !== true) continue;
+      if (e.status === 'reversed' || e.status === 'cancelled') continue;
+      digestItems.push(`e:${d.id}:v${e.recordVersion ?? 1}`);
+      const p = toPaise(Number(e.amount) || 0);
+      const catLower = String(e.categoryName || '').trim().toLowerCase();
+      const isAdv = e.isAdvance === true || catLower === 'advance' || catLower === 'advances' || catLower === 'staff advance';
+      if (isAdv) {
+        advancesPaise += p;
+      } else {
+        totalExpensesPaise += p;
+        if (e.custodySource === 'petty_cash') pettyCashExpensesPaise += p;
+        else if (e.custodySource === 'bank' || e.custodySource === 'digital') bankDigitalExpensesPaise += p;
+        else if (e.custodySource === 'cash_drawer' || e.modeCategory === 'cash') cashDrawerExpensesPaise += p;
+        else bankDigitalExpensesPaise += p;
+      }
+    }
+
+    const pettyFloatPaise = toPaise(Number(cfg?.pettyCashFloatAmount ?? 5000));
+    let pettyReplPaise = 0;
+    let pettyRetPaise = 0;
+    let pettyAdjPaise = 0;
+    for (const d of pettySnap.docs) {
+      const m = d.data();
+      if (m.status !== 'approved') continue;
+      digestItems.push(`pm:${d.id}:v${m.recordVersion ?? 1}`);
+      const p = toPaise(Math.abs(Number(m.amount) || 0));
+      if (m.movementType === 'replenishment') pettyReplPaise += p;
+      else if (m.movementType === 'return_to_drawer') pettyRetPaise += p;
+      else if (m.movementType === 'adjustment') pettyAdjPaise += toPaise(Number(m.amount) || 0);
+    }
+    const pettyCashClosingPaise = pettyFloatPaise + pettyReplPaise - pettyCashExpensesPaise - pettyRetPaise + pettyAdjPaise;
+
+    let lubesSalesPaise = 0;
+    let lubesCashPaise = 0;
+    for (const d of lubeTxSnap.docs) {
+      const t = d.data();
+      if (t.entryType !== 'sale' || (t.status !== 'approved' && t.locked !== true)) continue;
+      digestItems.push(`lt:${d.id}:v${t.recordVersion ?? 1}`);
+      const p = toPaise(Number(t.totalAmount) || 0);
+      lubesSalesPaise += p;
+      if (t.paymentChannel === 'cash') lubesCashPaise += p;
+    }
+    for (const d of lube2TSnap.docs) {
+      const r = d.data();
+      if (r.status !== 'approved' && r.locked !== true) continue;
+      digestItems.push(`l2t:${d.id}:v${r.recordVersion ?? 1}`);
+      const p = toPaise(Number(r.salesAmount) || 0);
+      lubesSalesPaise += p;
+      if (r.paymentChannel === 'cash') lubesCashPaise += p;
+    }
+
+    // Authoritative Workbook E42 Expected Cash Formula (Approved Sources Only)
+    const expectedCashPaise =
+      fuelSalesPaise > 0
+        ? fuelSalesPaise + receiptsPaise - digitalTotalPaise - advancesPaise - creditSalesPaise - cashDrawerExpensesPaise
+        : cashTotalPaise - cashDrawerExpensesPaise;
+
+    // Authoritative Physical Cash from Cash Denomination record
+    const denomDoc = denomSnap.docs[0];
+    const denomData = denomDoc?.data();
+    const hasDenom = Boolean(denomDoc);
+    if (denomDoc) {
+      digestItems.push(`dn:${denomDoc.id}:v${denomData?.recordVersion ?? 1}:${denomData?.status}`);
+    }
+    if ((targetStatus === 'closed' || targetStatus === 'verified') && expectedCashPaise > 0 && !hasDenom) {
+      throw new HttpsError('failed-precondition', 'Cannot close/verify business day without a recorded physical cash denomination count.');
+    }
+    const actualCashPaise = hasDenom ? toPaise(Number(denomData?.physicalCashTotal) || 0) : 0;
+    const cashDifferencePaise = hasDenom ? actualCashPaise - expectedCashPaise : 0;
+
+    digestItems.sort();
+    const sourceRecordDigest = crypto.createHash('sha256').update(digestItems.join('|')).digest('hex');
+
+    computedSummary = {
+      msLitres,
+      msAmount: fromPaise(msAmountPaise),
+      hsdLitres,
+      hsdAmount: fromPaise(hsdAmountPaise),
+      totalFuelSales: fromPaise(fuelSalesPaise),
+      cashCollections: fromPaise(cashTotalPaise),
+      digitalCollections: fromPaise(digitalTotalPaise),
+      upiCollections: fromPaise(upiTotalPaise),
+      cardPosCollections: fromPaise(cardTotalPaise),
+      creditSales: fromPaise(creditSalesPaise),
+      creditCollections: fromPaise(creditLedgerCollectionsPaise),
+      receiptsTotal: fromPaise(receiptsPaise),
+      advancesTotal: fromPaise(advancesPaise),
+      lubricantsCash: fromPaise(lubesCashPaise),
+      lubricantsSales: fromPaise(lubesSalesPaise),
+      totalCollections: fromPaise(cashTotalPaise + digitalTotalPaise + creditColReceivablesPaise),
+      totalExpenses: fromPaise(totalExpensesPaise),
+      cashDrawerExpenses: fromPaise(cashDrawerExpensesPaise),
+      pettyCashExpenses: fromPaise(pettyCashExpensesPaise),
+      bankDigitalExpenses: fromPaise(bankDigitalExpensesPaise),
+      pettyCashFloat: fromPaise(pettyFloatPaise),
+      pettyCashClosing: fromPaise(pettyCashClosingPaise),
+      expectedCash: fromPaise(expectedCashPaise),
+      actualCash: fromPaise(actualCashPaise),
+      cashDifference: fromPaise(cashDifferencePaise),
+      computedByServer: true,
+      sourceRecordDigest,
+    };
+
     const now = admin.firestore.FieldValue.serverTimestamp();
     const nextVersion = serverVersion + 1;
-    const isReopen = (currentStatus === 'closed' || currentStatus === 'verified') && targetStatus === 'open';
     const existingReopenHistory = Array.isArray(cur?.reopenHistory) ? [...cur!.reopenHistory] : [];
     const existingVerifiedHistory = Array.isArray(cur?.verifiedSnapshotHistory)
       ? [...cur!.verifiedSnapshotHistory]
       : [];
 
-    if (isReopen) {
+    if (isHistoricalReopen) {
       existingReopenHistory.push({
         unlockReference: `reopen_${Date.now()}`,
         reason: String(reason || '').trim().slice(0, 300),
@@ -659,13 +991,17 @@ export const transitionDailyClosingState = onCall(async (request) => {
     const verifiedSnapshot =
       targetStatus === 'verified'
         ? {
-            snapshotId: `vsnap_${Date.now()}`,
             verifiedAt: new Date().toISOString(),
-            verifiedByUid: caller.uid,
+            verifiedBy: caller.uid,
             verifiedByName: caller.displayName,
-            verifiedByRole: caller.role,
             recordVersion: nextVersion,
-            ...summaryPayload,
+            sourceRecordDigest,
+            msLitres,
+            hsdLitres,
+            totalFuelSales: fromPaise(fuelSalesPaise),
+            expectedCash: fromPaise(expectedCashPaise),
+            actualCash: fromPaise(actualCashPaise),
+            cashDifference: fromPaise(cashDifferencePaise),
           }
         : cur?.verifiedSnapshot;
 
@@ -678,7 +1014,8 @@ export const transitionDailyClosingState = onCall(async (request) => {
       businessDate,
       status: targetStatus,
       locked: targetStatus === 'closed' || targetStatus === 'verified',
-      ...summaryPayload,
+      reopenApproved: isHistoricalReopen ? true : (targetStatus === 'open' ? Boolean(cur?.reopenApproved) : false),
+      ...computedSummary,
       remarks: String(remarks || '').trim().slice(0, 400),
       recordVersion: nextVersion,
       reopenHistory: existingReopenHistory,
@@ -687,7 +1024,8 @@ export const transitionDailyClosingState = onCall(async (request) => {
       ...(targetStatus === 'submitted' ? { submittedBy: caller.uid, submittedAt: now } : {}),
       ...(targetStatus === 'closed' ? { closedBy: caller.uid, closedAt: now } : {}),
       ...(targetStatus === 'verified' ? { verifiedBy: caller.uid, verifiedAt: now } : {}),
-      ...(isReopen ? { reopenReason: String(reason || '').trim().slice(0, 300) } : {}),
+      ...(isHistoricalReopen ? { reopenReason: String(reason || '').trim().slice(0, 300) } : {}),
+      ...(emergencySelfApproval ? { emergencySelfApproval: true, emergencySelfApprovalReason: String(emergencySelfApprovalReason || '').trim().slice(0, 300) } : {}),
       updatedAt: now,
       updatedBy: caller.uid,
     };
@@ -706,22 +1044,22 @@ export const transitionDailyClosingState = onCall(async (request) => {
       stationId,
       entityType: 'dailyClosing',
       entityId: closingId,
-      operation: isReopen ? 'reopen_business_day' : `daily_closing_${targetStatus}`,
+      operation: isHistoricalReopen ? 'reopen_business_day' : `daily_closing_${targetStatus}`,
       businessDate,
-      summary: `Business day ${businessDate} transitioned ${currentStatus} -> ${targetStatus} (Exp ₹${summaryPayload.expectedCash}, Act ₹${summaryPayload.actualCash}, Diff ₹${summaryPayload.cashDifference})`,
+      summary: `Business day ${businessDate} transitioned ${currentStatus} -> ${targetStatus} [Server-Recomputed Exp ₹${computedSummary.expectedCash}, Act ₹${computedSummary.actualCash}, Diff ₹${computedSummary.cashDifference}]`,
       caller,
       statusBefore: currentStatus,
       statusAfter: targetStatus,
-      reason: reason || remarks,
+      reason: emergencySelfApproval ? `[EMERGENCY SELF-APPROVAL] ${emergencySelfApprovalReason}` : (reason || remarks),
       recordVersion: nextVersion,
     });
   });
 
-  return { ok: true, closingId, status: targetStatus };
+  return { ok: true, closingId, status: targetStatus, summary: computedSummary };
 });
 
 /**
- * 7. Atomic Credit Settlement (Server-Side Balance Check + Deterministic UTR Lock)
+ * 7. Atomic Credit Settlement (DEFECT 6 FIX: Transactional Balance Read + Customer Lock + Deterministic Idempotency)
  */
 export const postCreditSettlement = onCall(async (request) => {
   const caller = await resolveVerifiedCaller(request);
@@ -734,6 +1072,7 @@ export const postCreditSettlement = onCall(async (request) => {
     paymentModeName,
     receiptNo,
     utrReference,
+    idempotencyKey: clientKey,
     notes,
   } = request.data as {
     stationId: string;
@@ -744,6 +1083,7 @@ export const postCreditSettlement = onCall(async (request) => {
     paymentModeName: string;
     receiptNo?: string;
     utrReference?: string;
+    idempotencyKey?: string;
     notes?: string;
   };
 
@@ -753,38 +1093,52 @@ export const postCreditSettlement = onCall(async (request) => {
   }
 
   const normUtr = normalizeUtr(utrReference);
-  const ledgerSnap = await db
+  const settlePaise = toPaise(amount);
+  const rawKey = (clientKey && clientKey.trim()) || `${stationId}_${customerId}_${businessDate}_${normUtr || receiptNo || settlePaise}`;
+  const deterministicKey = `credit_settle_${rawKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96)}`;
+  const entryId = deterministicKey;
+
+  const entryRef = db.collection('creditLedger').doc(entryId);
+  const custRef = db.collection('creditCustomers').doc(customerId);
+  const utrRef = normUtr ? db.collection('utrRegistry').doc(`${stationId}_${normUtr}`) : null;
+  const ledgerQuery = db
     .collection('creditLedger')
     .where('stationId', '==', stationId)
-    .where('customerId', '==', customerId)
-    .get();
+    .where('customerId', '==', customerId);
 
-  const entryRef = db.collection('creditLedger').doc();
-  const utrRef = normUtr ? db.collection('utrRegistry').doc(`${stationId}_${normUtr}`) : null;
+  let remainingOutstanding = 0;
 
   await db.runTransaction(async (tx) => {
     await assertBusinessDayOpenInTx(tx, stationId, businessDate);
-    if (utrRef) {
-      const utrSnap = await tx.get(utrRef);
-      if (utrSnap.exists) {
-        throw new HttpsError('already-exists', `Duplicate UTR blocked: ${normUtr} is already used.`);
-      }
+
+    // ALL reads MUST execute inside the transaction so concurrent settlements strictly serialize!
+    const [existingEntrySnap, custSnap, ledgerSnap, utrSnap] = await Promise.all([
+      tx.get(entryRef),
+      tx.get(custRef),
+      tx.get(ledgerQuery),
+      utrRef ? tx.get(utrRef) : Promise.resolve(null),
+    ]);
+
+    if (existingEntrySnap.exists) {
+      throw new HttpsError('already-exists', `Duplicate settlement blocked (idempotencyKey: ${deterministicKey}).`);
+    }
+    if (utrSnap && utrSnap.exists) {
+      throw new HttpsError('already-exists', `Duplicate UTR blocked: ${normUtr} is already used.`);
     }
 
-    // Authoritative ledger balance computation
+    // Authoritative ledger balance computation from strictly 'posted' entries INSIDE transaction
     let salesPaise = 0;
     let collectionsPaise = 0;
     let adjustmentsPaise = 0;
     for (const d of ledgerSnap.docs) {
       const row = d.data();
-      if (row.status === 'reversed') continue;
-      const p = Math.round((Number(row.amount) || 0) * 100);
+      if (row.status !== 'posted') continue;
+      const p = toPaise(Number(row.amount) || 0);
       if (row.entryType === 'credit_sale') salesPaise += p;
       else if (row.entryType === 'credit_collection') collectionsPaise += p;
       else if (row.entryType === 'adjustment') adjustmentsPaise += p;
     }
     const outstandingPaise = Math.max(0, salesPaise - collectionsPaise + adjustmentsPaise);
-    const settlePaise = Math.round(amount * 100);
     if (settlePaise > outstandingPaise) {
       throw new HttpsError(
         'failed-precondition',
@@ -792,8 +1146,9 @@ export const postCreditSettlement = onCall(async (request) => {
       );
     }
 
+    const nextOutstandingPaise = outstandingPaise - settlePaise;
+    remainingOutstanding = fromPaise(nextOutstandingPaise);
     const now = admin.firestore.FieldValue.serverTimestamp();
-    const idempotencyKey = `credit_settle_${stationId}_${customerId}_${businessDate}_${normUtr || receiptNo || entryRef.id}`;
 
     tx.set(entryRef, {
       stationId,
@@ -801,12 +1156,12 @@ export const postCreditSettlement = onCall(async (request) => {
       customerId,
       customerName: String(customerName || '').trim().slice(0, 120),
       entryType: 'credit_collection',
-      amount: settlePaise / 100,
+      amount: fromPaise(settlePaise),
       paymentModeName: String(paymentModeName || 'Cash').trim().slice(0, 60),
       receiptNo: String(receiptNo || '').trim().slice(0, 60),
       utrReference: normUtr,
       normalizedUtr: normUtr,
-      idempotencyKey,
+      idempotencyKey: deterministicKey,
       status: 'posted',
       notes: String(notes || '').trim().slice(0, 300),
       recordVersion: 1,
@@ -816,13 +1171,25 @@ export const postCreditSettlement = onCall(async (request) => {
       updatedBy: caller.uid,
     });
 
+    // Atomically bump customer ledgerVersion so concurrent transactions targeting the same customer serialize cleanly
+    if (custSnap.exists) {
+      const prevVer = typeof custSnap.data()?.ledgerVersion === 'number' ? custSnap.data()!.ledgerVersion : 0;
+      tx.update(custRef, {
+        cachedOutstandingBalance: remainingOutstanding,
+        ledgerVersion: prevVer + 1,
+        lastSettlementAt: now,
+        updatedAt: now,
+        updatedBy: caller.uid,
+      });
+    }
+
     if (utrRef) {
       tx.set(utrRef, {
         stationId,
         normalizedUtr: normUtr,
         entityType: 'creditLedger',
-        entityId: entryRef.id,
-        amount: settlePaise / 100,
+        entityId: entryId,
+        amount: fromPaise(settlePaise),
         businessDate,
         settledBy: caller.uid,
         settledByRole: caller.role,
@@ -833,14 +1200,14 @@ export const postCreditSettlement = onCall(async (request) => {
     writeAuditInTx(tx, {
       stationId,
       entityType: 'creditLedger',
-      entityId: entryRef.id,
+      entityId: entryId,
       operation: 'post_credit_settlement',
       businessDate,
-      summary: `Credit settlement ₹${(settlePaise / 100).toFixed(2)} for ${customerName}${normUtr ? ` (UTR ${normUtr})` : ''}`,
+      summary: `Credit settlement ₹${fromPaise(settlePaise).toFixed(2)} for ${customerName}${normUtr ? ` (UTR ${normUtr})` : ''} (Remaining: ₹${remainingOutstanding.toFixed(2)})`,
       caller,
-      idempotencyKey,
+      idempotencyKey: deterministicKey,
     });
   });
 
-  return { ok: true, entryId: entryRef.id };
+  return { ok: true, entryId, idempotencyKey: deterministicKey, remainingOutstanding };
 });

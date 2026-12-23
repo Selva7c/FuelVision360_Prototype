@@ -26,7 +26,7 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { canAccessScreen, ROLE_LABELS } from '../utils/calculations';
+import { canAccessScreen, getStationTodayISO, ROLE_LABELS } from '../utils/calculations';
 import { recordSystemError } from '../services/firestoreService';
 import type {
   AdminTabVisibilityMap,
@@ -73,6 +73,8 @@ interface AppShellProps {
   onSelectScreen: (screen: AppScreenId) => void;
   businessDate: string;
   onChangeBusinessDate: (date: string) => void;
+  stationTimeZone?: string;
+  isDayReopened?: boolean;
   modules: ModuleConfig;
   roleModuleAccess?: RoleModuleAccessMap;
   adminTabVisibility?: AdminTabVisibilityMap;
@@ -90,6 +92,8 @@ export const AppShell: React.FC<AppShellProps> = ({
   onSelectScreen,
   businessDate,
   onChangeBusinessDate,
+  stationTimeZone = 'Asia/Kolkata',
+  isDayReopened = false,
   modules,
   roleModuleAccess,
   adminTabVisibility,
@@ -101,6 +105,9 @@ export const AppShell: React.FC<AppShellProps> = ({
   onSignOut,
   children,
 }) => {
+  const stationToday = getStationTodayISO(stationTimeZone);
+  const isHistoricalDate = businessDate < stationToday;
+  const isFutureDate = businessDate > stationToday;
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
@@ -355,6 +362,30 @@ export const AppShell: React.FC<AppShellProps> = ({
                 <span className="hidden xl:inline text-xs font-num text-slate-500 whitespace-nowrap">
                   ({formatDateDDMMYYYY(businessDate)})
                 </span>
+                {isHistoricalDate && (
+                  <span
+                    className={`hidden md:inline-flex items-center px-2 py-0.5 text-[11px] font-semibold rounded whitespace-nowrap ${
+                      isDayReopened
+                        ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                        : 'bg-slate-100 text-slate-700 border border-slate-300'
+                    }`}
+                    title={
+                      isDayReopened
+                        ? `Historical date ${formatDateDDMMYYYY(businessDate)} has an audited reopen authorization.`
+                        : `Historical date before station today (${formatDateDDMMYYYY(stationToday)} IST). Operational writes require audited reopen.`
+                    }
+                  >
+                    {isDayReopened ? 'Reopened Historical' : 'Historical Read-Only'}
+                  </span>
+                )}
+                {isFutureDate && (
+                  <span
+                    className="hidden md:inline-flex items-center px-2 py-0.5 text-[11px] font-semibold rounded bg-red-100 text-red-900 border border-red-300 whitespace-nowrap"
+                    title={`Future date ahead of station today (${formatDateDDMMYYYY(stationToday)} IST). Writes blocked unless future dates are explicitly enabled.`}
+                  >
+                    Future Date
+                  </span>
+                )}
               </div>
             )}
 

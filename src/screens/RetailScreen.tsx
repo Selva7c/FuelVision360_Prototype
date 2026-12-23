@@ -59,6 +59,7 @@ interface DraftRow {
   dispenserId: string;
   dispenserName: string;
   nozzleNumber: string;
+  tankId?: string;
   productCode: 'MS' | 'HSD';
   openingReading: string;
   suggestedOpeningReading?: number;
@@ -175,6 +176,7 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
         dispenserId: noz.dispenserId,
         dispenserName: noz.dispenserName,
         nozzleNumber: noz.nozzleNumber,
+        tankId: noz.tankId,
         productCode: noz.productCode,
         openingReading: String(carryover.suggestedOpening),
         suggestedOpeningReading: carryover.suggestedOpening,
@@ -206,6 +208,7 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
       setOperatorName(selectedTx.operatorName);
       setRemarks(selectedTx.remarks || '');
       const txReadings = readings.filter((r) => r.transactionId === selectedTx.id);
+      const nozzleTankMap = new Map(masterData.nozzles.map((n) => [n.id, n.tankId]));
       setRows(
         txReadings.map((r) => ({
           localId: r.id,
@@ -214,6 +217,7 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
           dispenserId: r.dispenserId,
           dispenserName: r.dispenserName,
           nozzleNumber: r.nozzleNumber,
+          tankId: r.tankId || nozzleTankMap.get(r.nozzleId),
           productCode: r.productCode,
           openingReading: String(r.openingReading),
           suggestedOpeningReading: r.suggestedOpeningReading,
@@ -432,6 +436,7 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
       dispenserName: row.dispenserName,
       nozzleId: row.nozzleId,
       nozzleNumber: row.nozzleNumber,
+      tankId: row.tankId,
       productCode: row.productCode,
       openingReading: Number(row.openingReading),
       closingReading: Number(row.closingReading),
@@ -1210,7 +1215,6 @@ export const TankStockScreen: React.FC<TankStockScreenProps> = ({
 
   const tankCalcs = useMemo(() => {
     return activeTanks.map((tank) => {
-      const sameProductCount = activeTanks.filter((t) => t.productCode === tank.productCode).length;
       return calculateTankBookAndVariance({
         tank,
         businessDate,
@@ -1218,10 +1222,11 @@ export const TankStockScreen: React.FC<TankStockScreenProps> = ({
         readings,
         stockAdjustments,
         tankDips,
-        totalTanksForProduct: sameProductCount,
+        nozzles: masterData.nozzles,
+        allProductTanks: activeTanks,
       });
     });
-  }, [activeTanks, businessDate, tankerReceipts, readings, stockAdjustments, tankDips]);
+  }, [activeTanks, masterData.nozzles, businessDate, tankerReceipts, readings, stockAdjustments, tankDips]);
 
   const currentTankCalc = useMemo(
     () => tankCalcs.find((c) => c.tankId === selectedTank?.id) ?? null,
@@ -1409,6 +1414,13 @@ export const TankStockScreen: React.FC<TankStockScreenProps> = ({
               )}
             </div>
 
+            {tc.mappingError && (
+              <div className="mt-3 p-2.5 rounded border border-red-300 bg-red-50 text-red-900 text-xs flex items-start gap-2">
+                <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-red-700" />
+                <span>{tc.mappingError}</span>
+              </div>
+            )}
+
             <div className="mt-4 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
               <div>
                 <div className="text-slate-500">Opening Book</div>
@@ -1564,7 +1576,16 @@ export const TankStockScreen: React.FC<TankStockScreenProps> = ({
               />
               <button
                 type="submit"
-                disabled={saving || Boolean(receiptValidation?.blocked)}
+                disabled={
+                  saving ||
+                  Boolean(receiptValidation?.blocked) ||
+                  Boolean(receiptValidation?.requiresExceptionReview)
+                }
+                title={
+                  receiptValidation?.requiresExceptionReview
+                    ? 'Tank capacity exceeded — use the Route to Exceptional Review button above with a mandatory reason.'
+                    : undefined
+                }
                 className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-md hover:bg-slate-800 disabled:opacity-50"
               >
                 <Plus className="w-3.5 h-3.5" />

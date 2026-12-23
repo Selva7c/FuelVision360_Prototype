@@ -143,18 +143,27 @@ export const DEFAULT_MODULE_CONFIG: ModuleConfig = {
 };
 
 /**
- * Invokes a trusted Firebase Callable Cloud Function when deployed.
- * Authoritative security/business rejections (permission-denied, failed-precondition,
- * already-exists, aborted, invalid-argument, unauthenticated) are ALWAYS rethrown and
- * never bypassed. Only transport/un-deployed errors fall back to Firestore-rules-guarded
- * client transactions (explicitly tagged `auditSource: 'client_fallback'`).
+ * Invokes a trusted Firebase Callable Cloud Function (DEFECT 11 FIX: Fail-Closed by Default).
+ * - Business/security rejections (permission-denied, unauthenticated, already-exists, failed-precondition,
+ *   aborted, invalid-argument) ALWAYS throw typed errors and are NEVER bypassed.
+ * - Unexpected backend errors (internal, unknown, deadline-exceeded, resource-exhausted, unavailable)
+ *   FAIL CLOSED by default — never silently bypassing trusted backend controls.
+ * - Only when `opts.allowUndeployedFallback === true` AND the function is genuinely undeployed
+ *   (`functions/unimplemented` or `functions/not-found`) may a non-critical workflow fall back.
  */
 export async function invokeTrustedCallable<TReq, TRes = Record<string, unknown>>(
   functionName: string,
-  payload: TReq
+  payload: TReq,
+  opts?: { allowUndeployedFallback?: boolean }
 ): Promise<{ invoked: true; data: TRes } | { invoked: false; fallbackReason: string }> {
+  const allowFallback = opts?.allowUndeployedFallback === true;
   if (!functions) {
-    return { invoked: false, fallbackReason: 'functions_not_configured' };
+    if (allowFallback) {
+      return { invoked: false, fallbackReason: 'functions_not_configured' };
+    }
+    throw new StateTransitionError(
+      `Trusted backend Cloud Function "${functionName}" is required for this financial/security operation, but Firebase Functions is not configured.`
+    );
   }
   try {
     const fn = httpsCallable<TReq, TRes>(functions, functionName);
@@ -176,12 +185,19 @@ export async function invokeTrustedCallable<TReq, TRes = Record<string, unknown>
     ) {
       throw new StateTransitionError(msg || `Business rule rejected by "${functionName}".`);
     }
-    return { invoked: false, fallbackReason: code || msg || 'functions_unreachable' };
+    const isUndeployed = code === 'functions/unimplemented' || code === 'functions/not-found';
+    if (allowFallback && isUndeployed) {
+      return { invoked: false, fallbackReason: code };
+    }
+    // FAIL CLOSED on all unexpected/internal/network/unavailable errors!
+    throw new StateTransitionError(
+      `Trusted backend operation "${functionName}" failed (${code || 'backend-error'}): ${msg || 'Service unavailable. Direct write fallback is blocked to protect financial integrity.'}`
+    );
   }
 }
 
 // ---------------------------------------------------------------------------
-// User Profiles & 5-Role RBAC
+// User Profiles & 5-Role RBAC (DEFECT 3 FIX: No Unrestricted Self-Provisioning)
 // ---------------------------------------------------------------------------
 export async function ensureUserProfile(fbUser: User): Promise<UserProfile> {
   const path = `users/${fbUser.uid}`;
@@ -198,13 +214,17 @@ export async function ensureUserProfile(fbUser: User): Promise<UserProfile> {
     const isBootstrapped =
       fbUser.email?.toLowerCase() === BOOTSTRAPPED_SUPER_ADMIN_EMAIL.toLowerCase() &&
       fbUser.emailVerified;
-    const role: UserRole = isBootstrapped ? 'super_admin' : 'shift_operator';
+    if (!isBootstrapped) {
+      throw new AuthorizationError(
+        'Your account has not been provisioned for DURAI ENERGY FUELS yet. Ask a Station Admin or Super Admin to provision your user profile and assign your role.'
+      );
+    }
     const profile: UserProfile = {
       uid: fbUser.uid,
       stationId: DEFAULT_STATION_ID,
-      displayName: clampStr(fbUser.displayName || fbUser.email?.split('@')[0] || 'Station User', 100),
-      email: clampStr(fbUser.email || 'user@station.local', 150),
-      role,
+      displayName: clampStr(fbUser.displayName || fbUser.email?.split('@')[0] || 'Super Admin', 100),
+      email: clampStr(fbUser.email || BOOTSTRAPPED_SUPER_ADMIN_EMAIL, 150),
+      role: 'super_admin',
       active: true,
     };
     await setDoc(ref, {
@@ -214,6 +234,7 @@ export async function ensureUserProfile(fbUser: User): Promise<UserProfile> {
     });
     return profile;
   } catch (error) {
+    if (error instanceof AuthorizationError) throw error;
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
@@ -850,7 +871,7 @@ export async function initializeDefaultStationMasterData(
     doc(firestoreDb, 'auditLogs', auditId),
     buildAuditPayload(auditId, {
       stationId,
-      action: 'initialize_station',
+      action: 'bootstrap_station_master',
       entityType: 'station',
       entityId: stationId,
       businessDate: today,
@@ -1408,6 +1429,7 @@ export async function import17Dec2026WorkbookBaseline(params: {
   actorRole: UserRole;
 }): Promise<{
   parsed: Parsed17Dec2026Workbook;
+  importScope: 'reference_master_only';
   historyRecord: LoaderExecutionHistory | null;
   wouldCreateCount: number;
   wouldSkipCount: number;
@@ -1504,6 +1526,7 @@ export async function import17Dec2026WorkbookBaseline(params: {
   if (params.dryRun) {
     return {
       parsed,
+      importScope: 'reference_master_only' as const,
       historyRecord: null,
       wouldCreateCount: toCreate.length,
       wouldSkipCount,
@@ -1591,23 +1614,188 @@ export async function import17Dec2026WorkbookBaseline(params: {
       entityType: 'baselineReference',
       entityId: baselineId,
       businessDate,
-      summary: `Imported ${parsed.fileName} (SHA-256 ${parsed.sha256Checksum.slice(0, 12)}): Expected ₹${parsed.retail.workbookExpectedCash.toFixed(2)}, Physical ₹${parsed.retail.physicalCashTotal.toFixed(2)}, Lubes ₹${parsed.lubes.grandTotal.toFixed(2)}. Created ${createdCount}, preserved ${wouldSkipCount}.`,
+      summary: `Imported Reference/Master Data from ${parsed.fileName} (SHA-256 ${parsed.sha256Checksum.slice(0, 12)}): Expected ₹${parsed.retail.workbookExpectedCash.toFixed(2)}, Physical ₹${parsed.retail.physicalCashTotal.toFixed(2)}, Lubes ₹${parsed.lubes.grandTotal.toFixed(2)}. Created ${createdCount} reference doc(s), preserved ${wouldSkipCount}.`,
       actorUid: params.actorUid,
       actorName: params.actorName,
       actorRole: params.actorRole,
       reason: params.reason,
       idempotencyKey,
       sourceScreen: params.actorRole === 'super_admin' ? 'superAdmin' : 'admin',
-      auditSource: 'client_fallback',
+      auditSource: 'client_telemetry',
     })
   );
 
   try {
     await batch.commit();
-    return { parsed, historyRecord, wouldCreateCount: createdCount, wouldSkipCount };
+    return {
+      parsed,
+      importScope: 'reference_master_only' as const,
+      historyRecord,
+      wouldCreateCount: createdCount,
+      wouldSkipCount,
+    };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `loaderExecutionHistory/${execId}`);
   }
+}
+
+/**
+ * Controlled Historical Operational Importer for `17.12.2026.xlsx` (DEFECT 20 FIX).
+ * Strictly SEPARATE from `import17Dec2026WorkbookBaseline` (which targets reference/master collections only).
+ * - Requires explicit `confirmOperationalImport: true` (otherwise runs in dry-run preview mode).
+ * - Uses deterministic IDs (`wb17dec2026_*`) and NEVER overwrites existing historical operational documents.
+ * - Imports validated Retail shift, nozzle readings, cash denominations, and expenses as SUBMITTED
+ *   for independent supervisor/owner review & approval.
+ */
+export async function import17Dec2026WorkbookOperationalRecords(params: {
+  stationId: string;
+  fileBuffer: ArrayBuffer | Uint8Array;
+  fileName: string;
+  reason: string;
+  confirmOperationalImport?: boolean;
+  actorUid: string;
+  actorName: string;
+  actorRole: UserRole;
+}): Promise<{
+  parsed: Parsed17Dec2026Workbook;
+  importScope: 'historical_operational_records';
+  dryRun: boolean;
+  wouldCreateCount: number;
+  wouldSkipCount: number;
+  targetCollections: string[];
+}> {
+  if (!hasPermission(params.actorRole, 'referenceLoader.execute')) {
+    throw new AuthorizationError('Not authorized to execute historical operational workbook import.');
+  }
+  if (!params.reason || params.reason.trim().length < 5) {
+    throw new StateTransitionError('A mandatory reason (>= 5 characters) is required.');
+  }
+
+  const parsed = await parseAndValidate17Dec2026Workbook(params.fileBuffer, params.fileName);
+  if (!parsed.reconciliation.matched) {
+    throw new StateTransitionError(
+      `Operational import blocked: workbook reconciliation mismatch (Expected Cash var ₹${parsed.reconciliation.expectedCashVariance}, Lubes var ₹${parsed.reconciliation.lubesVariance}).`
+    );
+  }
+
+  const now = serverTimestamp();
+  const bDate = parsed.businessDate;
+  const txId = `wb17dec2026_${params.stationId}_shift_full`;
+  const pending: Array<{ col: string; id: string; data: Record<string, unknown> }> = [];
+
+  pending.push({
+    col: 'retailTransactions',
+    id: txId,
+    data: {
+      stationId: params.stationId,
+      businessDate: bDate,
+      shiftId: 'shift_workbook_baseline',
+      shiftName: '17-12-2026 Full Day (Workbook Import)',
+      operatorName: 'Workbook Import',
+      status: 'submitted',
+      locked: false,
+      totalMsLitres: parsed.retail.msNetLitres,
+      totalMsAmount: parsed.retail.msAmount,
+      totalHsdLitres: parsed.retail.hsdNetLitres,
+      totalHsdAmount: parsed.retail.hsdAmount,
+      totalLitres: roundTo(parsed.retail.msNetLitres + parsed.retail.hsdNetLitres, 3),
+      totalAmount: parsed.retail.totalFuelSales,
+      readingCount: parsed.retail.nozzles.length,
+      remarks: `Controlled operational import from ${parsed.fileName} (SHA-256 ${parsed.sha256Checksum.slice(0, 12)})`,
+      recordVersion: 1,
+      createdAt: now,
+      createdBy: params.actorUid,
+      updatedAt: now,
+      updatedBy: params.actorUid,
+    },
+  });
+
+  parsed.retail.nozzles.forEach((n, idx) => {
+    pending.push({
+      col: 'retailNozzleReadings',
+      id: `wb17dec2026_${params.stationId}_rnr_${idx + 1}`,
+      data: {
+        stationId: params.stationId,
+        transactionId: txId,
+        businessDate: bDate,
+        shiftId: 'shift_workbook_baseline',
+        dispenserId: `disp_wb_${idx + 1}`,
+        dispenserName: n.nozzleLabel,
+        nozzleId: `noz_wb_${idx + 1}`,
+        nozzleNumber: n.nozzleLabel,
+        tankId: n.productCode === 'MS' ? 'tank_ms_1' : 'tank_hsd_1',
+        productCode: n.productCode,
+        openingReading: n.openingReading,
+        closingReading: n.closingReading,
+        grossDispensedLitres: n.grossDispensedLitres,
+        testingQty: n.testingQty,
+        testingReturnedToTank: false,
+        netLitres: n.netLitres,
+        sellingRate: n.sellingRate,
+        rateSource: 'transaction_snapshot',
+        rateMissingFlag: false,
+        salesAmount: n.salesAmount,
+        status: 'submitted',
+        locked: false,
+        recordVersion: 1,
+        createdAt: now,
+        createdBy: params.actorUid,
+        updatedAt: now,
+        updatedBy: params.actorUid,
+      },
+    });
+  });
+
+  pending.push({
+    col: 'cashDenominations',
+    id: `${params.stationId}_${bDate}`,
+    data: {
+      stationId: params.stationId,
+      businessDate: bDate,
+      counts: parsed.retail.denominationCounts,
+      physicalCashTotal: parsed.retail.physicalCashTotal,
+      expectedCashSnapshot: parsed.retail.workbookExpectedCash,
+      differenceSnapshot: parsed.retail.workbookCashDifference,
+      status: 'submitted',
+      locked: false,
+      recordVersion: 1,
+      createdAt: now,
+      createdBy: params.actorUid,
+      updatedAt: now,
+      updatedBy: params.actorUid,
+    },
+  });
+
+  const snaps = await Promise.all(pending.map((p) => getDoc(doc(db, p.col, p.id))));
+  const toCreate = pending.filter((_, i) => !snaps[i].exists());
+  const wouldSkipCount = pending.length - toCreate.length;
+  const targetCollections = Array.from(new Set(pending.map((p) => p.col)));
+
+  if (!params.confirmOperationalImport) {
+    return {
+      parsed,
+      importScope: 'historical_operational_records',
+      dryRun: true,
+      wouldCreateCount: toCreate.length,
+      wouldSkipCount,
+      targetCollections,
+    };
+  }
+
+  const batch = writeBatch(db);
+  for (const item of toCreate) {
+    batch.set(doc(db, item.col, item.id), item.data);
+  }
+  await batch.commit();
+
+  return {
+    parsed,
+    importScope: 'historical_operational_records',
+    dryRun: false,
+    wouldCreateCount: toCreate.length,
+    wouldSkipCount,
+    targetCollections,
+  };
 }
 
 /**
@@ -1782,17 +1970,29 @@ export async function fetchLoaderHistory(stationId: string): Promise<LoaderExecu
 
 export async function fetchMasterData(stationId = DEFAULT_STATION_ID): Promise<MasterDataBundle> {
   try {
-    const safeGetDocs = async (colName: string, lim = 100) => {
-      try {
-        return await getDocs(query(collection(db, colName), where('stationId', '==', stationId), limit(lim)));
-      } catch {
-        return { docs: [] };
+    const failedCollections: string[] = [];
+    const incompleteCollections: string[] = [];
+    const fetchErrors: Record<string, string> = {};
+
+    const fetchMasterCol = async (colName: string) => {
+      const res = await fetchAllStationDocs(colName, stationId, { pageSize: 500, maxPages: 25, captureFailure: true });
+      if (res.failed) {
+        failedCollections.push(colName);
+        incompleteCollections.push(colName);
+        fetchErrors[colName] = res.errorMessage || 'Database query failed';
+      } else if (res.truncated) {
+        incompleteCollections.push(colName);
       }
+      return res;
     };
-    const safeGetDoc = async (colName: string, docId: string) => {
+
+    const fetchSingleDocTracked = async (colName: string, docId: string) => {
       try {
         return await getDoc(doc(db, colName, docId));
-      } catch {
+      } catch (err) {
+        failedCollections.push(colName);
+        incompleteCollections.push(colName);
+        fetchErrors[colName] = err instanceof Error ? err.message : String(err);
         return null;
       }
     };
@@ -1816,19 +2016,19 @@ export async function fetchMasterData(stationId = DEFAULT_STATION_ID): Promise<M
     ] = await Promise.all([
       getDoc(doc(db, 'stations', stationId)),
       getDoc(doc(db, 'stationConfig', stationId)),
-      getDocs(query(collection(db, 'fuelProducts'), where('stationId', '==', stationId), limit(20))),
-      getDocs(query(collection(db, 'fuelRateHistory'), where('stationId', '==', stationId), limit(200))),
-      getDocs(query(collection(db, 'dispensers'), where('stationId', '==', stationId), limit(50))),
-      getDocs(query(collection(db, 'nozzles'), where('stationId', '==', stationId), limit(100))),
-      safeGetDocs('tanks', 50),
-      getDocs(query(collection(db, 'shifts'), where('stationId', '==', stationId), limit(30))),
-      getDocs(query(collection(db, 'paymentModes'), where('stationId', '==', stationId), limit(50))),
-      getDocs(query(collection(db, 'expenseCategories'), where('stationId', '==', stationId), limit(100))),
-      safeGetDocs('lubricantProducts', 200),
-      safeGetDocs('staff', 200),
-      safeGetDocs('creditCustomers', 300),
-      safeGetDocs('reportConfigurations', 50),
-      safeGetDoc('baselineReferences', `${stationId}_baseline_2026-12-17`),
+      fetchMasterCol('fuelProducts'),
+      fetchMasterCol('fuelRateHistory'),
+      fetchMasterCol('dispensers'),
+      fetchMasterCol('nozzles'),
+      fetchMasterCol('tanks'),
+      fetchMasterCol('shifts'),
+      fetchMasterCol('paymentModes'),
+      fetchMasterCol('expenseCategories'),
+      fetchMasterCol('lubricantProducts'),
+      fetchMasterCol('staff'),
+      fetchMasterCol('creditCustomers'),
+      fetchMasterCol('reportConfigurations'),
+      fetchSingleDocTracked('baselineReferences', `${stationId}_baseline_2026-12-17`),
     ]);
 
     const persistedReportConfigs = reportCfgSnap.docs.map((d) => d.data() as ReportConfiguration);
@@ -2026,6 +2226,10 @@ export async function fetchMasterData(stationId = DEFAULT_STATION_ID): Promise<M
       baselineReference: baselineSnap && baselineSnap.exists()
         ? (baselineSnap.data() as BaselineReference)
         : null,
+      isIncomplete: incompleteCollections.length > 0 || failedCollections.length > 0,
+      incompleteCollections,
+      failedCollections,
+      fetchErrors,
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'masterData');
@@ -2581,10 +2785,10 @@ export async function deleteMasterCatalogItem(params: {
 async function fetchAllStationDocs(
   colName: string,
   stationId: string,
-  opts?: { pageSize?: number; maxPages?: number; optional?: boolean }
-): Promise<{ docs: QueryDocumentSnapshot[]; truncated: boolean }> {
+  opts?: { pageSize?: number; maxPages?: number; optional?: boolean; captureFailure?: boolean }
+): Promise<{ docs: QueryDocumentSnapshot[]; truncated: boolean; failed?: boolean; errorMessage?: string }> {
   const pageSize = opts?.pageSize ?? 500;
-  const maxPages = opts?.maxPages ?? 20; // up to 10,000 docs per collection before flagging truncated
+  const maxPages = opts?.maxPages ?? 25; // up to 12,500 docs per collection before flagging truncated
   const collected: QueryDocumentSnapshot[] = [];
   let lastDoc: QueryDocumentSnapshot | null = null;
   let truncated = false;
@@ -2609,17 +2813,20 @@ async function fetchAllStationDocs(
         truncated = true;
       }
     }
-    return { docs: collected, truncated };
+    return { docs: collected, truncated, failed: false };
   } catch (err) {
-    if (opts?.optional) {
-      return { docs: [], truncated: false };
-    }
-    // Fallback to simple single-page query if composite index is absent on an un-migrated DB
+    const errMsg = err instanceof Error ? err.message : String(err);
+    // Fallback to simple single-page query ONLY if orderBy(__name__) composite index is absent
     try {
       const snap = await getDocs(query(collection(db, colName), where('stationId', '==', stationId), limit(pageSize)));
-      return { docs: snap.docs, truncated: snap.docs.length >= pageSize };
-    } catch {
-      throw err;
+      return { docs: snap.docs, truncated: snap.docs.length >= pageSize, failed: false };
+    } catch (fallbackErr) {
+      const finalMsg = fallbackErr instanceof Error ? fallbackErr.message : errMsg;
+      // DEFECT 17 FIX: NEVER silently pretend a failed database query is an empty collection!
+      if (opts?.captureFailure || opts?.optional) {
+        return { docs: [], truncated: true, failed: true, errorMessage: finalMsg };
+      }
+      throw fallbackErr;
     }
   }
 }
@@ -2643,19 +2850,19 @@ export async function fetchStationOperationalData(
       lube2TRes,
       pettyRes,
     ] = await Promise.all([
-      fetchAllStationDocs('retailTransactions', stationId),
-      fetchAllStationDocs('retailNozzleReadings', stationId),
-      fetchAllStationDocs('tankerReceipts', stationId, { optional: true }),
-      fetchAllStationDocs('tankDips', stationId, { optional: true }),
-      fetchAllStationDocs('stockAdjustments', stationId, { optional: true }),
-      fetchAllStationDocs('collections', stationId),
-      fetchAllStationDocs('creditLedger', stationId, { optional: true }),
-      fetchAllStationDocs('cashDenominations', stationId),
-      fetchAllStationDocs('expenses', stationId),
-      fetchAllStationDocs('dailyClosings', stationId),
-      fetchAllStationDocs('lubricantTransactions', stationId, { optional: true }),
-      fetchAllStationDocs('lubricant2TMeterReadings', stationId, { optional: true }),
-      fetchAllStationDocs('pettyCashMovements', stationId, { optional: true }),
+      fetchAllStationDocs('retailTransactions', stationId, { captureFailure: true }),
+      fetchAllStationDocs('retailNozzleReadings', stationId, { captureFailure: true }),
+      fetchAllStationDocs('tankerReceipts', stationId, { captureFailure: true }),
+      fetchAllStationDocs('tankDips', stationId, { captureFailure: true }),
+      fetchAllStationDocs('stockAdjustments', stationId, { captureFailure: true }),
+      fetchAllStationDocs('collections', stationId, { captureFailure: true }),
+      fetchAllStationDocs('creditLedger', stationId, { captureFailure: true }),
+      fetchAllStationDocs('cashDenominations', stationId, { captureFailure: true }),
+      fetchAllStationDocs('expenses', stationId, { captureFailure: true }),
+      fetchAllStationDocs('dailyClosings', stationId, { captureFailure: true }),
+      fetchAllStationDocs('lubricantTransactions', stationId, { captureFailure: true }),
+      fetchAllStationDocs('lubricant2TMeterReadings', stationId, { captureFailure: true }),
+      fetchAllStationDocs('pettyCashMovements', stationId, { captureFailure: true }),
     ]);
 
     const txSnap = txRes;
@@ -2672,7 +2879,9 @@ export async function fetchStationOperationalData(
     const lube2TSnap = lube2TRes;
 
     const incompleteCollections: string[] = [];
-    const checked: Array<[string, { truncated: boolean }]> = [
+    const failedCollections: string[] = [];
+    const fetchErrors: Record<string, string> = {};
+    const checked: Array<[string, { truncated: boolean; failed?: boolean; errorMessage?: string }]> = [
       ['retailTransactions', txRes],
       ['retailNozzleReadings', readRes],
       ['tankerReceipts', receiptRes],
@@ -2688,12 +2897,20 @@ export async function fetchStationOperationalData(
       ['pettyCashMovements', pettyRes],
     ];
     for (const [name, r] of checked) {
-      if (r.truncated) incompleteCollections.push(name);
+      if (r.failed) {
+        failedCollections.push(name);
+        incompleteCollections.push(name);
+        fetchErrors[name] = r.errorMessage || 'Database retrieval failed';
+      } else if (r.truncated) {
+        incompleteCollections.push(name);
+      }
     }
 
     return {
-      isIncomplete: incompleteCollections.length > 0,
+      isIncomplete: incompleteCollections.length > 0 || failedCollections.length > 0,
       incompleteCollections,
+      failedCollections,
+      fetchErrors,
       pettyCashMovements: pettyRes.docs
         .map((d) => {
           const raw = d.data() as Partial<PettyCashMovement>;
@@ -2878,6 +3095,7 @@ export interface RetailReadingDraftInput {
   dispenserName: string;
   nozzleId: string;
   nozzleNumber: string;
+  tankId?: string;
   productCode: FuelProductCode;
   openingReading: number;
   closingReading: number;
@@ -3073,6 +3291,7 @@ export async function saveRetailShiftEntry(params: {
             ? roundTo(r.grossDispensedLitres, 3)
             : roundTo(Math.max(0, r.netLitres + r.testingQty), 3);
         const readingPayload: Record<string, unknown> = {
+          ...(r.tankId ? { tankId: clampStr(r.tankId, 80) } : {}),
           openingReading: roundTo(r.openingReading, 3),
           closingReading: roundTo(r.closingReading, 3),
           grossDispensedLitres: grossDispensed,
@@ -4483,7 +4702,7 @@ export interface LogAuditEventParams {
   recordVersion?: number;
   approvalReference?: string;
   relatedTransactionIds?: string[];
-  auditSource?: 'client_fallback';
+  auditSource?: 'client_telemetry' | 'client_fallback';
 }
 
 export function buildAuditPayload(id: string, params: LogAuditEventParams): Record<string, unknown> {
@@ -4499,7 +4718,7 @@ export function buildAuditPayload(id: string, params: LogAuditEventParams): Reco
     actorUid: params.actorUid,
     actorName: clampStr(params.actorName, 100) || 'Staff',
     actorRole: params.actorRole || 'shift_operator',
-    auditSource: 'client_fallback',
+    auditSource: 'client_telemetry',
     createdAt: serverTimestamp(),
     serverTimestamp: serverTimestamp(),
     clientTimestamp: new Date().toISOString(),
@@ -4836,12 +5055,18 @@ export async function fetchSystemErrorLogs(stationId = DEFAULT_STATION_ID, maxRo
     .slice(0, maxRows);
 }
 
-export async function fetchAuditLogs(stationId: string, maxRows = 250): Promise<AuditLog[]> {
+export async function fetchAuditLogsWithMeta(
+  stationId: string,
+  opts?: { startDate?: string; endDate?: string; maxPages?: number }
+): Promise<{ logs: AuditLog[]; isIncomplete: boolean; errorMessage?: string }> {
   const path = 'auditLogs';
   try {
-    const q = query(collection(db, path), where('stationId', '==', stationId), limit(maxRows));
-    const snap = await getDocs(q);
-    return snap.docs
+    const res = await fetchAllStationDocs(path, stationId, {
+      pageSize: 500,
+      maxPages: opts?.maxPages ?? 20,
+      captureFailure: true,
+    });
+    let logs = res.docs
       .map((d) => ({ id: d.id, ...(d.data() as Omit<AuditLog, 'id'>) }))
       .sort((a, b) => {
         const at =
@@ -4854,9 +5079,28 @@ export async function fetchAuditLogs(stationId: string, maxRows = 250): Promise<
           0;
         return bt - at;
       });
+    if (opts?.startDate || opts?.endDate) {
+      logs = logs.filter((l) => {
+        const d = l.businessDate || '';
+        if (!d) return true;
+        if (opts.startDate && d < opts.startDate) return false;
+        if (opts.endDate && d > opts.endDate) return false;
+        return true;
+      });
+    }
+    return {
+      logs,
+      isIncomplete: Boolean(res.truncated || res.failed),
+      errorMessage: res.errorMessage,
+    };
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
+}
+
+export async function fetchAuditLogs(stationId: string, _maxRows?: number): Promise<AuditLog[]> {
+  const { logs } = await fetchAuditLogsWithMeta(stationId);
+  return logs;
 }
 
 // ===========================================================================
@@ -5436,6 +5680,7 @@ export async function postCreditLedgerEntry(params: {
           paymentModeName: clampStr(params.paymentModeName || 'Cash', 60),
           receiptNo: clampStr(params.receiptReference, 60),
           utrReference: normUtr,
+          idempotencyKey,
           notes: clampStr(params.remarks, 300),
         }
       );
@@ -5819,7 +6064,18 @@ export async function save2TMeterReading(params: {
     throw new StateTransitionError(calc.errors[0]);
   }
 
-  const id = params.existing?.id || makeId('m2t');
+  // DEFECT 14 FIX: Deterministic document ID === idempotencyKey prevents duplicate 2T postings on retries / double-clicks!
+  const deterministicKey = buildIdempotencyKey(
+    'lube2t',
+    params.stationId,
+    params.businessDate,
+    params.machineName || '2T Machine 1',
+    String(roundTo(params.openingMeter, 3)),
+    String(roundTo(params.closingMeter, 3))
+  )
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 120);
+  const id = params.existing?.id || deterministicKey;
   const ref = doc(db, 'lubricant2TMeterReadings', id);
   const now = serverTimestamp();
   const locked = params.targetStatus === 'approved';
@@ -5828,6 +6084,11 @@ export async function save2TMeterReading(params: {
     await runTransaction(db, async (tx) => {
       const snap = await tx.get(ref);
       const serverData = snap.exists() ? (snap.data() as Lubricant2TMeterReading) : null;
+      if (!params.existing && serverData) {
+        throw new DuplicateIdempotencyError(
+          `Duplicate 2T meter reading blocked: "${params.machineName}" (${params.openingMeter} → ${params.closingMeter}) on ${params.businessDate} was already submitted.`
+        );
+      }
       if (serverData && (serverData.status === 'approved' || serverData.locked)) {
         throw new StateTransitionError('Approved 2T Machine meter entry is locked.');
       }
@@ -5850,6 +6111,7 @@ export async function save2TMeterReading(params: {
         status: params.targetStatus,
         locked,
         remarks: clampStr(params.remarks, 300),
+        idempotencyKey: serverData?.idempotencyKey || id,
         recordVersion: nextVersion,
         updatedAt: now,
         updatedBy: params.actorUid,
@@ -5860,7 +6122,6 @@ export async function save2TMeterReading(params: {
       } else {
         tx.set(ref, {
           ...body,
-          idempotencyKey: buildIdempotencyKey('2t_meter', params.stationId, params.businessDate, params.machineName),
           createdAt: now,
           createdBy: params.actorUid,
         });

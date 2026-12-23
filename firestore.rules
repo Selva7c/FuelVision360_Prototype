@@ -111,9 +111,36 @@ service cloud.firestore {
       return /databases/$(database)/documents/dailyClosings/$(stationId + '_' + businessDate);
     }
 
+    function pad2(n) {
+      return n < 10 ? ('0' + string(n)) : string(n);
+    }
+
+    // Authoritative Station Business Date in Asia/Kolkata (IST = UTC + 5h30m)
+    function stationTodayIST() {
+      let ist = request.time + duration.value(330, 'm');
+      return string(ist.year()) + '-' + pad2(ist.month()) + '-' + pad2(ist.day());
+    }
+
+    function futureDatesAllowed(stationId) {
+      return exists(/databases/$(database)/documents/stationConfig/$(stationId))
+        && get(/databases/$(database)/documents/stationConfig/$(stationId)).data.get('allowFutureDates', false) == true;
+    }
+
+    // DEFECT 2 FIX: Previous dates are READ-ONLY even when no dailyClosings doc exists.
+    // Writes are permitted ONLY for:
+    // 1. Current station business date (not closed/verified), OR
+    // 2. Historical date with an explicit authorized reopen window (status == 'open' && reopenApproved == true), OR
+    // 3. Future date ONLY when stationConfig.allowFutureDates == true (and not closed/verified).
     function isBusinessDayOpen(stationId, businessDate) {
-      return !exists(closingDocPath(stationId, businessDate))
-        || !(get(closingDocPath(stationId, businessDate)).data.status in ['closed', 'verified']);
+      let cPath = closingDocPath(stationId, businessDate);
+      let hasClosing = exists(cPath);
+      let isClosedOrVerified = hasClosing && (get(cPath).data.status in ['closed', 'verified']);
+      let today = stationTodayIST();
+      return !isClosedOrVerified && (
+        businessDate == today ||
+        (businessDate < today && hasClosing && get(cPath).data.status == 'open' && get(cPath).data.get('reopenApproved', false) == true) ||
+        (businessDate > today && futureDatesAllowed(stationId))
+      );
     }
 
     function isLubricantsEnabled(stationId) {
@@ -121,10 +148,16 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/stationConfig/$(stationId)).data.modules.get('lubricants', false) == true;
     }
 
-    // Consistent separation of duties across Supervisor/Manager, Owner, and Admin.
-    // Only Super Admin may execute emergency self-approval override.
+    // DEFECT 12 FIX: Consistent Separation of Duties across ALL 5 roles.
+    // Super Admin self-approval requires explicit emergencySelfApproval == true AND reason >= 10 chars.
     function canApproveNotSelf(creatorUid) {
-      return isSupervisorOrAbove() && (creatorUid != request.auth.uid || isSuperAdmin());
+      return isSupervisorOrAbove() && (
+        creatorUid != request.auth.uid ||
+        (isSuperAdmin()
+          && incoming().get('emergencySelfApproval', false) == true
+          && incoming().get('emergencySelfApprovalReason', '') is string
+          && incoming().get('emergencySelfApprovalReason', '').size() >= 10)
+      );
     }
 
     // -------------------------------------------------------------------------
@@ -210,23 +243,6 @@ service cloud.firestore {
         && data.updatedBy == request.auth.uid;
     }
 
-    function adminRoleAccessUnchanged(inc, ext) {
-      return (!('roleModuleAccess' in inc) && !('roleModuleAccess' in ext))
-        || (
-          ('roleModuleAccess' in inc)
-          && !('super_admin' in inc.roleModuleAccess)
-          && (
-            (!('admin' in inc.roleModuleAccess) && (!('roleModuleAccess' in ext) || !('admin' in ext.roleModuleAccess)))
-            || (
-              ('admin' in inc.roleModuleAccess)
-              && ('roleModuleAccess' in ext)
-              && ('admin' in ext.roleModuleAccess)
-              && inc.roleModuleAccess.admin == ext.roleModuleAccess.admin
-            )
-          )
-        );
-    }
-
     function isValidReportConfig(data) {
       return data.keys().hasAll([
           'reportId', 'stationId', 'reportName', 'category', 'enabled', 'visible',
@@ -280,10 +296,26 @@ service cloud.firestore {
       return math.abs(data.physicalCashTotal - calcDenomTotal(data.counts)) <= 0.01;
     }
 
+    // DEFECT 10 FIX: Authoritative financial/security audit events are written ONLY by trusted Cloud Functions
+    // (`auditSource == 'server_function'`). Client creates are strictly restricted to non-authoritative telemetry actions.
+    function isAllowedClientTelemetryAction(act) {
+      return act in [
+        'export_report_excel',
+        'export_report_pdf',
+        'export_report_csv',
+        'export_report_print',
+        'save_draft',
+        'save_master_config',
+        'bootstrap_station_master',
+        'import_workbook_reference',
+        'record_baseline_metadata'
+      ];
+    }
+
     function isValidAuditLog(data) {
-      return data.keys().hasAll(['stationId', 'action', 'entityType', 'entityId', 'summary', 'actorUid', 'actorName', 'createdAt'])
+      return data.keys().hasAll(['stationId', 'action', 'entityType', 'entityId', 'summary', 'actorUid', 'actorName', 'auditSource', 'createdAt'])
         && isValidStationId(data.stationId)
-        && data.action is string && data.action.size() >= 1 && data.action.size() <= 60
+        && data.action is string && isAllowedClientTelemetryAction(data.action)
         && data.entityType is string && data.entityType.size() >= 1 && data.entityType.size() <= 60
         && data.entityId is string && data.entityId.size() >= 1 && data.entityId.size() <= 128
         && isOptString(data, 'businessDate', 10)
@@ -291,12 +323,12 @@ service cloud.firestore {
         && data.actorUid == request.auth.uid
         && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 100
         && (!('actorRole' in data) || data.actorRole == activeUserRole() || (isBootstrappedSuperAdmin() && data.actorRole == 'super_admin'))
-        && (!('auditSource' in data) || data.auditSource != 'server_function')
+        && data.auditSource == 'client_telemetry'
         && data.createdAt == request.time;
     }
 
     // -------------------------------------------------------------------------
-    // 1. Users (PII isolated; strict privilege-escalation protection)
+    // 1. Users (PII isolated; NO unrestricted Shift Operator self-provisioning)
     // -------------------------------------------------------------------------
     match /users/{userId} {
       allow get: if isVerified() && isValidId(userId) && (
@@ -304,14 +336,15 @@ service cloud.firestore {
         (isAdminOrAbove() && (resource == null || matchesStaffStation(existing().stationId)))
       );
       allow list: if isAdminOrAbove() && matchesStaffStation(existing().stationId);
+      // DEFECT 3 FIX: Removed unrestricted self-provisioning for arbitrary verified emails.
+      // Only Super Admin (including bootstrapped Super Admin) or Admin (for non-super_admin roles in their station) can provision active user profiles.
       allow create: if isVerified()
         && isValidId(userId)
         && isValidUserProfile(incoming(), userId)
         && incoming().createdAt == request.time
         && (
           isSuperAdmin() ||
-          (isAdminOrAbove() && matchesStaffStation(incoming().stationId) && incoming().role != 'super_admin') ||
-          (request.auth.uid == userId && incoming().role in ['shift_operator', 'operator'] && incoming().active == true && incoming().stationId == 'station-main')
+          (isAdminOrAbove() && matchesStaffStation(incoming().stationId) && incoming().role != 'super_admin')
         );
       allow update: if isVerified()
         && isValidId(userId)
@@ -353,7 +386,7 @@ service cloud.firestore {
     }
 
     // -------------------------------------------------------------------------
-    // 3. Station Master & Config (Admin allowed General Settings; H. Modules SUPER ADMIN ONLY)
+    // 3. Station Master & Config (Admin = Super Admin EXCEPT H. Modules & Super Admin identity)
     // -------------------------------------------------------------------------
     match /stations/{stationId} {
       allow get: if isStaff() && isValidId(stationId) && matchesStaffStation(stationId);
@@ -377,12 +410,13 @@ service cloud.firestore {
         && incoming().stationId == existing().stationId
         && (
           isSuperAdmin() ||
-          // Admin may edit General Settings and lower-role module access ONLY — blocked from `modules`, `adminTabVisibility`, and `roleModuleAccess.admin`
+          // DEFECT 16 FIX: Admin matches Super Admin on ALL stationConfig settings (including adminTabVisibility & roleModuleAccess)
+          // EXCEPT H. Modules (`modules`) and modifying `super_admin` in roleModuleAccess.
           (
             isAdminOrAbove() &&
-            !incoming().diff(existing()).affectedKeys().hasAny(['modules', 'adminTabVisibility']) &&
+            !incoming().diff(existing()).affectedKeys().hasAny(['modules']) &&
             incoming().modules == existing().modules &&
-            adminRoleAccessUnchanged(incoming(), existing())
+            (!('roleModuleAccess' in incoming()) || !('super_admin' in incoming().roleModuleAccess))
           )
         );
       allow delete: if false;
@@ -637,17 +671,32 @@ service cloud.firestore {
     match /tankerReceipts/{receiptId} {
       allow get: if isStaff() && isValidId(receiptId) && (resource == null || matchesStaffStation(existing().stationId));
       allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      // DEFECT 8 FIX: Backend enforces tank capacity from /tanks/{tankId}.
+      // Exceeding capacity (or flagging requiresExceptionReview) CANNOT enter normal 'submitted'/'draft' path;
+      // it MUST be routed to 'pending_exception_review' with mandatory exceptionReason >= 5 chars.
       allow create: if isStaff()
         && isValidId(receiptId)
         && matchesStaffStation(incoming().stationId)
         && isValidDate(incoming().businessDate)
         && isBusinessDayOpen(incoming().stationId, incoming().businessDate)
+        && incoming().tankId is string && exists(/databases/$(database)/documents/tanks/$(incoming().tankId))
         && isNonNegNum(incoming().quantityLitres) && incoming().quantityLitres > 0
         && incoming().status in ['draft', 'submitted', 'pending_exception_review']
         && incoming().get('locked', false) == false
         && incoming().createdBy == request.auth.uid
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          (
+            incoming().quantityLitres <= get(/databases/$(database)/documents/tanks/$(incoming().tankId)).data.capacityLitres
+            && incoming().get('capacityExceeded', false) == false
+            && incoming().get('requiresExceptionReview', false) == false
+          ) || (
+            incoming().status == 'pending_exception_review'
+            && incoming().get('exceptionReason', '') is string
+            && incoming().get('exceptionReason', '').size() >= 5
+          )
+        );
       allow update: if isSupervisorOrAbove()
         && isValidId(receiptId)
         && matchesStaffStation(existing().stationId)
@@ -656,11 +705,16 @@ service cloud.firestore {
         && existing().get('locked', false) == false
         && incoming().stationId == existing().stationId
         && incoming().businessDate == existing().businessDate
+        && incoming().tankId == existing().tankId
+        && incoming().quantityLitres == existing().quantityLitres
         && incoming().createdAt == existing().createdAt
         && incoming().createdBy == existing().createdBy
         && incoming().updatedAt == request.time
         && incoming().updatedBy == request.auth.uid
-        && (!existing().get('capacityExceeded', false) || isOwnerOrAbove())
+        && (
+          (existing().status != 'pending_exception_review' && !existing().get('capacityExceeded', false))
+          || isOwnerOrAbove()
+        )
         && (incoming().status != 'approved' || canApproveNotSelf(existing().createdBy));
       allow delete: if false;
     }
@@ -706,6 +760,7 @@ service cloud.firestore {
         && isValidId(adjId)
         && matchesStaffStation(incoming().stationId)
         && isValidDate(incoming().businessDate)
+        && isBusinessDayOpen(incoming().stationId, incoming().businessDate)
         && incoming().reason is string && incoming().reason.size() >= 5
         && incoming().createdBy == request.auth.uid
         && incoming().createdAt == request.time
@@ -714,7 +769,7 @@ service cloud.firestore {
     }
 
     // -------------------------------------------------------------------------
-    // 8. Collections & Idempotent UTR Registry (Never Double-Settle / Never Delete Settled)
+    // 8. Collections & Idempotent UTR Registry (Changed-Field Whitelist + UTR Guard)
     // -------------------------------------------------------------------------
     match /collections/{collectionId} {
       allow get: if isStaff() && isValidId(collectionId) && (resource == null || matchesStaffStation(existing().stationId));
@@ -734,24 +789,57 @@ service cloud.firestore {
           (incoming().status == 'active' && (incoming().modeCategory != 'digital' || incoming().settlementStatus == 'pending')) ||
           (incoming().status == 'reversed' && incoming().reversalOfId is string && isOwnerOrAbove())
         );
+      // DEFECT 5 FIX: Strict changed-field whitelist protects amount, paymentModeId, paymentModeName,
+      // modeCategory, and paymentPurpose from tampering during ordinary updates or settlements.
       allow update: if isStaff()
         && isValidId(collectionId)
         && matchesStaffStation(existing().stationId)
         && isBusinessDayOpen(existing().stationId, existing().businessDate)
         && incoming().stationId == existing().stationId
         && incoming().businessDate == existing().businessDate
+        && incoming().amount == existing().amount
+        && incoming().modeCategory == existing().modeCategory
+        && incoming().paymentModeId == existing().paymentModeId
         && incoming().createdAt == existing().createdAt
         && incoming().createdBy == existing().createdBy
         && incoming().updatedAt == request.time
         && incoming().updatedBy == request.auth.uid
         && existing().status != 'reversed'
         && (
-          // Unsettled active update
-          (existing().status == 'active' && existing().settlementStatus != 'settled' && incoming().settlementStatus in ['na', 'pending', 'submitted']) ||
-          // Settlement sign-off (Supervisor+)
-          (existing().settlementStatus in ['pending', 'submitted'] && incoming().settlementStatus == 'settled' && incoming().status == 'locked' && isSupervisorOrAbove()) ||
-          // Reversal of payment (Owner+)
-          (incoming().status == 'reversed' && incoming().settlementStatus == 'reversed' && isOwnerOrAbove())
+          // Unsettled active metadata update ONLY (whitelisted non-financial fields)
+          (
+            existing().status == 'active'
+            && existing().settlementStatus != 'settled'
+            && existing().get('locked', false) == false
+            && incoming().status == 'active'
+            && incoming().settlementStatus in ['na', 'pending', 'submitted']
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'remarks', 'referenceNumber', 'customerName', 'vehicleNumber', 'settlementStatus', 'recordVersion', 'updatedAt', 'updatedBy'
+            ])
+          ) ||
+          // Settlement sign-off (Supervisor+ with whitelisted settlement fields only)
+          (
+            existing().settlementStatus in ['pending', 'submitted']
+            && incoming().settlementStatus == 'settled'
+            && incoming().status == 'locked'
+            && incoming().get('locked', true) == true
+            && isSupervisorOrAbove()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'settlementStatus', 'bankSettlementRef', 'normalizedUtr', 'status', 'locked',
+              'settledBy', 'settledByRole', 'settledAt', 'recordVersion', 'updatedAt', 'updatedBy'
+            ])
+          ) ||
+          // Reversal of payment (Owner+ with mandatory reversalReason)
+          (
+            incoming().status == 'reversed'
+            && incoming().settlementStatus == 'reversed'
+            && isOwnerOrAbove()
+            && incoming().get('reversalReason', '') is string
+            && incoming().get('reversalReason', '').size() >= 5
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'settlementStatus', 'locked', 'reversalReason', 'reversedBy', 'reversedAt', 'recordVersion', 'updatedAt', 'updatedBy'
+            ])
+          )
         );
       allow delete: if isStaff()
         && isValidId(collectionId)
@@ -774,7 +862,7 @@ service cloud.firestore {
     }
 
     // -------------------------------------------------------------------------
-    // 9. Credit Customers & Immutable Credit Ledger
+    // 9. Credit Customers & Immutable Credit Ledger (Strict Status Validation)
     // -------------------------------------------------------------------------
     match /creditCustomers/{customerId} {
       allow get: if isStaff() && isValidId(customerId) && (resource == null || matchesStaffStation(existing().stationId));
@@ -800,13 +888,17 @@ service cloud.firestore {
     match /creditLedger/{entryId} {
       allow get: if isStaff() && isValidId(entryId) && (resource == null || matchesStaffStation(existing().stationId));
       allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      // DEFECT 9 FIX: Strict status == 'posted', valid customerId, valid idempotencyKey required on create.
       allow create: if isStaff()
         && isValidId(entryId)
         && matchesStaffStation(incoming().stationId)
         && isValidDate(incoming().businessDate)
         && isBusinessDayOpen(incoming().stationId, incoming().businessDate)
+        && incoming().customerId is string && incoming().customerId.size() >= 1 && incoming().customerId.size() <= 128
         && isNonNegNum(incoming().amount) && incoming().amount > 0
         && incoming().entryType in ['credit_sale', 'credit_collection', 'reversal', 'adjustment']
+        && incoming().status == 'posted'
+        && incoming().idempotencyKey is string && incoming().idempotencyKey.size() >= 5
         && incoming().createdBy == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
@@ -821,6 +913,7 @@ service cloud.firestore {
         && incoming().businessDate == existing().businessDate
         && incoming().amount == existing().amount
         && incoming().customerId == existing().customerId
+        && incoming().entryType == existing().entryType
         && incoming().updatedAt == request.time
         && incoming().updatedBy == request.auth.uid;
       allow delete: if false;
@@ -884,7 +977,6 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           incoming().status in ['draft', 'submitted', 'active'] ||
-          (incoming().status == 'approved' && isSuperAdmin()) ||
           (incoming().status == 'reversed' && incoming().reversalOfId is string && isOwnerOrAbove())
         );
       allow update: if isStaff()
@@ -946,7 +1038,9 @@ service cloud.firestore {
     }
 
     // -------------------------------------------------------------------------
-    // 12. Daily Closings (Strict OPEN -> SUBMITTED -> CLOSED -> VERIFIED; No Skipping)
+    // 12. Daily Closings (DEFECT 4 FIX: Authoritative CLOSED/VERIFIED/REOPEN are Server-Only!)
+    // Clients can ONLY prepare OPEN/SUBMITTED drafts; CLOSED, VERIFIED, verifiedSnapshot,
+    // and historical reopenApproved MUST be written by trusted Cloud Function transitionDailyClosingState.
     // -------------------------------------------------------------------------
     match /dailyClosings/{closingId} {
       allow get: if isStaff() && isValidId(closingId) && (resource == null || matchesStaffStation(existing().stationId));
@@ -956,11 +1050,16 @@ service cloud.firestore {
         && closingId == (incoming().stationId + '_' + incoming().businessDate)
         && matchesStaffStation(incoming().stationId)
         && isValidDate(incoming().businessDate)
+        && isBusinessDayOpen(incoming().stationId, incoming().businessDate)
         && incoming().createdBy == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        // Cannot create directly as CLOSED or VERIFIED — must follow OPEN -> SUBMITTED -> CLOSED -> VERIFIED
-        && incoming().status in ['open', 'submitted'];
+        // Clients can NEVER forge CLOSED, VERIFIED, verifiedSnapshot, computedByServer, or reopenApproved!
+        && incoming().status in ['open', 'submitted']
+        && incoming().get('locked', false) == false
+        && !('verifiedSnapshot' in incoming())
+        && incoming().get('computedByServer', false) == false
+        && incoming().get('reopenApproved', false) == false;
       allow update: if isStaff()
         && isValidId(closingId)
         && matchesStaffStation(existing().stationId)
@@ -970,25 +1069,21 @@ service cloud.firestore {
         && incoming().createdBy == existing().createdBy
         && incoming().updatedAt == request.time
         && incoming().updatedBy == request.auth.uid
+        // Clients can NEVER forge verifiedSnapshot, computedByServer, or reopenApproved!
+        && (!('verifiedSnapshot' in incoming()) || (('verifiedSnapshot' in existing()) && incoming().verifiedSnapshot == existing().verifiedSnapshot))
+        && incoming().get('computedByServer', false) == existing().get('computedByServer', false)
+        && incoming().get('reopenApproved', false) == existing().get('reopenApproved', false)
         && (
-          // OPEN -> OPEN or OPEN -> SUBMITTED (active staff)
-          (existing().status == 'open' && incoming().status in ['open', 'submitted']) ||
+          // OPEN -> OPEN or OPEN -> SUBMITTED (active staff on open day)
+          (existing().status == 'open' && incoming().status in ['open', 'submitted'] && incoming().get('locked', false) == false) ||
           // SUBMITTED -> OPEN return for correction (Supervisor+)
-          (existing().status == 'submitted' && incoming().status == 'open' && isSupervisorOrAbove()) ||
-          // SUBMITTED -> CLOSED (Supervisor+ with separation of duties)
-          (existing().status == 'submitted' && incoming().status == 'closed' && canApproveNotSelf(existing().get('submittedBy', existing().createdBy))) ||
-          // CLOSED -> VERIFIED (Owner/Admin/Super Admin with separation of duties + snapshot)
-          (existing().status == 'closed' && incoming().status == 'verified' && isOwnerOrAbove() && (existing().get('closedBy', '') != request.auth.uid || isSuperAdmin()) && ('verifiedSnapshot' in incoming())) ||
-          // CLOSED / VERIFIED -> OPEN exceptional reopen (Owner/Admin/Super Admin, mandatory reason, preserves verifiedSnapshot)
-          (existing().status in ['closed', 'verified'] && incoming().status == 'open' && isOwnerOrAbove()
-            && incoming().get('reopenReason', '') is string && incoming().get('reopenReason', '').size() >= 5
-            && (!('verifiedSnapshot' in existing()) || incoming().verifiedSnapshot == existing().verifiedSnapshot))
+          (existing().status == 'submitted' && incoming().status == 'open' && incoming().get('locked', false) == false && isSupervisorOrAbove())
         );
       allow delete: if false;
     }
 
     // -------------------------------------------------------------------------
-    // 13. Lubricants Transactions & 2T Machine 1 Meter History (Enforces Module Toggle)
+    // 13. Lubricants Transactions & 2T Machine 1 Meter History (Enforces Module Toggle + Idempotency)
     // -------------------------------------------------------------------------
     match /lubricantTransactions/{txId} {
       allow get: if isStaff() && isValidId(txId) && (resource == null || matchesStaffStation(existing().stationId));
@@ -1022,12 +1117,15 @@ service cloud.firestore {
     match /lubricant2TMeterReadings/{readingId} {
       allow get: if isStaff() && isValidId(readingId) && (resource == null || matchesStaffStation(existing().stationId));
       allow list: if isStaff() && matchesStaffStation(existing().stationId);
+      // DEFECT 14 FIX: Deterministic document ID MUST equal idempotencyKey to prevent duplicate retries!
       allow create: if isStaff()
         && isValidId(readingId)
         && matchesStaffStation(incoming().stationId)
         && isValidDate(incoming().businessDate)
         && isLubricantsEnabled(incoming().stationId)
         && isBusinessDayOpen(incoming().stationId, incoming().businessDate)
+        && incoming().idempotencyKey is string && incoming().idempotencyKey.size() >= 8
+        && readingId == incoming().idempotencyKey
         && incoming().closingMeter >= incoming().openingMeter
         && incoming().status in ['draft', 'submitted']
         && incoming().createdBy == request.auth.uid
@@ -1042,6 +1140,7 @@ service cloud.firestore {
         && existing().get('locked', false) == false
         && incoming().stationId == existing().stationId
         && incoming().businessDate == existing().businessDate
+        && incoming().idempotencyKey == existing().idempotencyKey
         && incoming().updatedAt == request.time
         && incoming().updatedBy == request.auth.uid
         && (incoming().status != 'approved' || canApproveNotSelf(existing().createdBy));

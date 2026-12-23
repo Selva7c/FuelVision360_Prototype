@@ -110,32 +110,38 @@ test('calculateCashDenominations computes exact physical total and difference', 
   assert.equal(result.statusLabel, 'Short Cash');
 });
 
-test('buildDailySummary and buildPeriodAuditReport detect missing and incomplete days', () => {
-  const reading: RetailNozzleReading = {
+test('buildDailySummary and buildPeriodAuditReport detect missing/incomplete days and enforce approved-only official totals', () => {
+  const readingApproved: RetailNozzleReading = {
     id: 'r1', stationId: 'station-main', transactionId: 'tx1', businessDate: '2026-12-01',
     shiftId: 's1', dispenserId: 'd1', dispenserName: 'Dispenser 1', nozzleId: 'n1', nozzleNumber: 'N1',
     productCode: 'MS', openingReading: 1000, closingReading: 1100, testingQty: 0,
-    netLitres: 100, sellingRate: 102, salesAmount: 10200, status: 'submitted',
-    createdBy: 'u1', updatedBy: 'u1',
+    netLitres: 100, sellingRate: 102, salesAmount: 10200, status: 'approved',
+    createdBy: 'u1', updatedBy: 'u2',
+  };
+  const readingDraft: RetailNozzleReading = {
+    ...readingApproved, id: 'r_draft', salesAmount: 5100, netLitres: 50, status: 'draft',
   };
   const collection: CollectionEntry = {
     id: 'c1', stationId: 'station-main', businessDate: '2026-12-01',
     paymentModeId: 'pm-cash', paymentModeName: 'Cash', modeCategory: 'cash',
     amount: 10200, settlementStatus: 'na', status: 'active', createdBy: 'u1', updatedBy: 'u1',
   };
-  const expense: ExpenseEntry = {
+  const expenseApproved: ExpenseEntry = {
     id: 'e1', stationId: 'station-main', businessDate: '2026-12-01',
     categoryId: 'cat1', categoryName: 'Stationery', description: 'Receipt rolls',
     amount: 200, paymentModeId: 'pm-cash', paymentModeName: 'Cash', modeCategory: 'cash',
-    status: 'active', createdBy: 'u1', updatedBy: 'u1',
+    status: 'approved', createdBy: 'u1', updatedBy: 'u2',
+  };
+  const expenseDraft: ExpenseEntry = {
+    ...expenseApproved, id: 'e_draft', amount: 500, status: 'draft',
   };
 
   const daily = buildDailySummary({
     businessDate: '2026-12-01',
     transactions: [],
-    readings: [reading],
+    readings: [readingApproved, readingDraft],
     collections: [collection],
-    expenses: [expense],
+    expenses: [expenseApproved, expenseDraft],
     denomination: {
       id: 'station-main_2026-12-01',
       stationId: 'station-main',
@@ -144,24 +150,33 @@ test('buildDailySummary and buildPeriodAuditReport detect missing and incomplete
       physicalCashTotal: 10000,
       expectedCashSnapshot: 10000,
       differenceSnapshot: 0,
-      status: 'submitted',
+      status: 'approved',
       createdBy: 'u1',
-      updatedBy: 'u1',
+      updatedBy: 'u2',
     },
     closing: null,
   });
 
+  // Official totals strictly exclude draft reading (5100) and draft expense (500)
+  assert.equal(daily.retail.totalAmount, 10200);
+  assert.equal(daily.expenses.cashExpenses, 200);
   assert.equal(daily.expectedCashInHand, 10000);
   assert.equal(daily.cashDifference, 0);
   assert.equal(daily.reconciliationLabel, 'Matched');
+  // Provisional totals capture the combined projection (approved + unapproved pending records) separately
+  assert.equal(daily.provisional.hasProvisionalRecords, true);
+  assert.equal(daily.provisional.unapprovedReadingCount, 1);
+  assert.equal(daily.provisional.unapprovedExpenseCount, 1);
+  assert.equal(daily.provisional.retail.totalAmount, 15300); // 10200 approved + 5100 draft
+  assert.equal(daily.provisional.expenses.totalExpenses, 700); // 200 approved + 500 draft
 
   const report = buildPeriodAuditReport({
     startDate: '2026-12-01',
     endDate: '2026-12-03',
     transactions: [],
-    readings: [reading],
+    readings: [readingApproved],
     collections: [collection],
-    expenses: [expense],
+    expenses: [expenseApproved],
     denominations: [],
     closings: [],
   });
@@ -170,7 +185,8 @@ test('buildDailySummary and buildPeriodAuditReport detect missing and incomplete
   assert.equal(report.operatingDays, 1);
   assert.deepEqual(report.missingDates, ['2026-12-02', '2026-12-03']);
   assert.deepEqual(report.incompleteDates, ['2026-12-01']);
-  assert.equal(aggregateExpenses([expense]).cashExpenses, 200);
+  assert.equal(aggregateExpenses([expenseApproved, expenseDraft]).cashExpenses, 200);
+  assert.equal(aggregateExpenses([expenseApproved, expenseDraft]).unapprovedCount, 1);
 });
 
 test('resolveEffectiveRate preserves historical selling rate for earlier business dates', () => {

@@ -237,7 +237,7 @@ export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
             Consolidated Daily Closing Statement — {formatDateDDMMYYYY(businessDate)}
           </h2>
           <p className="mt-0.5 text-xs text-slate-500">
-            Single authoritative financial reconciliation · Lifecycle: OPEN → SUBMITTED → CLOSED → VERIFIED
+            Single authoritative financial reconciliation (APPROVED / POSTED records only) · Lifecycle: OPEN → SUBMITTED → CLOSED → VERIFIED
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3 text-xs">
@@ -272,6 +272,22 @@ export const DailySummaryScreen: React.FC<DailySummaryScreenProps> = ({
           </div>
         </div>
       </div>
+
+      {consolidated.provisional.hasProvisionalRecords && (
+        <div className="p-4 rounded-md border border-amber-300 bg-amber-50 text-xs text-amber-950 space-y-1">
+          <div className="font-semibold">
+            Provisional / Pending-Approval Records Excluded from Official Totals
+          </div>
+          <div>
+            Pending Retail Readings: <strong className="font-num">{consolidated.provisional.unapprovedReadingCount}</strong> (
+            <span className="font-num">{formatINR(consolidated.provisional.retail.totalAmount)}</span>) · Pending Expenses:{' '}
+            <strong className="font-num">{consolidated.provisional.unapprovedExpenseCount}</strong> (
+            <span className="font-num">{formatINR(consolidated.provisional.expenses.totalExpenses)}</span>) · Cash Denomination:{' '}
+            <strong>{consolidated.denominationApproved ? 'Approved' : 'Unapproved / Not Approved Yet (Excluded from Official Physical Cash)'}</strong>.
+            Approve all pending operational entries before closing the business day.
+          </div>
+        </div>
+      )}
 
       {isClosedOrVerified && (
         <div className="p-4 rounded-md border border-emerald-200 bg-emerald-50 flex flex-wrap items-center justify-between gap-3 text-xs text-emerald-950">

@@ -274,6 +274,24 @@ function FuelVisionApp() {
   };
 
   const pettyCashFloat = masterData.config?.pettyCashFloatAmount ?? DEFAULT_PETTY_CASH_FLOAT;
+  const stationTimeZone = masterData.config?.timeZone || 'Asia/Kolkata';
+  const currentDayClosing = opsData.closings.find((c) => c.businessDate === businessDate);
+  const currentDayReopened = Boolean(
+    currentDayClosing && currentDayClosing.status === 'open' && currentDayClosing.reopenApproved === true
+  );
+  const combinedIncompleteCollections = Array.from(
+    new Set([...(masterData.incompleteCollections || []), ...(opsData.incompleteCollections || [])])
+  );
+  const combinedFailedCollections = Array.from(
+    new Set([...(masterData.failedCollections || []), ...(opsData.failedCollections || [])])
+  );
+  const combinedFetchErrors: Record<string, string> = {
+    ...(masterData.fetchErrors || {}),
+    ...(opsData.fetchErrors || {}),
+  };
+  const combinedIsIncomplete = Boolean(
+    masterData.isIncomplete || opsData.isIncomplete || combinedFailedCollections.length > 0
+  );
 
   return (
     <AppShell
@@ -281,6 +299,8 @@ function FuelVisionApp() {
       onSelectScreen={setActiveScreen}
       businessDate={businessDate}
       onChangeBusinessDate={setBusinessDate}
+      stationTimeZone={stationTimeZone}
+      isDayReopened={currentDayReopened}
       modules={modules}
       roleModuleAccess={roleModuleAccess}
       adminTabVisibility={adminTabVisibility}
@@ -297,6 +317,26 @@ function FuelVisionApp() {
           <div>
             <div className="font-semibold">Firestore Operation Error</div>
             <p className="mt-0.5 text-xs leading-relaxed">{loadError}</p>
+          </div>
+        </div>
+      )}
+
+      {!loadingData && combinedFailedCollections.length > 0 && (
+        <div className="mb-6 p-4 bg-red-50 border border-red-300 rounded-lg flex items-start gap-3 text-sm text-red-900 no-print">
+          <AlertCircle className="w-5 h-5 shrink-0 mt-0.5 text-red-700" aria-hidden="true" />
+          <div className="space-y-1">
+            <div className="font-semibold">
+              Database Retrieval Incomplete ({combinedFailedCollections.length} collection(s) failed to load)
+            </div>
+            <p className="text-xs leading-relaxed">
+              Failed collections are NEVER treated as empty data. Affected: <strong>{combinedFailedCollections.join(', ')}</strong>.
+              {' '}Check Firestore permissions, network connectivity, or composite indexes and click Refresh.
+            </p>
+            <div className="text-[11px] font-mono text-red-800 space-y-0.5">
+              {combinedFailedCollections.slice(0, 4).map((col) => (
+                <div key={col}>{col}: {combinedFetchErrors[col] || 'Query failed'}</div>
+              ))}
+            </div>
           </div>
         </div>
       )}
@@ -333,6 +373,7 @@ function FuelVisionApp() {
           modules={modules}
           pettyCashFloat={pettyCashFloat}
           tanks={masterData.tanks}
+          nozzles={masterData.nozzles}
           creditCustomers={masterData.creditCustomers}
           transactions={opsData.transactions}
           readings={opsData.readings}
@@ -480,8 +521,10 @@ function FuelVisionApp() {
           lubricantTransactions={opsData.lubricantTransactions}
           lubricant2TReadings={opsData.lubricant2TReadings}
           pettyCashMovements={opsData.pettyCashMovements}
-          isIncomplete={opsData.isIncomplete}
-          incompleteCollections={opsData.incompleteCollections}
+          isIncomplete={combinedIsIncomplete}
+          incompleteCollections={combinedIncompleteCollections}
+          failedCollections={combinedFailedCollections}
+          fetchErrors={combinedFetchErrors}
           userProfile={effectiveProfile}
           effectiveRole={effectiveRole}
         />

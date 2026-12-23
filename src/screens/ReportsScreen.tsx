@@ -13,7 +13,7 @@ import {
   REPORT_APPROVAL_LABELS,
 } from '../utils/exportReports';
 import { ROLE_LABELS } from '../utils/calculations';
-import { fetchAuditLogs, logAuditEvent } from '../services/firestoreService';
+import { fetchAuditLogsWithMeta, logAuditEvent } from '../services/firestoreService';
 import type {
   AuditLog,
   CashDenomination,
@@ -74,6 +74,8 @@ interface ReportsScreenProps {
   pettyCashMovements?: import('../types/models').PettyCashMovement[];
   isIncomplete?: boolean;
   incompleteCollections?: string[];
+  failedCollections?: string[];
+  fetchErrors?: Record<string, string>;
   userProfile: UserProfile;
   effectiveRole: UserRole;
 }
@@ -95,6 +97,8 @@ export const ReportsScreen: React.FC<ReportsScreenProps> = ({
   pettyCashMovements,
   isIncomplete,
   incompleteCollections,
+  failedCollections,
+  fetchErrors,
   userProfile,
   effectiveRole,
 }) => {
@@ -125,6 +129,8 @@ export const ReportsScreen: React.FC<ReportsScreenProps> = ({
   );
   const [customEnd, setCustomEnd] = useState<string>(today);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [auditLogsIncomplete, setAuditLogsIncomplete] = useState<boolean>(false);
+  const [auditLogsError, setAuditLogsError] = useState<string | null>(null);
   const [tableSearch, setTableSearch] = useState<string>('');
 
   useEffect(() => {
@@ -132,14 +138,6 @@ export const ReportsScreen: React.FC<ReportsScreenProps> = ({
       setReportType(visibleReports[0].reportId);
     }
   }, [visibleReports, reportType]);
-
-  useEffect(() => {
-    if (reportType === 'audit_trail_exceptions') {
-      void fetchAuditLogs(stationId, 200)
-        .then(setAuditLogs)
-        .catch(() => setAuditLogs([]));
-    }
-  }, [reportType, stationId]);
 
   const activeConfig = useMemo(
     () =>
@@ -157,6 +155,27 @@ export const ReportsScreen: React.FC<ReportsScreenProps> = ({
       endDate: customEnd >= customStart ? customEnd : customStart,
     };
   }, [periodMode, singleDate, selectedMonth, selectedYear, customStart, customEnd]);
+
+  useEffect(() => {
+    if (reportType === 'audit_trail_exceptions') {
+      setAuditLogsError(null);
+      void fetchAuditLogsWithMeta(stationId, { startDate, endDate })
+        .then((res) => {
+          setAuditLogs(res.logs);
+          setAuditLogsIncomplete(res.isIncomplete);
+          setAuditLogsError(res.errorMessage || null);
+        })
+        .catch((err) => {
+          setAuditLogs([]);
+          setAuditLogsIncomplete(true);
+          setAuditLogsError(err instanceof Error ? err.message : 'Failed to load audit logs.');
+        });
+    }
+  }, [reportType, stationId, startDate, endDate]);
+
+  const effectiveDatasetIncomplete = Boolean(
+    isIncomplete || (reportType === 'audit_trail_exceptions' && auditLogsIncomplete)
+  );
 
   const auditReport = useMemo(() => {
     return buildPeriodAuditReport({
@@ -262,8 +281,11 @@ export const ReportsScreen: React.FC<ReportsScreenProps> = ({
         products: masterData.lubricantProducts,
         transactions: lubricantTransactions,
         twoTReadings: lubricant2TReadings,
+        startDate,
+        endDate,
+        stationId,
       }),
-    [masterData.lubricantProducts, lubricantTransactions, lubricant2TReadings]
+    [masterData.lubricantProducts, lubricantTransactions, lubricant2TReadings, startDate, endDate, stationId]
   );
 
   const generatedTimestamp = useMemo(() => formatTimestampIST(new Date()), [reportType, startDate, endDate]);
@@ -690,12 +712,17 @@ export const ReportsScreen: React.FC<ReportsScreenProps> = ({
             {(['excel', 'pdf', 'csv', 'print'] as const).map((fmt) => {
               const evalRes = exportStatusByFormat[fmt];
               const isFormatEnabled = activeConfig.availableExportFormats.includes(fmt);
+              const blockedByIncomplete = effectiveDatasetIncomplete;
+              const isAllowed = evalRes.allowed && !blockedByIncomplete;
+              const blockTip = blockedByIncomplete
+                ? 'Export blocked: one or more Firestore collections failed to load or were truncated. Refresh until complete.'
+                : evalRes.blockReason;
               return (
                 <button
                   key={fmt}
                   type="button"
-                  disabled={!evalRes.allowed}
-                  title={evalRes.allowed ? `Export as ${fmt.toUpperCase()}` : evalRes.blockReason}
+                  disabled={!isAllowed}
+                  title={isAllowed ? `Export as ${fmt.toUpperCase()}` : blockTip}
                   onClick={() => void handleExport(fmt)}
                   className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed ${
                     fmt === 'excel'
@@ -824,15 +851,31 @@ export const ReportsScreen: React.FC<ReportsScreenProps> = ({
 
       {/* Printable Audit Sheet (Always prints white paper!) */}
       <div className="bg-white border border-slate-200 rounded-lg overflow-hidden relative">
-        {isIncomplete && (
-          <div className="px-6 py-2.5 bg-red-700 text-white text-xs font-semibold flex items-center justify-center gap-2">
-            <ShieldAlert className="w-4 h-4 shrink-0" />
-            <span>
-              INCOMPLETE AUDIT DATASET — One or more collections could not be fully fetched
-              {incompleteCollections && incompleteCollections.length > 0
-                ? ` (${incompleteCollections.join(', ')})`
-                : ''}. Do NOT treat this output as a final audit report until full pagination succeeds.
-            </span>
+        {effectiveDatasetIncomplete && (
+          <div className="px-6 py-3 bg-red-700 text-white text-xs font-semibold space-y-1">
+            <div className="flex items-center justify-center gap-2">
+              <ShieldAlert className="w-4 h-4 shrink-0" />
+              <span>
+                INCOMPLETE AUDIT DATASET — Export blocked until full data retrieval succeeds.
+                {incompleteCollections && incompleteCollections.length > 0
+                  ? ` Truncated/Failed: ${incompleteCollections.join(', ')}.`
+                  : ''}
+                {failedCollections && failedCollections.length > 0
+                  ? ` Failed queries: ${failedCollections.join(', ')}.`
+                  : ''}
+                {reportType === 'audit_trail_exceptions' && auditLogsIncomplete
+                  ? ` Audit log history is incomplete${auditLogsError ? ` (${auditLogsError})` : ''}.`
+                  : ''}
+              </span>
+            </div>
+            {fetchErrors && Object.keys(fetchErrors).length > 0 && (
+              <div className="text-[11px] font-mono text-red-100 text-center">
+                {Object.entries(fetchErrors)
+                  .slice(0, 3)
+                  .map(([k, v]) => `${k}: ${v}`)
+                  .join(' | ')}
+              </div>
+            )}
           </div>
         )}
         {primaryEval.showDraftWatermark && primaryEval.watermarkText && (

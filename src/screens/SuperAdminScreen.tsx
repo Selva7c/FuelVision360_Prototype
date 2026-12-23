@@ -555,8 +555,8 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
             </strong>
             <p className="text-slate-500 mt-0.5">
               {isSuperAdmin
-                ? 'Full access including H. Modules, Report Configuration (16 Reports), System Error Log, Roles & Responsibilities (Admin Visibility Toggles), 17-12-2026 Reference Loader, and full master CRUD.'
-                : 'Access to permitted administrative tabs (dynamically synced with Super Admin visibility toggles) & Shared Staff Management. H. Modules, Report Configuration, Error Log, Reference Loader, and Super Admin role assignment are strictly excluded.'}
+                ? 'Full access including H. Modules, Report Configuration (16 Reports), System Error Log, Roles & Responsibilities, 17-12-2026 Reference Loader, and full master CRUD.'
+                : 'Full administrative parity with Super Admin — including Report Configuration (16 Reports), System Error Log, 17-12-2026 Reference Loader, Roles & Responsibilities, and Shared Staff Management — except H. Modules (Super Admin exclusive) and Super Admin identity creation/promotion safeguard.'}
             </p>
           </div>
         </div>
@@ -2168,7 +2168,7 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
                 },
               };
               setRoleModuleAccess(nextMatrix);
-              if (isSuperAdmin && targetRole === 'admin' && moduleKey.startsWith('adminTab:')) {
+              if (isAdminOrAbove && targetRole === 'admin' && moduleKey.startsWith('adminTab:') && moduleKey !== 'adminTab:modules') {
                 const tabId = moduleKey.slice('adminTab:'.length) as AdminTabId;
                 setAdminTabVisibility((prev) => ({ ...prev, [tabId]: checked }));
               }
@@ -2180,7 +2180,6 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
               checked: boolean
             ) => {
               if (category === 'super_admin_only') return;
-              if (!isSuperAdmin && targetRole === 'admin') return;
               const updatedForRole: Partial<Record<ConfigurableModuleKey, boolean>> = {
                 ...(roleModuleAccess[targetRole] || {}),
               };
@@ -2191,12 +2190,12 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
                   continue;
                 }
                 updatedForRole[row.key] = checked;
-                if (isSuperAdmin && targetRole === 'admin' && row.adminTabId) {
+                if (isAdminOrAbove && targetRole === 'admin' && row.adminTabId && row.adminTabId !== 'modules') {
                   updatedAdminVis[row.adminTabId] = checked;
                 }
               }
               setRoleModuleAccess((prev) => ({ ...prev, [targetRole]: updatedForRole }));
-              if (isSuperAdmin && targetRole === 'admin') {
+              if (isAdminOrAbove && targetRole === 'admin') {
                 setAdminTabVisibility(updatedAdminVis);
               }
             };
@@ -2220,11 +2219,11 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
                         <p className="text-slate-500 mt-0.5 leading-relaxed">
                           {isSuperAdmin ? (
                             <>
-                              Enable or disable any Operational Screen or Admin Console module for <strong>Shift Operator</strong>, <strong>Supervisor / Manager</strong>, <strong>Owner</strong>, and <strong>Admin</strong>. Disabling a module for Admin immediately hides it from Admin (and blocks Admin from delegating it). <strong>H. Modules</strong>, <strong>Report Configuration (16 Reports)</strong>, <strong>System Error Log</strong>, and <strong>Reference Data Loader</strong> remain permanently locked to Super Admin.
+                              Enable or disable any Operational Screen or Admin Console module for <strong>Shift Operator</strong>, <strong>Supervisor / Manager</strong>, <strong>Owner</strong>, and <strong>Admin</strong>. <strong>Admin</strong> has full functional parity with Super Admin (including Report Configuration, System Error Log, and Reference Data Loader), with only <strong>H. Modules</strong> and <strong>Super Admin</strong> identity controls reserved exclusively for Super Admin.
                             </>
                           ) : (
                             <>
-                              As <strong>Admin</strong>, you can enable or disable modules for <strong>Shift Operator</strong>, <strong>Supervisor / Manager</strong>, and <strong>Owner</strong> within the modules enabled for you by Super Admin. Your own <strong>Admin</strong> column, <strong>Super Admin</strong>, and Super Admin-exclusive modules are locked.
+                              As <strong>Admin</strong>, you have full functional parity with Super Admin across all modules and roles (<strong>Shift Operator</strong>, <strong>Supervisor / Manager</strong>, <strong>Owner</strong>, and <strong>Admin</strong>) except <strong>H. Modules</strong> and <strong>Super Admin</strong> identity controls, which are strictly reserved for Super Admin.
                             </>
                           )}
                         </p>
@@ -2248,7 +2247,7 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
                         type="button"
                         disabled={saving}
                         onClick={() => {
-                          const syncedAdminTabVis = isSuperAdmin
+                          const syncedAdminTabVis = isAdminOrAbove
                             ? extractAdminTabVisibilityFromRoleMatrix(roleModuleAccess, adminTabVisibility)
                             : adminTabVisibility;
                           void runAction(
@@ -2801,7 +2800,7 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
                   </div>
                   <div>
                     <h2 className="font-display text-base font-bold text-slate-900">
-                      System Error Log &amp; Diagnostics (Super Admin Only)
+                      System Error Log &amp; Diagnostics (Admin &amp; Super Admin)
                     </h2>
                     <p className="text-slate-500 mt-0.5">
                       Every error displayed anywhere in FuelVision 360 is automatically captured here with its exact source screen, diagnostic code, plain-English explanation, and recommended resolution.
@@ -3471,17 +3470,17 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
             shortName: 'Admin / Super Admin',
             title: '11. Admin & Super Admin — Station Governance Console',
             icon: Settings,
-            roleBadge: 'Admin (Dynamic) · Super Admin (Full)',
+            roleBadge: 'Admin (Full Parity except H. Modules) · Super Admin (Full)',
             lifecycleBadge: 'Master Catalogs · Roles · Reports · Error Log',
             what: 'The central control room for Station Details, Fuel Products, Lubricants Catalog, Dispensers/Nozzles, Tanks, Fuel Rates, Shifts, Payment Modes, Expense Categories, H. Modules, General Settings, Shared Staff, Roles & Responsibilities, Report Config (16 Reports), Error Log, Guides, and 17-12-2026 Reference Loader.',
             why: 'Keeps every dropdown, rate, tank limit, staff member, and security permission consistent in one authoritative place — with full visibility into system errors.',
-            who: 'Super Admin controls everything (including toggling which tabs Admin can see, H. Modules, Report Configuration, Error Log, and Reference Loader). Admin manages Shared Staff and enabled tabs.',
-            example: 'Super Admin updates MS rate to ₹103.10 effective tomorrow in D. Fuel Rates, disables Fuel Products & Lubricants Catalog for Admin in Roles & Responsibilities, and checks Error Log to diagnose any permission issue.',
+            who: 'Admin and Super Admin share full administrative authority (Report Configuration, System Error Log, Reference Loader, Roles & Responsibilities, Shared Staff, and Master Data). Only H. Modules and Super Admin identity creation/promotion are reserved exclusively for Super Admin.',
+            example: 'Admin or Super Admin updates MS rate to ₹103.10 effective tomorrow in D. Fuel Rates, adjusts report export rules in Report Configuration, and checks Error Log to diagnose any permission issue. Super Admin controls H. Modules.',
             how: [
               'Use Add / Edit / Enable / Disable / Delete controls in Tabs A–G and I to maintain station masters.',
               'Use Staff & Audit Log to manage the shared Staff Directory and inspect immutable audit history.',
-              'Use Roles & Responsibilities to review permissions, copy dummy test accounts, and toggle Admin tab visibility.',
-              'Super Admin uses H. Modules, Report Configuration (16 Reports), Error Log, and Reference Loader.',
+              'Use Roles & Responsibilities to configure the Modules × Roles matrix and inspect all 82 permissions.',
+              'Admin and Super Admin manage Report Configuration (16 Reports), System Error Log, and Reference Loader; Super Admin exclusively manages H. Modules.',
             ],
             flow: 'Feeds live configuration into every operational screen, dropdown, calculation engine, and security rule across FuelVision 360.',
           },
@@ -3703,10 +3702,10 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
               <h2 className="font-display text-base font-bold text-slate-900">
-                17-12-2026 Baseline Workbook Importer &amp; Metadata Sync
+                17-12-2026 Workbook Reference / Master Baseline Importer &amp; Metadata Sync
               </h2>
               <p className="text-slate-500 mt-0.5">
-                Upload the customer&apos;s actual <code>17.12.2026.xlsx</code> workbook for real SheetJS parsing, Web Crypto SHA-256 verification, financial reconciliation preview, and non-destructive baseline import.
+                Upload the customer&apos;s actual <code>17.12.2026.xlsx</code> workbook for real SheetJS parsing, Web Crypto SHA-256 verification, financial reconciliation preview, and non-destructive <strong>Reference / Master Baseline Import</strong> (<code>fuelRateHistory</code>, <code>lubricantProducts</code>, <code>reportConfigurations</code>, <code>baselineReferences</code>). Operational transaction records are never auto-overwritten by reference import.
               </p>
             </div>
             <button
@@ -3722,7 +3721,7 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
           {/* Real Excel Workbook Upload & Reconciliation Preview */}
           <div className="p-4 bg-sky-50/60 border border-sky-200 rounded-md space-y-3">
             <div className="font-semibold text-sky-950">
-              1. Real Excel Workbook Baseline Importer (<code>17.12.2026.xlsx</code>)
+              1. Reference / Master Baseline Importer (<code>17.12.2026.xlsx</code> — Dry-Run Preview &amp; Reference Import Only)
             </div>
             <div className="flex flex-wrap items-center gap-3">
               <input
@@ -3777,7 +3776,7 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
                     onClick={() => void handleImportWorkbookBaseline()}
                     className="px-4 py-1.5 font-semibold text-white bg-emerald-700 rounded-md hover:bg-emerald-800 disabled:opacity-50"
                   >
-                    {saving ? 'Importing...' : 'Import Verified Workbook Baseline (Non-Destructive)'}
+                    {saving ? 'Importing...' : 'Import Reference/Master Baseline (Non-Destructive)'}
                   </button>
                 </div>
               </div>
