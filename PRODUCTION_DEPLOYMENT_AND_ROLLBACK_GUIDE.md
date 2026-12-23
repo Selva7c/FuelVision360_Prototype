@@ -14,18 +14,18 @@
 Do **not** deploy to production until every item below is green:
 
 1. **Billing & APIs**: Confirm Firebase project `master-woodland-ww2pc` is on the **Blaze (pay-as-you-go)** plan (required for Cloud Functions v2 and Eventarc Firestore triggers) and Cloud Functions, Cloud Build, Eventarc, Cloud Monitoring, and Firestore APIs are enabled.
-2. **Git & Deterministic Lockfiles**: Push committed changes including BOTH `/package-lock.json` and `/functions/package-lock.json` to `Selva7c/FuelVision360_Prototype`, and verify **all 12 gates** of `/.github/workflows/ci.yml` pass remotely on GitHub Actions:
-   - Gate 1: `npm ci` (root deterministic install)
-   - Gate 2: `npm --prefix functions ci` (functions deterministic install)
+2. **Git & Deterministic Lockfiles**: Push committed changes including BOTH `/package-lock.json` and `/functions/package-lock.json` to `Selva7c/FuelVision360_Prototype`, and verify **all 12 gates** of `/.github/workflows/ci.yml` (configured with **Node 22**, **Temurin Java 25**, pinned **`firebase-tools@16.0.1`**, and pinned **`@playwright/cli@0.1.22`**) pass remotely on GitHub Actions:
+   - Gate 1: `npm ci` (root deterministic install — 426 packages)
+   - Gate 2: `npm --prefix functions ci` (functions deterministic install — 255 packages)
    - Gate 3: `npm run lint` (`tsc --noEmit`: 0 errors)
    - Gate 4: `npm run lint:rules` (`eslint firestore.rules`: 0 errors)
    - Gate 5: `npm run build` (`vite build`: clean)
    - Gate 6: `npm run build:functions` (`tsc`: 0 errors)
-   - Gate 7: `npm run test:unit` (including authentic `17.12.2026.xlsx` once supplied) + `npm run test:load` (365-day scale test)
-   - Gate 8: `npm run test:rules` (16/16 pass on `master-woodland-ww2pc`, port `8085`)
-   - Gate 9: `npm run test:functions` (6/6 suites / 25/25 scenarios pass on exact named DB)
-   - Gate 10: `npm run test:e2e` (automated Chromium E2E across all 5 roles + deactivated user, 0 console errors)
-   - Gate 11: `npm audit --omit=dev` (0 critical on root; 0 critical/high on functions; review `xlsx@0.18.5` high advisory mitigation)
+   - Gate 7: `npm run test:unit` (including OOXML `.xlsx` suite + authentic `17.12.2026.xlsx` once supplied) + `npm run test:load` (365-day scale test)
+   - Gate 8: `npm run test:rules` (16/16 pass on `master-woodland-ww2pc`, port `8085`, Java 25 + `firebase-tools@16.0.1`)
+   - Gate 9: `npm run test:functions` (6/6 suites / 25/25 scenarios pass on exact named DB `ai-studio-bc8d5f10-7960-433e-938f-831ab68ff49c`)
+   - Gate 10: `npm run test:e2e` (fail-closed emulator-only Chromium E2E across all 5 roles + deactivated user + foreign-station canary + all 10 screens, 0 console errors)
+   - Gate 11: `npm audit --omit=dev --audit-level=high` (root: **0 vulnerabilities across all severities** after removing `xlsx@0.18.5`; functions: 0 critical/high)
    - Gate 12: `npm run security:scan` (0 secret leaks)
 3. **Pre-Release Snapshot**: Run a manual named-database export before touching live rules/functions:
    ```bash

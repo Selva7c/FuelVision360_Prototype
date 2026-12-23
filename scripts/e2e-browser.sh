@@ -2,8 +2,37 @@
 set -eu
 
 APP_URL="${E2E_APP_URL:-http://localhost:3000/?emulators=1}"
-FS_HOST="http://${FIRESTORE_EMULATOR_HOST:-127.0.0.1:8085}"
-AUTH_HOST="http://${FIREBASE_AUTH_EMULATOR_HOST:-127.0.0.1:9099}"
+FS_RAW="${FIRESTORE_EMULATOR_HOST:-}"
+AUTH_RAW="${FIREBASE_AUTH_EMULATOR_HOST:-}"
+
+# FAIL-CLOSED EMULATOR SAFETY GUARD:
+# Refuse to run or issue any DELETE/seed requests unless explicitly bound to local emulators.
+case "$FS_RAW" in
+  127.0.0.1:*|localhost:*) ;;
+  *)
+    echo "SAFETY ABORT: FIRESTORE_EMULATOR_HOST must be localhost/127.0.0.1 (got: '${FS_RAW}'). Refusing to risk live Firestore!"
+    exit 1
+    ;;
+esac
+
+case "$AUTH_RAW" in
+  127.0.0.1:*|localhost:*) ;;
+  *)
+    echo "SAFETY ABORT: FIREBASE_AUTH_EMULATOR_HOST must be localhost/127.0.0.1 (got: '${AUTH_RAW}'). Refusing to risk live Auth!"
+    exit 1
+    ;;
+esac
+
+case "$APP_URL" in
+  http://localhost:3000/*emulators=1*|http://127.0.0.1:3000/*emulators=1*) ;;
+  *)
+    echo "SAFETY ABORT: E2E_APP_URL must target localhost/127.0.0.1 with ?emulators=1 (got: '${APP_URL}')."
+    exit 1
+    ;;
+esac
+
+FS_HOST="http://${FS_RAW}"
+AUTH_HOST="http://${AUTH_RAW}"
 
 cleanup() {
   playwright-cli close >/dev/null 2>&1 || true
@@ -11,13 +40,17 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "=== 1. Seeding Auth + Named Firestore DB (ai-studio-bc8d5f10-7960-433e-938f-831ab68ff49c) ==="
+echo "=== 1. Seeding Isolated Local Auth + Named Firestore DB Emulator (ai-studio-bc8d5f10-7960-433e-938f-831ab68ff49c) ==="
 FS_HOST="$FS_HOST" AUTH_HOST="$AUTH_HOST" node - << 'NODE_SEED'
 const PROJECT_ID = 'master-woodland-ww2pc';
 const DATABASE_ID = 'ai-studio-bc8d5f10-7960-433e-938f-831ab68ff49c';
 const STATION_ID = 'station-main';
-const AUTH_HOST = process.env.AUTH_HOST || 'http://127.0.0.1:9099';
-const FS_HOST = process.env.FS_HOST || 'http://127.0.0.1:8085';
+const OTHER_STATION_ID = 'station-other';
+const AUTH_HOST = process.env.AUTH_HOST || '';
+const FS_HOST = process.env.FS_HOST || '';
+if (!/^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(FS_HOST) || !/^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(AUTH_HOST)) {
+  throw new Error('SAFETY ABORT: Refusing to seed/clear non-localhost emulator endpoints.');
+}
 const PASSWORD = 'FuelVision#Test2026!';
 const TODAY = new Intl.DateTimeFormat('en-CA', {
   timeZone: 'Asia/Kolkata',
@@ -69,7 +102,7 @@ async function createUser(u) {
     email: u.email,
     displayName: u.displayName,
     role: u.role,
-    stationId: STATION_ID,
+    stationId: u.stationId || STATION_ID,
     active: u.active,
   });
 }
@@ -88,34 +121,37 @@ async function createUser(u) {
   ];
   for (const u of users) await createUser(u);
 
+  // Main station (station-main)
   await setDoc('stations', STATION_ID, {
     stationId: STATION_ID, name: 'DURAI ENERGY FUELS', code: 'DEF-01', city: 'Chennai', state: 'Tamil Nadu', active: true,
   });
   await setDoc('stationConfig', STATION_ID, {
     stationId: STATION_ID,
     modules: {
-      dashboard: true, retail: true, collections: true, credit: true,
+      dashboard: true, retail: true, tankStock: true, collections: true, creditLedger: true,
       expenses: true, cashDenominations: true, dailySummary: true,
       reports: true, lubricants: true,
     },
     currency: 'INR', currencySymbol: '₹', dateFormat: 'DD-MM-YYYY', timeZone: 'Asia/Kolkata',
     allowFutureDates: false, pettyCashFloatAmount: 5000, configVersion: 1,
   });
-  await setDoc('products', 'prod_ms', { id: 'prod_ms', stationId: STATION_ID, code: 'MS', name: 'Petrol (MS)', unit: 'L', currentRate: 102.63, active: true });
-  await setDoc('products', 'prod_hsd', { id: 'prod_hsd', stationId: STATION_ID, code: 'HSD', name: 'Diesel (HSD)', unit: 'L', currentRate: 94.24, active: true });
+  await setDoc('fuelProducts', 'prod_ms', { id: 'prod_ms', stationId: STATION_ID, code: 'MS', name: 'Petrol (MS)', unit: 'L', currentRate: 102.63, active: true });
+  await setDoc('fuelProducts', 'prod_hsd', { id: 'prod_hsd', stationId: STATION_ID, code: 'HSD', name: 'Diesel (HSD)', unit: 'L', currentRate: 94.24, active: true });
+  await setDoc('dispensers', 'disp_1', { id: 'disp_1', stationId: STATION_ID, code: 'D1', name: 'Dispenser 1', active: true });
   await setDoc('tanks', 'tank_ms_1', { id: 'tank_ms_1', stationId: STATION_ID, tankCode: 'T1', name: 'MS Tank 1', productId: 'prod_ms', productCode: 'MS', capacityLitres: 20000, openingBookStock: 10000, active: true });
-  await setDoc('nozzles', 'noz_p1', { id: 'noz_p1', stationId: STATION_ID, nozzleNumber: 'P1', name: 'Pump 1 MS', productId: 'prod_ms', productCode: 'MS', tankId: 'tank_ms_1', active: true });
+  await setDoc('nozzles', 'noz_p1', { id: 'noz_p1', stationId: STATION_ID, dispenserId: 'disp_1', dispenserName: 'Dispenser 1', nozzleNumber: 'P1', name: 'Pump 1 MS', productId: 'prod_ms', productCode: 'MS', tankId: 'tank_ms_1', active: true });
   await setDoc('shifts', 'shift_m', { id: 'shift_m', stationId: STATION_ID, name: 'Morning Shift', code: 'M1', startTime: '06:00', endTime: '14:00', active: true });
   await setDoc('staff', 'stf_1', { staffId: 'stf_1', stationId: STATION_ID, staffName: 'Ramesh K', normalizedStaffName: 'ramesh k', role: 'shift_operator', staffCode: 'DEF-01', phone: '9840011223', isActive: true, recordVersion: 1 });
   await setDoc('paymentModes', 'pm_cash', { id: 'pm_cash', stationId: STATION_ID, name: 'Cash', modeCategory: 'cash', active: true });
   await setDoc('paymentModes', 'pm_upi', { id: 'pm_upi', stationId: STATION_ID, name: 'PhonePe UPI', modeCategory: 'digital', paymentChannel: 'upi', active: true });
   await setDoc('expenseCategories', 'ec_maint', { id: 'ec_maint', stationId: STATION_ID, name: 'Station Maintenance', active: true });
+  await setDoc('lubricantProducts', 'lube_1', { id: 'lube_1', stationId: STATION_ID, skuCode: 'SERVO-4T', name: 'Servo 4T 1L', packSize: '1L', unitPrice: 400, mrp: 400, openingStock: 20, currentStock: 18, active: true });
   await setDoc('creditCustomers', 'cust_1', { customerId: 'cust_1', stationId: STATION_ID, displayName: 'ABC Fleet Logistics', normalizedName: 'abc fleet logistics', isActive: true, ledgerVersion: 1, cachedOutstandingBalance: 10000 });
   await setDoc('fuelRateHistory', 'rate_ms_1', { id: 'rate_ms_1', stationId: STATION_ID, productId: 'prod_ms', productCode: 'MS', rate: 102.63, effectiveDate: '2026-01-01' });
   await setDoc('baselineReferences', `${STATION_ID}_baseline_2026-12-17`, { stationId: STATION_ID, importedBy: 'boot_sa_uid', businessDate: '2026-12-17', expectedCash: 65393.55, actualCash: 65253.12 });
   await setDoc('reportConfigurations', `${STATION_ID}_daily_sales`, { reportId: 'daily_sales', stationId: STATION_ID, reportName: '1. Daily Sales Report', category: 'Sales', enabled: true, visible: true, allowedRoles: ['super_admin', 'admin', 'owner', 'supervisor_manager'], defaultExportFormat: 'excel', availableExportFormats: ['excel', 'pdf', 'csv', 'print'], requiredApprovalState: 'none', configVersion: 1 });
   await setDoc('retailTransactions', 'rtx_e2e_1', { stationId: STATION_ID, businessDate: TODAY, shiftId: 'shift_m', shiftName: 'Morning Shift', operatorName: 'Shift Operator', status: 'approved', locked: true, totalMsLitres: 500, totalMsAmount: 51315, totalHsdLitres: 0, totalHsdAmount: 0, totalLitres: 500, totalAmount: 51315, readingCount: 1, recordVersion: 2, createdBy: 'op_uid', approvedBy: 'sup_uid' });
-  await setDoc('retailNozzleReadings', 'rnr_e2e_1', { transactionId: 'rtx_e2e_1', stationId: STATION_ID, businessDate: TODAY, nozzleId: 'noz_p1', nozzleNumber: 'P1', productId: 'prod_ms', productCode: 'MS', openingReading: 1000, closingReading: 1505, testingQty: 5, grossDispensedLitres: 505, netLitres: 500, sellingRate: 102.63, salesAmount: 51315, status: 'approved', locked: true, recordVersion: 2, createdBy: 'op_uid' });
+  await setDoc('retailNozzleReadings', 'rnr_e2e_1', { transactionId: 'rtx_e2e_1', stationId: STATION_ID, businessDate: TODAY, dispenserId: 'disp_1', dispenserName: 'Dispenser 1', nozzleId: 'noz_p1', nozzleNumber: 'P1', productId: 'prod_ms', productCode: 'MS', openingReading: 1000, closingReading: 1505, testingQty: 5, grossDispensedLitres: 505, netLitres: 500, sellingRate: 102.63, salesAmount: 51315, status: 'approved', locked: true, recordVersion: 2, createdBy: 'op_uid' });
   await setDoc('collections', 'col_e2e_upi', { stationId: STATION_ID, businessDate: TODAY, paymentModeId: 'pm_upi', paymentModeName: 'PhonePe UPI', modeCategory: 'digital', paymentChannel: 'upi', amount: 20000, settlementStatus: 'pending', status: 'active', recordVersion: 1, createdBy: 'op_uid' });
   await setDoc('creditLedger', 'cl_e2e_1', { stationId: STATION_ID, businessDate: TODAY, customerId: 'cust_1', customerName: 'ABC Fleet Logistics', entryType: 'credit_sale', amount: 10000, status: 'posted', idempotencyKey: 'e2e_cl_1', recordVersion: 1, createdBy: 'op_uid' });
   await setDoc('expenses', 'exp_e2e_1', { stationId: STATION_ID, businessDate: TODAY, categoryId: 'ec_maint', categoryName: 'Station Maintenance', custodySource: 'cash_drawer', modeCategory: 'cash', amount: 1315, status: 'approved', locked: true, recordVersion: 2, createdBy: 'op_uid' });
@@ -126,6 +162,17 @@ async function createUser(u) {
   await setDoc('lubricantTransactions', 'lt_e2e_1', { stationId: STATION_ID, businessDate: TODAY, productId: 'lube_1', entryType: 'sale', quantity: 2, totalAmount: 800, paymentChannel: 'cash', status: 'approved', locked: true, createdBy: 'op_uid' });
   await setDoc('lubricant2TMeterReadings', `2t_${STATION_ID}_${TODAY}_m1`, { stationId: STATION_ID, businessDate: TODAY, machineName: '2T Machine 1', openingMeter: 100, closingMeter: 105, salesLitres: 5, sellingRate: 120, salesAmount: 600, paymentChannel: 'cash', idempotencyKey: `2t_${STATION_ID}_${TODAY}_m1`, status: 'approved', locked: true, createdBy: 'op_uid' });
   await setDoc('pettyCashMovements', 'pcm_e2e_1', { stationId: STATION_ID, businessDate: TODAY, movementType: 'replenishment', amount: 1000, reason: 'Daily float top-up', status: 'approved', locked: true, createdBy: 'sup_uid' });
+
+  // Isolated foreign station canary (station-other) — MUST NEVER leak into station-main UI!
+  await setDoc('stations', OTHER_STATION_ID, {
+    stationId: OTHER_STATION_ID, name: 'FOREIGN STATION CANARY', code: 'OTH-99', city: 'Madurai', state: 'Tamil Nadu', active: true,
+  });
+  await setDoc('creditCustomers', 'cust_other_canary', {
+    customerId: 'cust_other_canary', stationId: OTHER_STATION_ID, displayName: 'CANARY FOREIGN FLEET', normalizedName: 'canary foreign fleet', isActive: true, ledgerVersion: 1, cachedOutstandingBalance: 77777,
+  });
+  await setDoc('retailTransactions', 'rtx_other_canary', {
+    stationId: OTHER_STATION_ID, businessDate: TODAY, shiftId: 'shift_other', shiftName: 'Other Shift', operatorName: 'Other Op', status: 'approved', locked: true, totalMsLitres: 777, totalMsAmount: 77777, totalHsdLitres: 0, totalHsdAmount: 0, totalLitres: 777, totalAmount: 77777, readingCount: 1, recordVersion: 1, createdBy: 'other_uid',
+  });
   console.log('E2E_SEED_OK');
 })();
 NODE_SEED
@@ -155,7 +202,7 @@ sign_out_now() {
   }" >/dev/null
 }
 
-echo "=== 3. Role 1: Super Admin (kumar.selva.c@gmail.com) — 11-Collection Regression, All Screens, Dark Mode & Viewports ==="
+echo "=== 3. Role 1: Super Admin (kumar.selva.c@gmail.com) — 11-Collection Regression, Station Isolation, Financial Screens, Reports, Dark Mode & Viewports ==="
 sign_in_as "kumar.selva.c@gmail.com"
 playwright-cli run-code "async page => {
   await page.waitForSelector('text=Dashboard', { timeout: 15000 });
@@ -167,17 +214,37 @@ playwright-cli run-code "async page => {
   if (!/51,315\.00/.test(body)) {
     throw new Error('Expected seeded fuel sales ₹51,315.00 on Super Admin Dashboard!');
   }
-  const navLabels = ['Retail MS & HSD', 'Tank Stock & Dip', 'Collections', 'Credit Ledger', 'Cash Denominations', 'Expenses', 'Daily Summary', 'Lubricants', 'Reports & Audit', 'Super Admin'];
-  for (const label of navLabels) {
-    const btn = page.locator('aside button, nav button').filter({ hasText: label }).first();
+  if (/CANARY FOREIGN FLEET|FOREIGN STATION CANARY|77,777/.test(body)) {
+    throw new Error('STATION ISOLATION FAILURE: Foreign station canary data leaked into Dashboard!');
+  }
+
+  const screenExpectations = [
+    { label: 'Retail MS & HSD', expectRegex: /51,315\.00|Morning Shift|P1/i },
+    { label: 'Tank Stock & Dip', expectRegex: /MS Tank 1|10,000|19,480/i },
+    { label: 'Collections', expectRegex: /PhonePe UPI|20,000/i },
+    { label: 'Credit Ledger', expectRegex: /ABC Fleet Logistics|10,000/i, forbidRegex: /CANARY FOREIGN FLEET|77,777/i },
+    { label: 'Cash Denominations', expectRegex: /20,000/i },
+    { label: 'Expenses', expectRegex: /Station Maintenance|1,315/i },
+    { label: 'Daily Summary', expectRegex: /51,315|20,000/i },
+    { label: 'Lubricants', expectRegex: /2T Machine 1|Lubricant/i },
+    { label: 'Reports & Audit', expectRegex: /1\. Daily Sales Report|16/i },
+    { label: 'Super Admin', expectRegex: /H\. Modules/i },
+  ];
+
+  for (const sc of screenExpectations) {
+    const btn = page.locator('aside button, nav button').filter({ hasText: sc.label }).first();
     await btn.waitFor({ state: 'visible', timeout: 5000 });
     await btn.click();
-    await page.waitForTimeout(700);
+    await page.waitForTimeout(800);
+    const screenText = await page.innerText('body');
+    if (!sc.expectRegex.test(screenText)) {
+      throw new Error('Screen ' + sc.label + ' did not render expected financial/report content matching ' + sc.expectRegex);
+    }
+    if (sc.forbidRegex && sc.forbidRegex.test(screenText)) {
+      throw new Error('STATION ISOLATION FAILURE on ' + sc.label + ': foreign station data leaked!');
+    }
   }
-  const saBody = await page.innerText('body');
-  if (!/H\. Modules/.test(saBody)) {
-    throw new Error('Super Admin Console must display H. Modules tab!');
-  }
+
   const darkBtn = page.locator('header button').filter({ hasText: /^Dark$/ }).first();
   await darkBtn.click();
   await page.waitForTimeout(400);

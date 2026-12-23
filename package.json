@@ -11,7 +11,7 @@
     "lint": "tsc --noEmit",
     "lint:rules": "eslint firestore.rules",
     "build:functions": "npm --prefix functions run build",
-    "test:unit": "tsx --test src/utils/calculations.test.ts src/tests/rbac.test.ts src/tests/staff.test.ts src/tests/reports.test.ts src/tests/financial.test.ts src/tests/concurrency.test.ts",
+    "test:unit": "tsx --test src/utils/calculations.test.ts src/tests/rbac.test.ts src/tests/staff.test.ts src/tests/reports.test.ts src/tests/financial.test.ts src/tests/concurrency.test.ts src/tests/workbookOoxml.test.ts",
     "test:load": "tsx --test src/tests/loadPerformance.test.ts",
     "test:rules": "firebase emulators:exec --only firestore --project master-woodland-ww2pc \"npx tsx --test src/tests/firestoreRules.test.ts\"",
     "test:functions": "npm run build:functions && firebase emulators:exec --only auth,firestore,functions --project master-woodland-ww2pc \"npx tsx --test src/tests/functionsEmulator.test.ts\"",
@@ -26,6 +26,7 @@
     "dotenv": "^17.2.3",
     "eslint": "^10.17.0",
     "express": "^4.21.2",
+    "fflate": "^0.8.2",
     "firebase": "^13.5.1",
     "jspdf": "^4.2.1",
     "jspdf-autotable": "^5.0.9",
@@ -33,8 +34,7 @@
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "recharts": "^3.11.3",
-    "vite": "^8.3.0",
-    "xlsx": "^0.18.5"
+    "vite": "^8.3.0"
   },
   "devDependencies": {
     "@firebase/rules-unit-testing": "^6.0.0",

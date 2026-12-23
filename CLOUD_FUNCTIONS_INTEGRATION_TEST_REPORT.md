@@ -2,10 +2,11 @@
 
 **Test Suite File:** `/src/tests/functionsEmulator.test.ts`  
 **Command Executed:** `npm run build:functions && npm run test:functions`  
+**Tested Runtime Matrix:** Node.js `v22.24.0` · Adoptium Temurin OpenJDK **`25.0.5.1` LTS** · Pinned **`firebase-tools@16.0.1`** (`functions/tsconfig.json` includes `"rootDir": "src"`)  
 **Emulator Stack:** Firebase Auth Emulator (`127.0.0.1:9099`) + Firestore Emulator (`127.0.0.1:8085`, named DB `ai-studio-bc8d5f10-7960-433e-938f-831ab68ff49c`) + Cloud Functions Emulator (`127.0.0.1:5001`, region `us-central1`, Node 22)  
 **Target Project:** `master-woodland-ww2pc`  
-**Re-Verified Execution Result:** **6/6 test suites (25/25 scenarios) PASS, 0 FAIL, 0 SKIPPED** (`33.3s` total emulator run)  
-**Status Classification:** **Cloud Functions Emulator tested** (Live production deployment: **Blocked** per Requirement 9 — requires Blaze plan & explicit release authorization).
+**Re-Verified Execution Result:** **6/6 test suites (25/25 scenarios) PASS, 0 FAIL, 0 SKIPPED** (`27.3s` total emulator run, 0 Java version warnings)  
+**Status Classification:** **Cloud Functions Emulator tested** (Live production deployment: **Blocked** — requires Blaze plan & explicit release authorization).
 
 ---
 

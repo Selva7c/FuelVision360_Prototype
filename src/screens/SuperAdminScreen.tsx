@@ -3709,7 +3709,7 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
                 17-12-2026 Workbook Reference / Master Baseline Importer &amp; Metadata Sync
               </h2>
               <p className="text-slate-500 mt-0.5">
-                Upload the customer&apos;s actual <code>17.12.2026.xlsx</code> workbook for real SheetJS parsing, Web Crypto SHA-256 verification, financial reconciliation preview, and non-destructive <strong>Reference / Master Baseline Import</strong> (<code>fuelRateHistory</code>, <code>lubricantProducts</code>, <code>reportConfigurations</code>, <code>baselineReferences</code>). Operational transaction records are never auto-overwritten by reference import.
+                Upload the customer&apos;s actual <code>17.12.2026.xlsx</code> workbook for hardened OOXML parsing, Web Crypto SHA-256 verification, financial reconciliation preview, and non-destructive <strong>Reference / Master Baseline Import</strong> (<code>fuelRateHistory</code>, <code>lubricantProducts</code>, <code>reportConfigurations</code>, <code>baselineReferences</code>). Operational transaction records are never auto-overwritten by reference import.
               </p>
             </div>
             <button
@@ -3730,7 +3730,7 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
             <div className="flex flex-wrap items-center gap-3">
               <input
                 type="file"
-                accept=".xlsx,.xls"
+                accept=".xlsx"
                 onChange={(e) => void handleWorkbookFileChange(e)}
                 className="text-xs file:mr-3 file:py-1.5 file:px-3 file:rounded-md file:border-0 file:text-xs file:font-semibold file:bg-slate-900 file:text-white hover:file:bg-slate-800"
               />

@@ -24,7 +24,12 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
-import * as XLSX from 'xlsx';
+import {
+  getCellNumber,
+  getCellString,
+  readOoxmlWorkbook,
+  type OoxmlWorksheet,
+} from '../utils/ooxmlWorkbook';
 import {
   BOOTSTRAPPED_SUPER_ADMIN_EMAIL,
   db,
@@ -1017,23 +1022,19 @@ export interface Parsed17Dec2026Workbook {
   };
 }
 
-function cellNum(sheet: XLSX.WorkSheet, addr: string): number {
-  const cell = sheet[addr];
-  if (!cell || cell.v === undefined || cell.v === null || cell.v === '') return 0;
-  const n = Number(cell.v);
-  return Number.isFinite(n) ? n : 0;
+function cellNum(sheet: OoxmlWorksheet, addr: string): number {
+  return getCellNumber(sheet, addr);
 }
 
-function cellStr(sheet: XLSX.WorkSheet, addr: string): string {
-  const cell = sheet[addr];
-  if (!cell || cell.v === undefined || cell.v === null) return '';
-  return String(cell.v).trim();
+function cellStr(sheet: OoxmlWorksheet, addr: string): string {
+  return getCellString(sheet, addr);
 }
 
 /**
- * Real SheetJS parser & reconciliation verifier for the customer's supplied `17.12.2026.xlsx` workbook.
- * Extracts actual cell values, computes a genuine SHA-256 digest, preserves unexplained auxiliary cells
- * verbatim without inventing business meanings, and cross-checks against the app's financial engines.
+ * Hardened OOXML (.xlsx) parser & reconciliation verifier for the customer's supplied `17.12.2026.xlsx` workbook.
+ * Extracts actual cell values and cached formula results, computes a genuine SHA-256 digest, preserves
+ * unexplained auxiliary cells verbatim without inventing business meanings, and cross-checks against the
+ * app's financial engines.
  */
 export async function parseAndValidate17Dec2026Workbook(
   buffer: ArrayBuffer | Uint8Array,
@@ -1041,7 +1042,7 @@ export async function parseAndValidate17Dec2026Workbook(
 ): Promise<Parsed17Dec2026Workbook> {
   const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
   const sha256Checksum = await computeSha256Hex(bytes);
-  const wb = XLSX.read(bytes, { type: 'array' });
+  const wb = readOoxmlWorkbook(bytes);
 
   const retailSheet = wb.Sheets['Retail'];
   const lubesSheet = wb.Sheets['Lubes'];
@@ -1270,23 +1271,64 @@ export async function parseAndValidate17Dec2026Workbook(
       createdBy: 'verifier',
       updatedBy: 'verifier',
     })),
+    ...(receiptsTotal > 0
+      ? [
+          {
+            id: 'sim_receipt_workbook',
+            stationId: DEFAULT_STATION_ID,
+            businessDate,
+            paymentModeId: 'pm_cash',
+            paymentModeName: 'Cash Receipt',
+            modeCategory: 'cash' as const,
+            collectionPurpose: 'receipt' as const,
+            amount: receiptsTotal,
+            settlementStatus: 'na' as const,
+            status: 'active' as const,
+            createdBy: 'verifier',
+            updatedBy: 'verifier',
+          },
+        ]
+      : []),
   ];
-  const simExpenses: ExpenseEntry[] = expenseEntries.map((e, idx) => ({
-    id: `sim_exp_${idx}`,
-    stationId: DEFAULT_STATION_ID,
-    businessDate,
-    categoryId: 'exp_misc',
-    categoryName: e.label,
-    description: e.label,
-    amount: e.amount,
-    paymentModeId: 'pm_cash',
-    paymentModeName: 'Cash',
-    modeCategory: 'cash' as const,
-    custodySource: 'cash_drawer' as const,
-    status: 'approved' as const,
-    createdBy: 'verifier',
-    updatedBy: 'verifier',
-  }));
+  const simExpenses: ExpenseEntry[] = [
+    ...expenseEntries.map((e, idx) => ({
+      id: `sim_exp_${idx}`,
+      stationId: DEFAULT_STATION_ID,
+      businessDate,
+      categoryId: 'exp_misc',
+      categoryName: e.label,
+      description: e.label,
+      amount: e.amount,
+      paymentModeId: 'pm_cash',
+      paymentModeName: 'Cash',
+      modeCategory: 'cash' as const,
+      custodySource: 'cash_drawer' as const,
+      status: 'approved' as const,
+      createdBy: 'verifier',
+      updatedBy: 'verifier',
+    })),
+    ...(advancesTotal > 0
+      ? [
+          {
+            id: 'sim_adv_workbook',
+            stationId: DEFAULT_STATION_ID,
+            businessDate,
+            categoryId: 'exp_advance',
+            categoryName: 'Advance',
+            description: 'Workbook Advances (B32)',
+            isAdvance: true,
+            amount: advancesTotal,
+            paymentModeId: 'pm_cash',
+            paymentModeName: 'Cash',
+            modeCategory: 'cash' as const,
+            custodySource: 'cash_drawer' as const,
+            status: 'approved' as const,
+            createdBy: 'verifier',
+            updatedBy: 'verifier',
+          },
+        ]
+      : []),
+  ];
   const simDenom: CashDenomination = {
     id: 'sim_denom_1',
     stationId: DEFAULT_STATION_ID,

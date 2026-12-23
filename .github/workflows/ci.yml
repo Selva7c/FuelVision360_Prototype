@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   release-gate:
-    name: Full 12-Gate Verification (Lockfiles, Lint, Build, Unit, Load, Emulators, Browser E2E, Audit & Secrets)
+    name: Full 12-Gate Verification (Java 25, Pinned Firebase CLI, Lockfiles, Lint, Build, Unit, Load, Emulators, Browser E2E, Audit & Secrets)
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
@@ -32,11 +32,11 @@ jobs:
             package-lock.json
             functions/package-lock.json
 
-      - name: Setup Java 21 (Temurin) for Firebase Emulators
+      - name: Setup Java 25 (Temurin) for Firebase CLI 16+ Emulators
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '21'
+          java-version: '25'
 
       # Gate 1: Reproducible root dependency install
       - name: Gate 1 — Root npm ci
@@ -62,15 +62,17 @@ jobs:
       - name: Gate 6 — Cloud Functions production build
         run: npm run build:functions
 
-      # Gate 7: Unit, Financial & Load/Scale tests
-      - name: Gate 7 — Unit, financial & load tests
+      # Gate 7: Unit, Financial, OOXML & Load/Scale tests
+      - name: Gate 7 — Unit, financial, OOXML & load tests
         run: |
           npm run test:unit
           npm run test:load
 
-      - name: Install Firebase CLI & Playwright CLI (Chromium)
+      - name: Install Pinned Firebase CLI (16.0.1) & Playwright CLI (0.1.22, Chromium)
         run: |
-          npm install -g firebase-tools @playwright/cli
+          npm install -g firebase-tools@16.0.1 @playwright/cli@0.1.22
+          java -version
+          firebase --version
           npx playwright install --with-deps chromium
 
       # Gate 8: Firestore Security Rules Emulator suite
@@ -82,7 +84,7 @@ jobs:
         run: npm run test:functions
 
       # Gate 10: Automated Browser End-to-End tests against emulator-backed app
-      - name: Gate 10 — Browser end-to-end tests (all 5 roles + 11-collection regression)
+      - name: Gate 10 — Browser end-to-end tests (all 5 roles, deactivated, station isolation & 11-collection regression)
         run: |
           npx vite preview --port 3000 --host 127.0.0.1 &
           PREVIEW_PID=$!
@@ -93,12 +95,12 @@ jobs:
           done
           E2E_APP_URL="http://127.0.0.1:3000/?emulators=1" npm run test:e2e
 
-      # Gate 11: Dependency vulnerability audit (fail on critical; report all moderate/high transparently)
+      # Gate 11: Dependency vulnerability audit (root enforces 0 high/critical; functions enforces 0 high/critical)
       - name: Gate 11 — Dependency vulnerability audit
         run: |
-          npm audit --omit=dev --audit-level=critical
+          npm audit --omit=dev --audit-level=high
           npm --prefix functions audit --omit=dev --audit-level=high
-          npm audit --omit=dev || true
+          npm audit --omit=dev
           npm --prefix functions audit --omit=dev || true
 
       # Gate 12: Repository secret & credential boundary scan

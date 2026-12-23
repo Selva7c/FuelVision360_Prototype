@@ -1,6 +1,10 @@
 import { DEFAULT_STATION_ID } from "../firebase";
 import type { ReportApprovalRequirement, ReportConfiguration, ReportExportFormat, ReportTypeId, UserRole } from "../types/models";
-import * as XLSX from 'xlsx';
+import {
+  createOoxmlWorkbookFromSheets,
+  writeOoxmlWorkbookBytes,
+  type OoxmlWorkbook,
+} from './ooxmlWorkbook';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 
@@ -100,7 +104,7 @@ export function exportToCSV(payload: ExportTablePayload): void {
   URL.revokeObjectURL(url);
 }
 
-export function buildExcelWorkbook(payload: ExportTablePayload): XLSX.WorkBook {
+export function buildExcelWorkbook(payload: ExportTablePayload): OoxmlWorkbook {
   const aoa: Array<Array<string | number>> = [
     [payload.stationName],
     [payload.headerText || payload.title],
@@ -145,16 +149,31 @@ export function buildExcelWorkbook(payload: ExportTablePayload): XLSX.WorkBook {
     aoa.push([payload.footerNote]);
   }
 
-  const ws = XLSX.utils.aoa_to_sheet(aoa);
-  ws['!cols'] = payload.columns.map((_, idx) => ({ wch: idx === 0 ? 22 : 17 }));
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, 'Audit Report');
-  return wb;
+  return createOoxmlWorkbookFromSheets([
+    {
+      name: 'Audit Report',
+      rows: aoa,
+      colWidths: payload.columns.map((_, idx) => (idx === 0 ? 22 : 17)),
+    },
+  ]);
 }
 
 export function exportToExcel(payload: ExportTablePayload): void {
   const wb = buildExcelWorkbook(payload);
-  XLSX.writeFile(wb, `${payload.fileBaseName}.xlsx`);
+  const bytes = writeOoxmlWorkbookBytes(wb);
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const blob = new Blob([copy.buffer], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${payload.fileBaseName}.xlsx`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
 }
 
 export function exportToPDF(payload: ExportTablePayload): void {
