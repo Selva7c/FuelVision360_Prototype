@@ -11,8 +11,11 @@ import {
   hasPermission,
   isModuleEnabledForRole,
   normalizeRole,
+  resolveEffectiveRole,
 } from '../utils/calculations';
 import { assertStaffRoleMutationAllowed, AuthorizationError } from '../utils/calculations';
+import type { User } from 'firebase/auth';
+import type { UserProfile } from '../types/models';
 
 test('RBAC: defines exact 5 roles and maps legacy operator safely', () => {
   assert.deepEqual(ALL_ROLES, [
@@ -221,3 +224,32 @@ test('RBAC: Modules x Roles Matrix controls all roles and enforces Super Admin v
   assert.equal(isModuleEnabledForRole('super_admin', 'adminTab:modules', customMatrix), true);
   assert.equal(isModuleEnabledForRole('admin', 'adminTab:modules', customMatrix), false);
 });
+
+test('RBAC: resolveEffectiveRole recognizes bootstrap Super Admin consistently without bypassing deactivation or email verification', () => {
+  const makeUser = (email: string, emailVerified: boolean) =>
+    ({ uid: 'u_boot', email, emailVerified } as unknown as User);
+  const makeProfile = (role: UserProfile['role'], active: boolean): UserProfile => ({
+    uid: 'u_boot',
+    stationId: 'station-main',
+    displayName: 'Selva Kumar',
+    email: 'kumar.selva.c@gmail.com',
+    role,
+    active,
+  });
+
+  // Verified bootstrap email before /users/{uid} exists -> super_admin
+  assert.equal(resolveEffectiveRole(makeUser('kumar.selva.c@gmail.com', true), null), 'super_admin');
+  // Case-insensitive + trimmed email match -> super_admin
+  assert.equal(resolveEffectiveRole(makeUser(' Kumar.Selva.C@Gmail.com ', true), makeProfile('super_admin', true)), 'super_admin');
+  // Active bootstrap user whose stored role drifted -> super_admin
+  assert.equal(resolveEffectiveRole(makeUser('kumar.selva.c@gmail.com', true), makeProfile('shift_operator', true)), 'super_admin');
+  // Deactivated bootstrap user (active: false) MUST NOT bypass deactivation!
+  assert.equal(resolveEffectiveRole(makeUser('kumar.selva.c@gmail.com', true), makeProfile('super_admin', false)), 'shift_operator');
+  // Unverified bootstrap email MUST NOT receive super_admin!
+  assert.equal(resolveEffectiveRole(makeUser('kumar.selva.c@gmail.com', false), makeProfile('super_admin', true)), 'shift_operator');
+  // Standard active roles resolve from authoritative profile; inactive/missing profile falls back to least-privilege
+  assert.equal(resolveEffectiveRole(makeUser('admin@durai.in', true), makeProfile('admin', true)), 'admin');
+  assert.equal(resolveEffectiveRole(makeUser('admin@durai.in', true), makeProfile('admin', false)), 'shift_operator');
+  assert.equal(resolveEffectiveRole(makeUser('stranger@durai.in', true), null), 'shift_operator');
+});
+

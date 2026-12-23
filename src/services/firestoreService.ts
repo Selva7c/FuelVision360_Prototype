@@ -201,19 +201,48 @@ export async function invokeTrustedCallable<TReq, TRes = Record<string, unknown>
 // ---------------------------------------------------------------------------
 export async function ensureUserProfile(fbUser: User): Promise<UserProfile> {
   const path = `users/${fbUser.uid}`;
+  if (!fbUser.emailVerified) {
+    throw new AuthorizationError('A verified email address is required to access DURAI ENERGY FUELS.');
+  }
+  const isBootstrapped =
+    fbUser.email?.trim().toLowerCase() === BOOTSTRAPPED_SUPER_ADMIN_EMAIL.toLowerCase();
   try {
     const ref = doc(db, 'users', fbUser.uid);
     const snap = await getDoc(ref);
     if (snap.exists()) {
-      const raw = snap.data() as UserProfile & { role: string };
+      const raw = snap.data() as UserProfile & { role?: string };
+      if (raw.active !== true) {
+        throw new AuthorizationError(
+          'Your account has been deactivated. Contact a Station Admin or Super Admin to restore access.'
+        );
+      }
+      const resolvedStationId = raw.stationId || DEFAULT_STATION_ID;
+      const normalized = normalizeRole(raw.role);
+      if (isBootstrapped) {
+        // Reconcile drifted bootstrap profile while preserving active status and assigned stationId
+        if (normalized !== 'super_admin' || !raw.stationId) {
+          await updateDoc(ref, {
+            role: 'super_admin',
+            stationId: resolvedStationId,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        return {
+          ...raw,
+          uid: raw.uid || fbUser.uid,
+          stationId: resolvedStationId,
+          role: 'super_admin',
+          active: true,
+        };
+      }
       return {
         ...raw,
-        role: normalizeRole(raw.role),
+        uid: raw.uid || fbUser.uid,
+        stationId: resolvedStationId,
+        role: normalized,
+        active: true,
       };
     }
-    const isBootstrapped =
-      fbUser.email?.toLowerCase() === BOOTSTRAPPED_SUPER_ADMIN_EMAIL.toLowerCase() &&
-      fbUser.emailVerified;
     if (!isBootstrapped) {
       throw new AuthorizationError(
         'Your account has not been provisioned for DURAI ENERGY FUELS yet. Ask a Station Admin or Super Admin to provision your user profile and assign your role.'
@@ -1968,7 +1997,10 @@ export async function fetchLoaderHistory(stationId: string): Promise<LoaderExecu
   }
 }
 
-export async function fetchMasterData(stationId = DEFAULT_STATION_ID): Promise<MasterDataBundle> {
+export async function fetchMasterData(
+  stationId = DEFAULT_STATION_ID,
+  actorRole: UserRole = 'super_admin'
+): Promise<MasterDataBundle> {
   try {
     const failedCollections: string[] = [];
     const incompleteCollections: string[] = [];
@@ -1996,6 +2028,8 @@ export async function fetchMasterData(stationId = DEFAULT_STATION_ID): Promise<M
         return null;
       }
     };
+
+    const canReadBaseline = hasPermission(actorRole, 'view.baselineReference');
 
     const [
       stationSnap,
@@ -2028,7 +2062,9 @@ export async function fetchMasterData(stationId = DEFAULT_STATION_ID): Promise<M
       fetchMasterCol('staff'),
       fetchMasterCol('creditCustomers'),
       fetchMasterCol('reportConfigurations'),
-      fetchSingleDocTracked('baselineReferences', `${stationId}_baseline_2026-12-17`),
+      canReadBaseline
+        ? fetchSingleDocTracked('baselineReferences', `${stationId}_baseline_2026-12-17`)
+        : Promise.resolve(null),
     ]);
 
     const persistedReportConfigs = reportCfgSnap.docs.map((d) => d.data() as ReportConfiguration);

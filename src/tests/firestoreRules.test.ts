@@ -9,13 +9,20 @@ import {
   type RulesTestEnvironment,
 } from '@firebase/rules-unit-testing';
 import {
+  collection,
   deleteDoc,
   doc,
+  documentId,
   getDoc,
+  getDocs,
+  limit,
+  orderBy,
+  query,
   runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
 } from 'firebase/firestore';
 import { getStationTodayISO } from '../utils/calculations';
 
@@ -1363,3 +1370,325 @@ test('Real Emulator Concurrency (Defect 6): Simultaneous credit settlements seri
   const winningId = results[0].status === 'fulfilled' ? 'credit_settle_race_A' : 'credit_settle_race_B';
   await assert.rejects(() => attemptAtomicSettlement(winningId, 100), /DUPLICATE_SETTLEMENT/);
 });
+
+test('Super Admin & 6-Role Dashboard Query Matrix: All 11 affected collections + bootstrap consistency + deactivation + cross-station isolation', async () => {
+  const OTHER_STATION = 'station-other';
+  const TEN_STAFF_LIST_COLLECTIONS = [
+    'staff',
+    'tanks',
+    'reportConfigurations',
+    'tankerReceipts',
+    'tankDips',
+    'stockAdjustments',
+    'creditLedger',
+    'lubricantTransactions',
+    'lubricant2TMeterReadings',
+    'pettyCashMovements',
+  ] as const;
+
+  // Seed one document per collection in BOTH station-main and station-other (plus users for cross-station & deactivated)
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    const now = serverTimestamp();
+
+    const seedStationRecords = async (sid: string) => {
+      await setDoc(doc(db, 'baselineReferences', `${sid}_baseline_2026-12-17`), {
+        stationId: sid,
+        importedBy: 'sa_uid',
+        createdAt: now,
+      });
+      await setDoc(doc(db, 'staff', `${sid}_stf_1`), {
+        staffId: `${sid}_stf_1`,
+        stationId: sid,
+        staffName: 'Ramesh',
+        normalizedStaffName: 'ramesh',
+        role: 'shift_operator',
+        phone: '9876543210',
+        staffCode: 'STF01',
+        isActive: true,
+        recordVersion: 1,
+        createdAt: now,
+        createdBy: 'sa_uid',
+        updatedAt: now,
+        updatedBy: 'sa_uid',
+      });
+      await setDoc(doc(db, 'tanks', `${sid}_tank_1`), {
+        id: `${sid}_tank_1`,
+        stationId: sid,
+        name: 'HSD Tank 1',
+        productCode: 'HSD',
+        capacityLitres: 20000,
+        openingBookStock: 8000,
+        active: true,
+        updatedAt: now,
+        updatedBy: 'sa_uid',
+      });
+      await setDoc(doc(db, 'reportConfigurations', `${sid}_rep_1`), {
+        reportId: 'daily_summary',
+        stationId: sid,
+        reportName: 'Daily Summary',
+        category: 'executive',
+        enabled: true,
+        visible: true,
+        allowedRoles: ['owner', 'admin', 'super_admin'],
+        defaultExportFormat: 'pdf',
+        availableExportFormats: ['pdf', 'excel'],
+        requiredApprovalState: 'none',
+        configVersion: 1,
+        updatedAt: now,
+        updatedBy: 'sa_uid',
+      });
+      await setDoc(doc(db, 'tankerReceipts', `${sid}_rec_1`), {
+        stationId: sid,
+        businessDate: TODAY_IST,
+        tankId: `${sid}_tank_1`,
+        quantityLitres: 5000,
+        status: 'submitted',
+        createdAt: now,
+        createdBy: 'op_uid',
+        updatedAt: now,
+        updatedBy: 'op_uid',
+      });
+      await setDoc(doc(db, 'tankDips', `${sid}_dip_1`), {
+        stationId: sid,
+        businessDate: TODAY_IST,
+        tankId: `${sid}_tank_1`,
+        physicalDipLitres: 7900,
+        status: 'submitted',
+        createdAt: now,
+        createdBy: 'op_uid',
+        updatedAt: now,
+        updatedBy: 'op_uid',
+      });
+      await setDoc(doc(db, 'stockAdjustments', `${sid}_adj_1`), {
+        stationId: sid,
+        businessDate: TODAY_IST,
+        reason: 'Calibration check',
+        createdAt: now,
+        createdBy: 'own_uid',
+        updatedAt: now,
+        updatedBy: 'own_uid',
+      });
+      await setDoc(doc(db, 'creditLedger', `${sid}_cl_1`), {
+        stationId: sid,
+        businessDate: TODAY_IST,
+        customerId: 'cust_1',
+        amount: 500,
+        entryType: 'credit_sale',
+        status: 'posted',
+        idempotencyKey: `${sid}_cl_1_idem`,
+        createdAt: now,
+        createdBy: 'op_uid',
+        updatedAt: now,
+        updatedBy: 'op_uid',
+      });
+      await setDoc(doc(db, 'lubricantTransactions', `${sid}_lt_1`), {
+        stationId: sid,
+        businessDate: TODAY_IST,
+        quantity: 2,
+        status: 'submitted',
+        createdAt: now,
+        createdBy: 'op_uid',
+        updatedAt: now,
+        updatedBy: 'op_uid',
+      });
+      await setDoc(doc(db, 'lubricant2TMeterReadings', `${sid}_l2t_1`), {
+        stationId: sid,
+        businessDate: TODAY_IST,
+        openingMeter: 100,
+        closingMeter: 110,
+        idempotencyKey: `${sid}_l2t_1`,
+        status: 'submitted',
+        createdAt: now,
+        createdBy: 'op_uid',
+        updatedAt: now,
+        updatedBy: 'op_uid',
+      });
+      await setDoc(doc(db, 'pettyCashMovements', `${sid}_pcm_1`), {
+        stationId: sid,
+        businessDate: TODAY_IST,
+        amount: 1000,
+        movementType: 'opening_float',
+        status: 'submitted',
+        createdAt: now,
+        createdBy: 'op_uid',
+        updatedAt: now,
+        updatedBy: 'op_uid',
+      });
+    };
+
+    await seedStationRecords(STATION_ID);
+    await seedStationRecords(OTHER_STATION);
+
+    // Other-station Super Admin
+    await setDoc(doc(db, 'users', 'other_sa_uid'), {
+      uid: 'other_sa_uid',
+      stationId: OTHER_STATION,
+      displayName: 'Other Station Super Admin',
+      email: 'other-sa@otherpump.in',
+      role: 'super_admin',
+      active: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+
+  // Actual Dashboard query shapes used by fetchMasterData & fetchStationOperationalData
+  const runStaffListQuery = (db: ReturnType<typeof authedDb>, colName: string, sid: string) =>
+    getDocs(
+      query(
+        collection(db, colName),
+        where('stationId', '==', sid),
+        orderBy(documentId()),
+        limit(500)
+      )
+    );
+
+  const runStaffSimpleListQuery = (db: ReturnType<typeof authedDb>, colName: string, sid: string) =>
+    getDocs(query(collection(db, colName), where('stationId', '==', sid), limit(200)));
+
+  const runBaselineGet = (db: ReturnType<typeof authedDb>, sid: string) =>
+    getDoc(doc(db, 'baselineReferences', `${sid}_baseline_2026-12-17`));
+
+  // 1a. Verified Bootstrap Super Admin (kumar.selva.c@gmail.com) — BEFORE /users/{uid} exists (initial bootstrap)
+  const bootFreshDb = authedDb('boot_uid_fresh', 'kumar.selva.c@gmail.com', true);
+  // Also test mixed-case email normalization in rules (e.g. Kumar.Selva.C@gmail.com)
+  const bootMixedCaseDb = authedDb('boot_uid_mixed', 'Kumar.Selva.C@Gmail.com', true);
+  // 1b. Standard Super Admin (sa_uid)
+  const saDb = authedDb('sa_uid', 'sa@durai.in', true);
+  // 2. Admin
+  const admDb = authedDb('adm_uid', 'admin@durai.in', true);
+  // 3. Owner
+  const ownDb = authedDb('own_uid', 'owner@durai.in', true);
+  // 4. Supervisor / Manager
+  const supDb = authedDb('sup_uid', 'sup@durai.in', true);
+  // 5. Shift Operator
+  const opDb = authedDb('op_uid', 'op@durai.in', true);
+  // 6. Unauthorized actors: unauthenticated, unverified bootstrap, unprovisioned stranger
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const unverifiedBootDb = authedDb('boot_unverified', 'kumar.selva.c@gmail.com', false);
+  const strangerDb = authedDb('stranger_uid', 'stranger@external.com', true);
+  // Cross-station actor
+  const otherStationSaDb = authedDb('other_sa_uid', 'other-sa@otherpump.in', true);
+
+  // Verify bootstrap Super Admin can provision own /users/{uid} doc and then read all 11 collections
+  await assertSucceeds(
+    setDoc(doc(bootFreshDb, 'users', 'boot_uid_fresh'), {
+      uid: 'boot_uid_fresh',
+      stationId: STATION_ID,
+      displayName: 'Selva Kumar',
+      email: 'kumar.selva.c@gmail.com',
+      role: 'super_admin',
+      active: true,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // Authorized Owner+ roles (Bootstrap Super Admin, Mixed-case Bootstrap, Standard Super Admin, Admin, Owner)
+  // MUST succeed on ALL 11 affected collections for station-main (and fail on station-other)
+  const ownerPlusActors = [
+    ['bootstrap Super Admin (provisioned)', bootFreshDb],
+    ['bootstrap Super Admin (mixed-case, unprovisioned)', bootMixedCaseDb],
+    ['standard Super Admin', saDb],
+    ['Admin', admDb],
+    ['Owner', ownDb],
+  ] as const;
+
+  for (const [label, db] of ownerPlusActors) {
+    const baseSnap = await assertSucceeds(runBaselineGet(db, STATION_ID));
+    assert.equal(baseSnap.exists(), true, `${label} must read baselineReferences`);
+    await assertFails(runBaselineGet(db, OTHER_STATION));
+    await assertSucceeds(runStaffSimpleListQuery(db, 'staff', STATION_ID));
+    for (const colName of TEN_STAFF_LIST_COLLECTIONS) {
+      const snap = await assertSucceeds(runStaffListQuery(db, colName, STATION_ID));
+      assert.ok(snap.docs.length >= 1, `${label} must read ${colName} in ${STATION_ID}`);
+      // Cross-station query MUST be DENIED!
+      await assertFails(runStaffListQuery(db, colName, OTHER_STATION));
+    }
+  }
+
+  // Supervisor/Manager and Shift Operator MUST succeed on the 10 staff collections for station-main,
+  // MUST be DENIED on baselineReferences (Owner+ only), and MUST be DENIED on station-other
+  const nonOwnerStaffActors = [
+    ['Supervisor/Manager', supDb],
+    ['Shift Operator', opDb],
+  ] as const;
+
+  for (const [label, db] of nonOwnerStaffActors) {
+    await assertFails(runBaselineGet(db, STATION_ID));
+    await assertFails(runBaselineGet(db, OTHER_STATION));
+    await assertSucceeds(runStaffSimpleListQuery(db, 'staff', STATION_ID));
+    for (const colName of TEN_STAFF_LIST_COLLECTIONS) {
+      const snap = await assertSucceeds(runStaffListQuery(db, colName, STATION_ID));
+      assert.ok(snap.docs.length >= 1, `${label} must read ${colName} in ${STATION_ID}`);
+      await assertFails(runStaffListQuery(db, colName, OTHER_STATION));
+    }
+  }
+
+  // Unauthorized users (unauthenticated, unverified bootstrap email, unprovisioned verified stranger)
+  // MUST be DENIED on ALL 11 collections!
+  const unauthorizedActors = [
+    ['unauthenticated', unauthDb],
+    ['unverified bootstrap email', unverifiedBootDb],
+    ['unprovisioned verified user', strangerDb],
+  ] as const;
+
+  for (const [, db] of unauthorizedActors) {
+    await assertFails(runBaselineGet(db, STATION_ID));
+    await assertFails(runStaffSimpleListQuery(db, 'staff', STATION_ID));
+    for (const colName of TEN_STAFF_LIST_COLLECTIONS) {
+      await assertFails(runStaffListQuery(db, colName, STATION_ID));
+    }
+  }
+
+  // Cross-station Super Admin (station-other) MUST succeed on station-other and be DENIED on ALL 11 collections of station-main!
+  await assertSucceeds(runBaselineGet(otherStationSaDb, OTHER_STATION));
+  await assertFails(runBaselineGet(otherStationSaDb, STATION_ID));
+  for (const colName of TEN_STAFF_LIST_COLLECTIONS) {
+    await assertSucceeds(runStaffListQuery(otherStationSaDb, colName, OTHER_STATION));
+    await assertFails(runStaffListQuery(otherStationSaDb, colName, STATION_ID));
+  }
+
+  // Bootstrap Super Admin assigned to custom stationId in /users/{uid} MUST read their assigned station and NOT station-main
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    const now = serverTimestamp();
+    await setDoc(doc(db, 'users', 'boot_custom_station'), {
+      uid: 'boot_custom_station',
+      stationId: OTHER_STATION,
+      displayName: 'Selva Custom Station',
+      email: 'kumar.selva.c@gmail.com',
+      role: 'super_admin',
+      active: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+  const bootCustomStationDb = authedDb('boot_custom_station', 'kumar.selva.c@gmail.com', true);
+  await assertSucceeds(runBaselineGet(bootCustomStationDb, OTHER_STATION));
+  await assertSucceeds(runStaffListQuery(bootCustomStationDb, 'tanks', OTHER_STATION));
+  await assertFails(runBaselineGet(bootCustomStationDb, STATION_ID));
+  await assertFails(runStaffListQuery(bootCustomStationDb, 'tanks', STATION_ID));
+
+  // SECURITY INVARIANT: Deactivating the bootstrap Super Admin account (active: false) MUST revoke ALL 11 collections!
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await updateDoc(doc(db, 'users', 'boot_uid_fresh'), { active: false });
+  });
+  await assertFails(runBaselineGet(bootFreshDb, STATION_ID));
+  await assertFails(runStaffSimpleListQuery(bootFreshDb, 'staff', STATION_ID));
+  for (const colName of TEN_STAFF_LIST_COLLECTIONS) {
+    await assertFails(runStaffListQuery(bootFreshDb, colName, STATION_ID));
+  }
+  // Deactivated user can still read their own /users/{uid} doc so the UI can show Account Deactivated,
+  // but CANNOT update their own profile.
+  await assertSucceeds(getDoc(doc(bootFreshDb, 'users', 'boot_uid_fresh')));
+  await assertFails(
+    updateDoc(doc(bootFreshDb, 'users', 'boot_uid_fresh'), {
+      displayName: 'Hacked',
+      updatedAt: serverTimestamp(),
+    })
+  );
+});
+

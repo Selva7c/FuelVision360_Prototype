@@ -78,6 +78,7 @@ function FuelVisionApp() {
   const [loadingData, setLoadingData] = useState(false);
   const [bootstrapping, setBootstrapping] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [staffSubError, setStaffSubError] = useState<string | null>(null);
 
   const [activeScreen, setActiveScreen] = useState<AppScreenId>('dashboard');
   const [businessDate, setBusinessDate] = useState<string>(getTodayISO());
@@ -99,21 +100,26 @@ function FuelVisionApp() {
   const loadAllStationData = useCallback(async (user: User) => {
     setLoadingData(true);
     setLoadError(null);
+    setStaffSubError(null);
     try {
       const profile = await ensureUserProfile(user);
       setUserProfile(profile);
+      const resolvedRole = resolveEffectiveRole(user, profile);
       const sid = profile.stationId || DEFAULT_STATION_ID;
       const [master, ops] = await Promise.all([
-        fetchMasterData(sid),
+        fetchMasterData(sid, resolvedRole),
         fetchStationOperationalData(sid),
       ]);
       setMasterData(master);
       setOpsData(ops);
     } catch (err) {
       const friendly = parseFriendlyError(err);
+      setUserProfile(null);
+      setMasterData(EMPTY_MASTER);
+      setOpsData(EMPTY_OPS);
       setLoadError(friendly);
       recordSystemError({
-        stationId: userProfile?.stationId || DEFAULT_STATION_ID,
+        stationId: DEFAULT_STATION_ID,
         screen: 'global',
         operation: 'load_station_data',
         message: friendly,
@@ -132,18 +138,28 @@ function FuelVisionApp() {
       setUserProfile(null);
       setMasterData(EMPTY_MASTER);
       setOpsData(EMPTY_OPS);
+      setLoadError(null);
+      setStaffSubError(null);
     }
   }, [authReady, fbUser, loadAllStationData]);
 
-  // Real-time Firestore listener for shared `staff` collection (immediately syncs across Admin, Super Admin & dropdowns)
+  // Real-time Firestore listener for shared `staff` collection (only when active profile is verified)
   const stationId = userProfile?.stationId || DEFAULT_STATION_ID;
+  const hasActiveProfile = Boolean(userProfile && userProfile.active === true);
   useEffect(() => {
-    if (!authReady || !fbUser || !fbUser.emailVerified) return;
-    const unsub = subscribeToStationStaff(stationId, (liveStaff) => {
-      setMasterData((prev) => ({ ...prev, staff: liveStaff }));
-    });
+    if (!authReady || !fbUser || !fbUser.emailVerified || !hasActiveProfile) return;
+    const unsub = subscribeToStationStaff(
+      stationId,
+      (liveStaff) => {
+        setStaffSubError(null);
+        setMasterData((prev) => ({ ...prev, staff: liveStaff }));
+      },
+      (err) => {
+        setStaffSubError(parseFriendlyError(err));
+      }
+    );
     return unsub;
-  }, [authReady, fbUser, stationId]);
+  }, [authReady, fbUser, hasActiveProfile, stationId]);
 
   const effectiveRole = useMemo(
     () => resolveEffectiveRole(fbUser, userProfile),
@@ -264,14 +280,47 @@ function FuelVisionApp() {
     );
   }
 
-  const effectiveProfile: UserProfile = userProfile ?? {
-    uid: fbUser.uid,
-    stationId: DEFAULT_STATION_ID,
-    displayName: fbUser.displayName || fbUser.email || 'Staff',
-    email: fbUser.email || '',
-    role: effectiveRole,
-    active: true,
-  };
+  if (!userProfile || userProfile.active !== true) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-white border border-slate-200 rounded-xl shadow-sm p-6 space-y-4">
+          <div className="flex items-start gap-3">
+            <AlertCircle className="w-5 h-5 shrink-0 mt-0.5 text-red-600" aria-hidden="true" />
+            <div className="space-y-1">
+              <h1 className="font-display text-base font-bold text-slate-900">
+                Station Access Restricted
+              </h1>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                {loadError ||
+                  'Your account is either deactivated or not provisioned for DURAI ENERGY FUELS. Contact a Station Admin or Super Admin.'}
+              </p>
+              <p className="text-[11px] font-mono text-slate-500 pt-1">
+                Signed in as: {fbUser.email || fbUser.uid}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => void loadAllStationData(fbUser)}
+              className="px-3.5 py-2 text-xs font-semibold text-slate-700 bg-slate-100 rounded-md hover:bg-slate-200"
+            >
+              Retry
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              className="px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 rounded-md hover:bg-slate-800"
+            >
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const effectiveProfile: UserProfile = userProfile;
 
   const pettyCashFloat = masterData.config?.pettyCashFloatAmount ?? DEFAULT_PETTY_CASH_FLOAT;
   const stationTimeZone = masterData.config?.timeZone || 'Asia/Kolkata';
@@ -280,14 +329,23 @@ function FuelVisionApp() {
     currentDayClosing && currentDayClosing.status === 'open' && currentDayClosing.reopenApproved === true
   );
   const combinedIncompleteCollections = Array.from(
-    new Set([...(masterData.incompleteCollections || []), ...(opsData.incompleteCollections || [])])
+    new Set([
+      ...(masterData.incompleteCollections || []),
+      ...(opsData.incompleteCollections || []),
+      ...(staffSubError ? ['staff'] : []),
+    ])
   );
   const combinedFailedCollections = Array.from(
-    new Set([...(masterData.failedCollections || []), ...(opsData.failedCollections || [])])
+    new Set([
+      ...(masterData.failedCollections || []),
+      ...(opsData.failedCollections || []),
+      ...(staffSubError ? ['staff'] : []),
+    ])
   );
   const combinedFetchErrors: Record<string, string> = {
     ...(masterData.fetchErrors || {}),
     ...(opsData.fetchErrors || {}),
+    ...(staffSubError ? { staff: staffSubError } : {}),
   };
   const combinedIsIncomplete = Boolean(
     masterData.isIncomplete || opsData.isIncomplete || combinedFailedCollections.length > 0

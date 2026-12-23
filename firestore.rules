@@ -50,8 +50,10 @@ service cloud.firestore {
       return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
     }
 
-    function isBootstrappedSuperAdmin() {
-      return isVerified() && request.auth.token.email == 'kumar.selva.c@gmail.com';
+    function isBootstrapEmail() {
+      return isVerified()
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == 'kumar.selva.c@gmail.com';
     }
 
     function userDocPath() {
@@ -71,40 +73,48 @@ service cloud.firestore {
     }
 
     // -------------------------------------------------------------------------
-    // Authoritative 5-Role Hierarchy (Flat O(1) Checks — Zero Nested Expansion)
+    // Authoritative 5-Role Hierarchy (Flat O(1) Single-Pass Resolution)
+    // Enforces active == true strictly — even for the bootstrap Super Admin email.
     // -------------------------------------------------------------------------
-    function activeUserRole() {
-      return hasUserDoc() && userDoc().active == true ? userDoc().role : '';
+    function effectiveRole() {
+      return hasUserDoc()
+        ? (userDoc().active == true
+            ? (isBootstrapEmail() ? 'super_admin' : userDoc().role)
+            : '')
+        : (isBootstrapEmail() ? 'super_admin' : '');
     }
 
     function isSuperAdmin() {
-      return isBootstrappedSuperAdmin() || activeUserRole() == 'super_admin';
+      return effectiveRole() == 'super_admin';
     }
 
     function isAdminOrAbove() {
-      return isBootstrappedSuperAdmin() || activeUserRole() in ['super_admin', 'admin'];
+      return effectiveRole() in ['super_admin', 'admin'];
     }
 
     function isOwnerOrAbove() {
-      return isBootstrappedSuperAdmin() || activeUserRole() in ['super_admin', 'admin', 'owner'];
+      return effectiveRole() in ['super_admin', 'admin', 'owner'];
     }
 
     function isSupervisorOrAbove() {
-      return isBootstrappedSuperAdmin() || activeUserRole() in ['super_admin', 'admin', 'owner', 'supervisor_manager'];
+      return effectiveRole() in ['super_admin', 'admin', 'owner', 'supervisor_manager'];
     }
 
     function isStaff() {
-      return isBootstrappedSuperAdmin() || activeUserRole() in [
+      return effectiveRole() in [
         'super_admin', 'admin', 'owner', 'supervisor_manager', 'shift_operator', 'operator'
       ];
     }
 
     function staffStationId() {
-      return hasUserDoc() ? userDoc().stationId : 'station-main';
+      return hasUserDoc()
+        ? userDoc().get('stationId', isBootstrapEmail() ? 'station-main' : '')
+        : (isBootstrapEmail() ? 'station-main' : '');
     }
 
     function matchesStaffStation(sid) {
-      return isBootstrappedSuperAdmin() ? sid == 'station-main' : sid == staffStationId();
+      let s = staffStationId();
+      return s != '' && sid == s;
     }
 
     function closingDocPath(stationId, businessDate) {
@@ -322,7 +332,7 @@ service cloud.firestore {
         && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 300
         && data.actorUid == request.auth.uid
         && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 100
-        && (!('actorRole' in data) || data.actorRole == activeUserRole() || (isBootstrappedSuperAdmin() && data.actorRole == 'super_admin'))
+        && (!('actorRole' in data) || data.actorRole == effectiveRole())
         && data.auditSource == 'client_telemetry'
         && data.createdAt == request.time;
     }
@@ -354,7 +364,7 @@ service cloud.firestore {
         && (
           (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'role', 'active', 'stationId', 'staffId', 'updatedAt'])) ||
           (isAdminOrAbove() && matchesStaffStation(existing().stationId) && existing().role != 'super_admin' && incoming().role != 'super_admin' && incoming().stationId == existing().stationId && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'active', 'staffId', 'updatedAt'])) ||
-          (request.auth.uid == userId && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
+          (request.auth.uid == userId && existing().active == true && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
         );
       allow delete: if isSuperAdmin() && isValidId(userId) && userId != request.auth.uid;
     }

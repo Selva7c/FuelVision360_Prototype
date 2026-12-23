@@ -2279,10 +2279,11 @@ export function resolveEffectiveRole(
   profile: UserProfile | null
 ): UserRole {
   if (!fbUser || !fbUser.emailVerified) return 'shift_operator';
-  if (fbUser.email?.toLowerCase() === BOOTSTRAPPED_SUPER_ADMIN_EMAIL.toLowerCase()) {
+  if (profile && profile.active !== true) return 'shift_operator';
+  if (fbUser.email?.trim().toLowerCase() === BOOTSTRAPPED_SUPER_ADMIN_EMAIL.toLowerCase()) {
     return 'super_admin';
   }
-  if (!profile || !profile.active) return 'shift_operator';
+  if (!profile) return 'shift_operator';
   return normalizeRole(profile.role);
 }
 

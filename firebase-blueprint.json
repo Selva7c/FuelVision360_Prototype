@@ -27,7 +27,7 @@
         "stationId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
         "email": { "type": "string", "maxLength": 150 },
-        "role": { "type": "string", "enum": ["super_admin", "operator"] },
+        "role": { "type": "string", "enum": ["shift_operator", "operator", "supervisor_manager", "owner", "admin", "super_admin"] },
         "active": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -347,25 +347,247 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["stationId", "action", "entityType", "entityId", "summary", "actorUid", "actorName", "createdAt"]
+    },
+    "StaffMember": {
+      "title": "StaffMember",
+      "description": "Shared station staff directory record.",
+      "type": "object",
+      "properties": {
+        "staffId": { "type": "string" },
+        "stationId": { "type": "string" },
+        "staffName": { "type": "string" },
+        "normalizedStaffName": { "type": "string" },
+        "role": { "type": "string", "enum": ["shift_operator", "supervisor_manager", "owner", "admin", "super_admin"] },
+        "phone": { "type": "string" },
+        "staffCode": { "type": "string" },
+        "isActive": { "type": "boolean" }
+      },
+      "required": ["staffId", "stationId", "staffName", "normalizedStaffName", "role", "phone", "staffCode", "isActive"]
+    },
+    "FuelTank": {
+      "title": "FuelTank",
+      "description": "Underground fuel storage tank master.",
+      "type": "object",
+      "properties": {
+        "stationId": { "type": "string" },
+        "tankCode": { "type": "string" },
+        "name": { "type": "string" },
+        "productCode": { "type": "string", "enum": ["MS", "HSD"] },
+        "capacityLitres": { "type": "number" },
+        "openingBookStock": { "type": "number" },
+        "active": { "type": "boolean" }
+      },
+      "required": ["stationId", "productCode", "capacityLitres", "openingBookStock"]
+    },
+    "ReportConfiguration": {
+      "title": "ReportConfiguration",
+      "description": "Per-report RBAC, export format, and approval-gate settings.",
+      "type": "object",
+      "properties": {
+        "reportId": { "type": "string" },
+        "stationId": { "type": "string" },
+        "reportName": { "type": "string" },
+        "category": { "type": "string" },
+        "enabled": { "type": "boolean" },
+        "visible": { "type": "boolean" },
+        "allowedRoles": { "type": "array" },
+        "defaultExportFormat": { "type": "string" },
+        "availableExportFormats": { "type": "array" },
+        "requiredApprovalState": { "type": "string" },
+        "configVersion": { "type": "number" }
+      },
+      "required": ["reportId", "stationId", "reportName", "category", "enabled", "visible", "allowedRoles", "defaultExportFormat", "availableExportFormats", "requiredApprovalState", "configVersion"]
+    },
+    "LubricantProduct": {
+      "title": "LubricantProduct",
+      "description": "Packed lubricant SKU master record.",
+      "type": "object",
+      "properties": {
+        "stationId": { "type": "string" },
+        "name": { "type": "string" },
+        "mrp": { "type": "number" },
+        "openingStock": { "type": "number" },
+        "active": { "type": "boolean" }
+      },
+      "required": ["stationId", "name", "mrp", "openingStock"]
+    },
+    "TankerReceipt": {
+      "title": "TankerReceipt",
+      "description": "Fuel tanker delivery receipt and capacity exception review record.",
+      "type": "object",
+      "properties": {
+        "stationId": { "type": "string" },
+        "businessDate": { "type": "string" },
+        "tankId": { "type": "string" },
+        "quantityLitres": { "type": "number" },
+        "status": { "type": "string" }
+      },
+      "required": ["stationId", "businessDate", "tankId", "quantityLitres", "status"]
+    },
+    "TankDip": {
+      "title": "TankDip",
+      "description": "Physical underground tank dip measurement record.",
+      "type": "object",
+      "properties": {
+        "stationId": { "type": "string" },
+        "businessDate": { "type": "string" },
+        "tankId": { "type": "string" },
+        "physicalDipLitres": { "type": "number" },
+        "status": { "type": "string" }
+      },
+      "required": ["stationId", "businessDate", "physicalDipLitres", "status"]
+    },
+    "StockAdjustment": {
+      "title": "StockAdjustment",
+      "description": "Owner-approved immutable tank stock adjustment record.",
+      "type": "object",
+      "properties": {
+        "stationId": { "type": "string" },
+        "businessDate": { "type": "string" },
+        "reason": { "type": "string" }
+      },
+      "required": ["stationId", "businessDate", "reason"]
+    },
+    "UtrRegistry": {
+      "title": "UtrRegistry",
+      "description": "Create-only atomic UTR deduplication registry for digital settlements.",
+      "type": "object",
+      "properties": {
+        "stationId": { "type": "string" }
+      },
+      "required": ["stationId"]
+    },
+    "CreditCustomer": {
+      "title": "CreditCustomer",
+      "description": "Station credit customer master account.",
+      "type": "object",
+      "properties": {
+        "customerId": { "type": "string" },
+        "stationId": { "type": "string" },
+        "displayName": { "type": "string" },
+        "normalizedName": { "type": "string" },
+        "isActive": { "type": "boolean" }
+      },
+      "required": ["customerId", "stationId", "normalizedName"]
+    },
+    "CreditLedgerEntry": {
+      "title": "CreditLedgerEntry",
+      "description": "Immutable posted credit sale, collection, adjustment, or reversal ledger entry.",
+      "type": "object",
+      "properties": {
+        "stationId": { "type": "string" },
+        "businessDate": { "type": "string" },
+        "customerId": { "type": "string" },
+        "amount": { "type": "number" },
+        "entryType": { "type": "string", "enum": ["credit_sale", "credit_collection", "reversal", "adjustment"] },
+        "status": { "type": "string", "enum": ["posted", "reversed"] },
+        "idempotencyKey": { "type": "string" }
+      },
+      "required": ["stationId", "businessDate", "customerId", "amount", "entryType", "status", "idempotencyKey"]
+    },
+    "PettyCashMovement": {
+      "title": "PettyCashMovement",
+      "description": "Petty cash opening float, replenishment, deduction, return, or adjustment record.",
+      "type": "object",
+      "properties": {
+        "stationId": { "type": "string" },
+        "businessDate": { "type": "string" },
+        "amount": { "type": "number" },
+        "movementType": { "type": "string" },
+        "status": { "type": "string" }
+      },
+      "required": ["stationId", "businessDate", "amount", "movementType", "status"]
+    },
+    "LubricantTransaction": {
+      "title": "LubricantTransaction",
+      "description": "Packed lubricant sale or stock movement record.",
+      "type": "object",
+      "properties": {
+        "stationId": { "type": "string" },
+        "businessDate": { "type": "string" },
+        "quantity": { "type": "number" },
+        "status": { "type": "string" }
+      },
+      "required": ["stationId", "businessDate", "quantity", "status"]
+    },
+    "Lubricant2TMeterReading": {
+      "title": "Lubricant2TMeterReading",
+      "description": "Idempotent 2T Machine 1 meter reading record.",
+      "type": "object",
+      "properties": {
+        "stationId": { "type": "string" },
+        "businessDate": { "type": "string" },
+        "openingMeter": { "type": "number" },
+        "closingMeter": { "type": "number" },
+        "idempotencyKey": { "type": "string" },
+        "status": { "type": "string" }
+      },
+      "required": ["stationId", "businessDate", "openingMeter", "closingMeter", "idempotencyKey", "status"]
+    },
+    "BaselineReference": {
+      "title": "BaselineReference",
+      "description": "Immutable reference workbook reconciliation baseline (Owner+ read, Admin+ create).",
+      "type": "object",
+      "properties": {
+        "stationId": { "type": "string" },
+        "importedBy": { "type": "string" }
+      },
+      "required": ["stationId", "importedBy"]
+    },
+    "LoaderExecutionHistory": {
+      "title": "LoaderExecutionHistory",
+      "description": "Immutable reference workbook importer execution log (Admin+ read/create).",
+      "type": "object",
+      "properties": {
+        "stationId": { "type": "string" },
+        "actorUid": { "type": "string" }
+      },
+      "required": ["stationId", "actorUid"]
+    },
+    "ErrorLog": {
+      "title": "ErrorLog",
+      "description": "Station diagnostic error log (Staff append; Admin+ read/manage).",
+      "type": "object",
+      "properties": {
+        "stationId": { "type": "string" },
+        "message": { "type": "string" }
+      },
+      "required": ["stationId", "message"]
     }
   },
   "firestore": {
     "/stations/{stationId}": { "schema": { "$ref": "#/entities/Station" }, "description": "Petrol pump station master details" },
     "/users/{userId}": { "schema": { "$ref": "#/entities/UserProfile" }, "description": "Staff user profile and role assignment" },
+    "/staff/{staffId}": { "schema": { "$ref": "#/entities/StaffMember" }, "description": "Shared station staff directory" },
     "/stationConfig/{stationId}": { "schema": { "$ref": "#/entities/StationConfig" }, "description": "Station module toggles and general preferences" },
+    "/reportConfigurations/{configId}": { "schema": { "$ref": "#/entities/ReportConfiguration" }, "description": "Per-report RBAC, export, and approval configuration" },
     "/fuelProducts/{productId}": { "schema": { "$ref": "#/entities/FuelProduct" }, "description": "MS and HSD fuel product configuration" },
     "/fuelRateHistory/{rateId}": { "schema": { "$ref": "#/entities/FuelRateHistory" }, "description": "Effective-dated fuel selling rate history" },
     "/dispensers/{dispenserId}": { "schema": { "$ref": "#/entities/Dispenser" }, "description": "Fuel dispenser master records" },
     "/nozzles/{nozzleId}": { "schema": { "$ref": "#/entities/Nozzle" }, "description": "Nozzle to dispenser and fuel product mapping" },
+    "/tanks/{tankId}": { "schema": { "$ref": "#/entities/FuelTank" }, "description": "Underground fuel tank master records" },
     "/shifts/{shiftId}": { "schema": { "$ref": "#/entities/Shift" }, "description": "Operational shift definitions" },
     "/paymentModes/{modeId}": { "schema": { "$ref": "#/entities/PaymentMode" }, "description": "Payment mode master records" },
     "/expenseCategories/{categoryId}": { "schema": { "$ref": "#/entities/ExpenseCategory" }, "description": "Expense category master records" },
+    "/lubricantProducts/{productId}": { "schema": { "$ref": "#/entities/LubricantProduct" }, "description": "Lubricant SKU catalog master records" },
     "/retailTransactions/{txId}": { "schema": { "$ref": "#/entities/RetailTransaction" }, "description": "Daily retail MS & HSD shift transaction headers" },
     "/retailNozzleReadings/{readingId}": { "schema": { "$ref": "#/entities/RetailNozzleReading" }, "description": "Nozzle-wise meter readings and sales calculations" },
+    "/tankerReceipts/{receiptId}": { "schema": { "$ref": "#/entities/TankerReceipt" }, "description": "Fuel tanker delivery receipts" },
+    "/tankDips/{dipId}": { "schema": { "$ref": "#/entities/TankDip" }, "description": "Physical underground tank dip readings" },
+    "/stockAdjustments/{adjId}": { "schema": { "$ref": "#/entities/StockAdjustment" }, "description": "Owner-approved tank stock adjustments" },
     "/collections/{collectionId}": { "schema": { "$ref": "#/entities/CollectionEntry" }, "description": "Daily payment and credit receivable collections" },
+    "/utrRegistry/{utrId}": { "schema": { "$ref": "#/entities/UtrRegistry" }, "description": "Atomic UTR settlement deduplication registry" },
+    "/creditCustomers/{customerId}": { "schema": { "$ref": "#/entities/CreditCustomer" }, "description": "Credit customer master directory" },
+    "/creditLedger/{entryId}": { "schema": { "$ref": "#/entities/CreditLedgerEntry" }, "description": "Immutable posted credit sales and collections ledger" },
     "/cashDenominations/{denomDocId}": { "schema": { "$ref": "#/entities/CashDenomination" }, "description": "Daily physical cash denomination sheets" },
     "/expenses/{expenseId}": { "schema": { "$ref": "#/entities/ExpenseEntry" }, "description": "Daily operational expense records" },
+    "/pettyCashMovements/{movementId}": { "schema": { "$ref": "#/entities/PettyCashMovement" }, "description": "Petty cash float, replenishment, and deduction ledger" },
     "/dailyClosings/{closingId}": { "schema": { "$ref": "#/entities/DailyClosing" }, "description": "Daily consolidated closing and reconciliation records" },
-    "/auditLogs/{logId}": { "schema": { "$ref": "#/entities/AuditLog" }, "description": "Immutable operational and configuration audit trail" }
+    "/lubricantTransactions/{txId}": { "schema": { "$ref": "#/entities/LubricantTransaction" }, "description": "Daily lubricant sales and stock transactions" },
+    "/lubricant2TMeterReadings/{readingId}": { "schema": { "$ref": "#/entities/Lubricant2TMeterReading" }, "description": "Daily 2T dispenser meter readings" },
+    "/baselineReferences/{baselineId}": { "schema": { "$ref": "#/entities/BaselineReference" }, "description": "Workbook baseline reconciliation reference snapshots" },
+    "/loaderExecutionHistory/{execId}": { "schema": { "$ref": "#/entities/LoaderExecutionHistory" }, "description": "Workbook baseline loader execution history" },
+    "/auditLogs/{logId}": { "schema": { "$ref": "#/entities/AuditLog" }, "description": "Immutable operational and configuration audit trail" },
+    "/errorLogs/{logId}": { "schema": { "$ref": "#/entities/ErrorLog" }, "description": "System diagnostic error telemetry log" }
   }
 }

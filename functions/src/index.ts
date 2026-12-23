@@ -11,11 +11,14 @@
  */
 
 import * as admin from 'firebase-admin';
+import { getFirestore } from 'firebase-admin/firestore';
 import { onCall, HttpsError, type CallableRequest } from 'firebase-functions/v2/https';
 import { onDocumentWritten } from 'firebase-functions/v2/firestore';
 
 admin.initializeApp();
-const db = admin.firestore();
+const FIRESTORE_DATABASE_ID =
+  process.env.FIRESTORE_DATABASE_ID || 'ai-studio-bc8d5f10-7960-433e-938f-831ab68ff49c';
+const db = getFirestore(admin.app(), FIRESTORE_DATABASE_ID);
 const BOOTSTRAPPED_SUPER_ADMIN_EMAIL = 'kumar.selva.c@gmail.com';
 
 type UserRole = 'shift_operator' | 'supervisor_manager' | 'owner' | 'admin' | 'super_admin';
@@ -56,8 +59,11 @@ async function resolveVerifiedCaller(request: CallableRequest): Promise<Resolved
 
   const uid = request.auth.uid;
   const userSnap = await db.collection('users').doc(uid).get();
-  if (email.toLowerCase() === BOOTSTRAPPED_SUPER_ADMIN_EMAIL.toLowerCase()) {
+  if (email.trim().toLowerCase() === BOOTSTRAPPED_SUPER_ADMIN_EMAIL.toLowerCase()) {
     const data = userSnap.exists ? userSnap.data() : undefined;
+    if (data && data.active !== true) {
+      throw new HttpsError('permission-denied', 'Account is deactivated.');
+    }
     return {
       uid,
       email,
@@ -246,30 +252,36 @@ async function assertBusinessDayOpenInTx(
  * 1. Authoritative Custom Claims Sync & Role Revocation Trigger
  * Keeps Firebase Auth custom claims synchronized with /users/{uid} and revokes refresh tokens on deactivation/demotion.
  */
-export const syncUserRoleClaims = onDocumentWritten('users/{userId}', async (event) => {
-  const userId = event.params.userId;
-  const after = event.data?.after.exists ? event.data.after.data() : null;
-  const before = event.data?.before.exists ? event.data.before.data() : null;
+export const syncUserRoleClaims = onDocumentWritten(
+  { document: 'users/{userId}', database: FIRESTORE_DATABASE_ID },
+  async (event) => {
+    const userId = event.params.userId;
+    const after = event.data?.after.exists ? event.data.after.data() : null;
+    const before = event.data?.before.exists ? event.data.before.data() : null;
 
-  if (!after || after.active !== true) {
-    await admin.auth().setCustomUserClaims(userId, { role: 'revoked', active: false, stationId: '' });
-    await admin.auth().revokeRefreshTokens(userId);
-    return;
+    if (!after || after.active !== true) {
+      await admin.auth().setCustomUserClaims(userId, { role: 'revoked', active: false, stationId: '' });
+      await admin.auth().revokeRefreshTokens(userId);
+      return;
+    }
+
+    const isBootstrap =
+      typeof after.email === 'string' &&
+      after.email.trim().toLowerCase() === BOOTSTRAPPED_SUPER_ADMIN_EMAIL.toLowerCase();
+    const nextRole = isBootstrap ? 'super_admin' : normalizeRole(after.role as string);
+    const nextStation = (after.stationId as string) || 'station-main';
+    await admin.auth().setCustomUserClaims(userId, {
+      role: nextRole,
+      active: true,
+      stationId: nextStation,
+    });
+
+    // Revoke refresh tokens whenever role changes so stale client claims expire immediately
+    if (before && normalizeRole(before.role as string) !== nextRole) {
+      await admin.auth().revokeRefreshTokens(userId);
+    }
   }
-
-  const nextRole = normalizeRole(after.role as string);
-  const nextStation = (after.stationId as string) || 'station-main';
-  await admin.auth().setCustomUserClaims(userId, {
-    role: nextRole,
-    active: true,
-    stationId: nextStation,
-  });
-
-  // Revoke refresh tokens whenever role changes so stale client claims expire immediately
-  if (before && normalizeRole(before.role as string) !== nextRole) {
-    await admin.auth().revokeRefreshTokens(userId);
-  }
-});
+);
 
 /**
  * 2. Trusted Role Assignment (Prevents Admin -> Super Admin Privilege Escalation + Immediate Token Revocation)
