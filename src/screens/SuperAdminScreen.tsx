@@ -416,9 +416,13 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
         })
         .catch((err) => notify('error', parseFriendlyError(err)));
     } else if (activeTab === 'referenceLoader' && isAdminOrAbove) {
-      void fetchLoaderHistory(stationId).then(setLoaderHistory);
+      void fetchLoaderHistory(stationId)
+        .then(setLoaderHistory)
+        .catch((err) => notify('error', parseFriendlyError(err)));
     } else if (activeTab === 'errorLog' && isAdminOrAbove) {
-      void fetchSystemErrorLogs(stationId).then(setErrorLogs);
+      void fetchSystemErrorLogs(stationId)
+        .then(setErrorLogs)
+        .catch((err) => notify('error', parseFriendlyError(err)));
     }
   }, [activeTab, stationId, isAdminOrAbove, notify]);
 

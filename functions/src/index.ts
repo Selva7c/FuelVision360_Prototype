@@ -11,7 +11,7 @@
  */
 
 import * as admin from 'firebase-admin';
-import { getFirestore } from 'firebase-admin/firestore';
+import { FieldValue, getFirestore, type Transaction } from 'firebase-admin/firestore';
 import { onCall, HttpsError, type CallableRequest } from 'firebase-functions/v2/https';
 import { onDocumentWritten } from 'firebase-functions/v2/firestore';
 
@@ -108,7 +108,7 @@ function assertStationScope(caller: ResolvedCaller, stationId: string): void {
 }
 
 function writeAuditInTx(
-  tx: admin.firestore.Transaction,
+  tx: Transaction,
   params: {
     stationId: string;
     entityType: string;
@@ -127,7 +127,7 @@ function writeAuditInTx(
   }
 ): string {
   const auditRef = db.collection('auditLogs').doc();
-  const now = admin.firestore.FieldValue.serverTimestamp();
+  const now = FieldValue.serverTimestamp();
   tx.set(auditRef, {
     auditId: auditRef.id,
     stationId: params.stationId,
@@ -205,7 +205,7 @@ function assertNotSelfApproval(
  * Rejects closed/verified days AND previous dates lacking an explicit authorized reopen window (`reopenApproved === true`).
  */
 async function assertBusinessDayOpenInTx(
-  tx: admin.firestore.Transaction,
+  tx: Transaction,
   stationId: string,
   businessDate: string
 ): Promise<void> {
@@ -259,26 +259,34 @@ export const syncUserRoleClaims = onDocumentWritten(
     const after = event.data?.after.exists ? event.data.after.data() : null;
     const before = event.data?.before.exists ? event.data.before.data() : null;
 
-    if (!after || after.active !== true) {
-      await admin.auth().setCustomUserClaims(userId, { role: 'revoked', active: false, stationId: '' });
-      await admin.auth().revokeRefreshTokens(userId);
-      return;
-    }
+    try {
+      if (!after || after.active !== true) {
+        await admin.auth().setCustomUserClaims(userId, { role: 'revoked', active: false, stationId: '' });
+        await admin.auth().revokeRefreshTokens(userId);
+        return;
+      }
 
-    const isBootstrap =
-      typeof after.email === 'string' &&
-      after.email.trim().toLowerCase() === BOOTSTRAPPED_SUPER_ADMIN_EMAIL.toLowerCase();
-    const nextRole = isBootstrap ? 'super_admin' : normalizeRole(after.role as string);
-    const nextStation = (after.stationId as string) || 'station-main';
-    await admin.auth().setCustomUserClaims(userId, {
-      role: nextRole,
-      active: true,
-      stationId: nextStation,
-    });
+      const isBootstrap =
+        typeof after.email === 'string' &&
+        after.email.trim().toLowerCase() === BOOTSTRAPPED_SUPER_ADMIN_EMAIL.toLowerCase();
+      const nextRole = isBootstrap ? 'super_admin' : normalizeRole(after.role as string);
+      const nextStation = (after.stationId as string) || 'station-main';
+      await admin.auth().setCustomUserClaims(userId, {
+        role: nextRole,
+        active: true,
+        stationId: nextStation,
+      });
 
-    // Revoke refresh tokens whenever role changes so stale client claims expire immediately
-    if (before && normalizeRole(before.role as string) !== nextRole) {
-      await admin.auth().revokeRefreshTokens(userId);
+      // Revoke refresh tokens whenever role changes so stale client claims expire immediately
+      if (before && normalizeRole(before.role as string) !== nextRole) {
+        await admin.auth().revokeRefreshTokens(userId);
+      }
+    } catch (err: unknown) {
+      const code = String((err as { code?: string })?.code || '');
+      if (code === 'auth/user-not-found') {
+        return;
+      }
+      throw err;
     }
   }
 );
@@ -297,8 +305,25 @@ export const assignStaffUserRole = onCall(async (request) => {
     displayName?: string;
     reason?: string;
   };
-  if (!targetUid || !targetRole) {
-    throw new HttpsError('invalid-argument', 'targetUid and targetRole are required.');
+  const VALID_ROLES: readonly UserRole[] = [
+    'shift_operator',
+    'supervisor_manager',
+    'owner',
+    'admin',
+    'super_admin',
+  ];
+  if (
+    !targetUid ||
+    typeof targetUid !== 'string' ||
+    !targetRole ||
+    typeof targetRole !== 'string' ||
+    !VALID_ROLES.includes(targetRole.trim().toLowerCase() as UserRole) ||
+    typeof active !== 'boolean'
+  ) {
+    throw new HttpsError(
+      'invalid-argument',
+      'Valid targetUid, explicit targetRole, and boolean active flag are required.'
+    );
   }
 
   const normalizedTarget = normalizeRole(targetRole);
@@ -324,13 +349,31 @@ export const assignStaffUserRole = onCall(async (request) => {
       );
     }
 
-    shouldRevoke = !active || existingRole !== normalizedTarget;
+    // Prevent accidental total station lockout: a Super Admin cannot self-deactivate if no other active Super Admin exists
+    if (targetUid === caller.uid && active === false) {
+      const otherAdminsSnap = await tx.get(
+        db
+          .collection('users')
+          .where('stationId', '==', targetStationId)
+          .where('role', '==', 'super_admin')
+          .where('active', '==', true)
+      );
+      const otherActiveSuperAdmins = otherAdminsSnap.docs.filter((d) => d.id !== caller.uid);
+      if (otherActiveSuperAdmins.length === 0) {
+        throw new HttpsError(
+          'failed-precondition',
+          'Cannot self-deactivate the sole active Super Admin. Assign another active Super Admin first.'
+        );
+      }
+    }
+
+    shouldRevoke = !active || existingRole !== normalizedTarget || existing.active !== active;
 
     tx.update(targetRef, {
       ...(displayName ? { displayName: String(displayName).trim().slice(0, 100) } : {}),
       role: normalizedTarget,
       active: Boolean(active),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     });
 
     writeAuditInTx(tx, {
@@ -386,6 +429,14 @@ export const transitionRetailShiftState = onCall(async (request) => {
     emergencySelfApprovalReason?: string;
   };
 
+  if (
+    !transactionId ||
+    typeof transactionId !== 'string' ||
+    !['draft', 'submitted', 'approved'].includes(targetStatus)
+  ) {
+    throw new HttpsError('invalid-argument', 'Valid transactionId and targetStatus (draft|submitted|approved) are required.');
+  }
+
   const txRef = db.collection('retailTransactions').doc(transactionId);
   const readingsQuery = db.collection('retailNozzleReadings').where('transactionId', '==', transactionId);
 
@@ -402,6 +453,10 @@ export const transitionRetailShiftState = onCall(async (request) => {
         'aborted',
         `Concurrency conflict: expected version ${expectedVersion}, server is ${serverVersion}.`
       );
+    }
+
+    if ((targetStatus === 'submitted' || targetStatus === 'approved') && readingsSnap.empty) {
+      throw new HttpsError('failed-precondition', 'Cannot submit or approve a retail shift with zero nozzle readings.');
     }
 
     const isLocked = cur.status === 'approved' || cur.locked === true;
@@ -425,6 +480,15 @@ export const transitionRetailShiftState = onCall(async (request) => {
         emergencySelfApprovalReason,
         'approve a retail shift'
       );
+    } else if (cur.status === 'submitted' && targetStatus === 'draft') {
+      requireRoles(caller, ['supervisor_manager', 'owner', 'admin', 'super_admin'], 'returnRetailShiftForCorrection');
+      if (!reason || reason.trim().length < 3) {
+        throw new HttpsError('invalid-argument', 'Mandatory reason (>= 3 chars) required when returning a submitted shift.');
+      }
+    } else if (cur.status === 'draft' && targetStatus === 'submitted') {
+      // Any active staff role may submit a draft shift
+    } else if (!(cur.status === 'draft' && targetStatus === 'draft')) {
+      throw new HttpsError('failed-precondition', `Invalid retail shift transition: ${cur.status} -> ${targetStatus}.`);
     }
 
     // Independent backend recalculation of every nozzle reading & parent totals (Section 5.2)
@@ -473,7 +537,7 @@ export const transitionRetailShiftState = onCall(async (request) => {
         status: targetStatus,
         locked: targetStatus === 'approved',
         recordVersion: serverVersion + 1,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
         updatedBy: caller.uid,
       });
     }
@@ -482,7 +546,7 @@ export const transitionRetailShiftState = onCall(async (request) => {
     const totalAmount = fromPaise(totalMsAmountPaise + totalHsdAmountPaise);
     const nextVersion = serverVersion + 1;
     const nextLocked = targetStatus === 'approved';
-    const now = admin.firestore.FieldValue.serverTimestamp();
+    const now = FieldValue.serverTimestamp();
     const approvalRef = nextLocked ? `apr_${Date.now()}` : (cur.approvalReference as string) || '';
     const existingUnlockHistory = Array.isArray(cur.unlockHistory) ? cur.unlockHistory : [];
     const nextUnlockHistory = isExceptionalUnlock
@@ -555,8 +619,8 @@ export const settleDigitalCollectionUtr = onCall(async (request) => {
     expectedVersion?: number;
   };
   const normUtr = normalizeUtr(utr);
-  if (!collectionId || !normUtr) {
-    throw new HttpsError('invalid-argument', 'collectionId and valid UTR are required.');
+  if (!collectionId || typeof collectionId !== 'string' || normUtr.length < 4 || normUtr.length > 64) {
+    throw new HttpsError('invalid-argument', 'collectionId and valid UTR (4–64 chars) are required.');
   }
 
   const colRef = db.collection('collections').doc(collectionId);
@@ -569,6 +633,12 @@ export const settleDigitalCollectionUtr = onCall(async (request) => {
     assertStationScope(caller, cur.stationId as string);
     await assertBusinessDayOpenInTx(tx, cur.stationId as string, cur.businessDate as string);
 
+    if (cur.modeCategory !== 'digital') {
+      throw new HttpsError('failed-precondition', 'Only digital payment collections can be settled with a bank UTR.');
+    }
+    if (cur.status === 'reversed' || cur.settlementStatus === 'reversed') {
+      throw new HttpsError('failed-precondition', 'Cannot settle a reversed payment collection.');
+    }
     if (cur.settlementStatus === 'settled') {
       throw new HttpsError('already-exists', 'Payment has already been settled.');
     }
@@ -580,7 +650,7 @@ export const settleDigitalCollectionUtr = onCall(async (request) => {
       throw new HttpsError('aborted', 'Concurrency conflict: reload payment record.');
     }
 
-    const now = admin.firestore.FieldValue.serverTimestamp();
+    const now = FieldValue.serverTimestamp();
     const nextVersion = serverVersion + 1;
 
     tx.update(colRef, {
@@ -641,6 +711,15 @@ export const updateStationModulesSuperAdminOnly = onCall(async (request) => {
     reason?: string;
   };
   assertStationScope(caller, stationId);
+  if (
+    !modules ||
+    typeof modules !== 'object' ||
+    Array.isArray(modules) ||
+    Object.keys(modules).length === 0 ||
+    Object.values(modules).some((v) => typeof v !== 'boolean')
+  ) {
+    throw new HttpsError('invalid-argument', 'modules must be a non-empty map of boolean flags.');
+  }
 
   const cfgRef = db.collection('stationConfig').doc(stationId);
   await db.runTransaction(async (tx) => {
@@ -653,7 +732,7 @@ export const updateStationModulesSuperAdminOnly = onCall(async (request) => {
         stationId,
         modules,
         configVersion: nextVersion,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
         updatedBy: caller.uid,
       },
       { merge: true }
@@ -706,6 +785,9 @@ export const transitionDailyClosingState = onCall(async (request) => {
   assertStationScope(caller, stationId);
   if (!businessDate || !/^\d{4}-\d{2}-\d{2}$/.test(businessDate)) {
     throw new HttpsError('invalid-argument', 'Valid YYYY-MM-DD businessDate is required.');
+  }
+  if (!['open', 'submitted', 'closed', 'verified'].includes(targetStatus)) {
+    throw new HttpsError('invalid-argument', 'Valid targetStatus (open|submitted|closed|verified) is required.');
   }
 
   const closingId = `${stationId}_${businessDate}`;
@@ -930,7 +1012,7 @@ export const transitionDailyClosingState = onCall(async (request) => {
         ? fuelSalesPaise + receiptsPaise - digitalTotalPaise - advancesPaise - creditSalesPaise - cashDrawerExpensesPaise
         : cashTotalPaise - cashDrawerExpensesPaise;
 
-    // Authoritative Physical Cash from Cash Denomination record
+    // Authoritative Physical Cash from Cash Denomination record (with independent denomination math check)
     const denomDoc = denomSnap.docs[0];
     const denomData = denomDoc?.data();
     const hasDenom = Boolean(denomDoc);
@@ -940,7 +1022,28 @@ export const transitionDailyClosingState = onCall(async (request) => {
     if ((targetStatus === 'closed' || targetStatus === 'verified') && expectedCashPaise > 0 && !hasDenom) {
       throw new HttpsError('failed-precondition', 'Cannot close/verify business day without a recorded physical cash denomination count.');
     }
-    const actualCashPaise = hasDenom ? toPaise(Number(denomData?.physicalCashTotal) || 0) : 0;
+    let actualCashPaise = hasDenom ? toPaise(Number(denomData?.physicalCashTotal) || 0) : 0;
+    if (hasDenom && denomData?.counts && typeof denomData.counts === 'object') {
+      const c = denomData.counts as Record<string, unknown>;
+      const recomputedDenomPaise =
+        (Number(c.d500) || 0) * 50000 +
+        (Number(c.d200) || 0) * 20000 +
+        (Number(c.d100) || 0) * 10000 +
+        (Number(c.d50) || 0) * 5000 +
+        (Number(c.d20) || 0) * 2000 +
+        (Number(c.d10) || 0) * 1000 +
+        (Number(c.d5) || 0) * 500 +
+        (Number(c.d2) || 0) * 200 +
+        (Number(c.d1) || 0) * 100 +
+        toPaise(Number(c.looseCoinsAmount) || 0);
+      if (Math.abs(actualCashPaise - recomputedDenomPaise) > 1) {
+        throw new HttpsError(
+          'failed-precondition',
+          `Cash denomination integrity mismatch: stored total ₹${fromPaise(actualCashPaise)} != recomputed ₹${fromPaise(recomputedDenomPaise)}.`
+        );
+      }
+      actualCashPaise = recomputedDenomPaise;
+    }
     const cashDifferencePaise = hasDenom ? actualCashPaise - expectedCashPaise : 0;
 
     digestItems.sort();
@@ -976,7 +1079,7 @@ export const transitionDailyClosingState = onCall(async (request) => {
       sourceRecordDigest,
     };
 
-    const now = admin.firestore.FieldValue.serverTimestamp();
+    const now = FieldValue.serverTimestamp();
     const nextVersion = serverVersion + 1;
     const existingReopenHistory = Array.isArray(cur?.reopenHistory) ? [...cur!.reopenHistory] : [];
     const existingVerifiedHistory = Array.isArray(cur?.verifiedSnapshotHistory)
@@ -1100,8 +1203,16 @@ export const postCreditSettlement = onCall(async (request) => {
   };
 
   assertStationScope(caller, stationId);
-  if (!customerId || !businessDate || !(amount > 0)) {
-    throw new HttpsError('invalid-argument', 'Valid customerId, businessDate, and positive amount are required.');
+  if (
+    !customerId ||
+    typeof customerId !== 'string' ||
+    !businessDate ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(businessDate) ||
+    typeof amount !== 'number' ||
+    !Number.isFinite(amount) ||
+    !(amount > 0)
+  ) {
+    throw new HttpsError('invalid-argument', 'Valid customerId, YYYY-MM-DD businessDate, and finite positive amount are required.');
   }
 
   const normUtr = normalizeUtr(utrReference);
@@ -1131,6 +1242,16 @@ export const postCreditSettlement = onCall(async (request) => {
       utrRef ? tx.get(utrRef) : Promise.resolve(null),
     ]);
 
+    if (!custSnap.exists) {
+      throw new HttpsError('not-found', `Credit customer "${customerId}" does not exist.`);
+    }
+    const custData = custSnap.data()!;
+    if (custData.stationId !== stationId) {
+      throw new HttpsError('permission-denied', 'Cross-station credit customer access denied.');
+    }
+    if (custData.isActive === false) {
+      throw new HttpsError('failed-precondition', 'Cannot post settlement against a deactivated credit customer.');
+    }
     if (existingEntrySnap.exists) {
       throw new HttpsError('already-exists', `Duplicate settlement blocked (idempotencyKey: ${deterministicKey}).`);
     }
@@ -1160,7 +1281,7 @@ export const postCreditSettlement = onCall(async (request) => {
 
     const nextOutstandingPaise = outstandingPaise - settlePaise;
     remainingOutstanding = fromPaise(nextOutstandingPaise);
-    const now = admin.firestore.FieldValue.serverTimestamp();
+    const now = FieldValue.serverTimestamp();
 
     tx.set(entryRef, {
       stationId,

@@ -22,11 +22,12 @@ import {
   serverTimestamp,
   setDoc,
   updateDoc,
+  writeBatch,
   where,
 } from 'firebase/firestore';
 import { getStationTodayISO } from '../utils/calculations';
 
-const PROJECT_ID = 'fuelvision360-rules-test';
+const PROJECT_ID = 'master-woodland-ww2pc';
 const STATION_ID = 'station-main';
 const TODAY_IST = getStationTodayISO('Asia/Kolkata');
 const PAST_DATE_NO_CLOSING = '2026-12-10';
@@ -42,7 +43,7 @@ test.before(async () => {
     firestore: {
       rules,
       host: '127.0.0.1',
-      port: 8080,
+      port: 8085,
     },
   });
 });
@@ -616,6 +617,60 @@ test('Firestore Rules (Defect 5): Collections changed-field whitelist blocks amo
     })
   );
   await assertFails(deleteDoc(doc(saDb, 'utrRegistry', `${STATION_ID}_UTR100`)));
+
+  // Turn 2 Hardening: Direct digital settlement WITHOUT atomic utrRegistry creation -> DENIED!
+  await assertSucceeds(
+    setDoc(doc(opDb, 'collections', 'col_pending_utr'), {
+      stationId: STATION_ID,
+      businessDate: TODAY_IST,
+      paymentModeId: 'pm_upi',
+      paymentModeName: 'UPI',
+      modeCategory: 'digital',
+      amount: 2500,
+      settlementStatus: 'pending',
+      status: 'active',
+      createdAt: serverTimestamp(),
+      createdBy: 'op_uid',
+      updatedAt: serverTimestamp(),
+      updatedBy: 'op_uid',
+    })
+  );
+  await assertFails(
+    updateDoc(doc(ownDb, 'collections', 'col_pending_utr'), {
+      settlementStatus: 'settled',
+      bankSettlementRef: 'UTRBYPASS99',
+      normalizedUtr: 'UTRBYPASS99',
+      status: 'locked',
+      settledBy: 'own_uid',
+      settledByRole: 'owner',
+      settledAt: serverTimestamp(),
+      locked: true,
+      updatedAt: serverTimestamp(),
+      updatedBy: 'own_uid',
+    })
+  );
+
+  // Atomic batch creating utrRegistry + settling collection -> ALLOWED!
+  const settleBatch = writeBatch(ownDb);
+  settleBatch.set(doc(ownDb, 'utrRegistry', `${STATION_ID}_UTRATOMIC777`), {
+    stationId: STATION_ID,
+    normalizedUtr: 'UTRATOMIC777',
+    entityId: 'col_pending_utr',
+    createdAt: serverTimestamp(),
+  });
+  settleBatch.update(doc(ownDb, 'collections', 'col_pending_utr'), {
+    settlementStatus: 'settled',
+    bankSettlementRef: 'UTRATOMIC777',
+    normalizedUtr: 'UTRATOMIC777',
+    status: 'locked',
+    settledBy: 'own_uid',
+    settledByRole: 'owner',
+    settledAt: serverTimestamp(),
+    locked: true,
+    updatedAt: serverTimestamp(),
+    updatedBy: 'own_uid',
+  });
+  await assertSucceeds(settleBatch.commit());
 });
 
 test('Bootstrap: Initialize Station Master Data succeeds with legacy data present and never overwrites existing records', async () => {
@@ -960,6 +1015,37 @@ test('Firestore Rules (Defect 8): Tanker Receipts enforce tank capacity on backe
       updatedBy: 'own_uid',
     })
   );
+
+  // Turn 2 Hardening: Tanker receipt referencing a tank from another station -> DENIED!
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await setDoc(doc(ctx.firestore(), 'tanks', 'tank_other_station'), {
+      id: 'tank_other_station',
+      stationId: 'station-other',
+      name: 'Other Station Tank',
+      productCode: 'MS',
+      capacityLitres: 50000,
+      openingBookStock: 1000,
+      active: true,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  });
+  await assertFails(
+    setDoc(doc(supDb, 'tankerReceipts', 'rec_cross_station_tank'), {
+      stationId: STATION_ID,
+      businessDate: TODAY_IST,
+      tankId: 'tank_other_station',
+      productCode: 'MS',
+      invoiceNumber: 'INV-XST-1',
+      quantityLitres: 5000,
+      requiresExceptionReview: false,
+      status: 'submitted',
+      createdBy: 'sup_uid',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      updatedBy: 'sup_uid',
+    })
+  );
 });
 
 test('Firestore Rules (Defect 9): Credit Ledger rejects arbitrary status strings & requires idempotencyKey', async () => {
@@ -1017,6 +1103,56 @@ test('Firestore Rules (Defect 9): Credit Ledger rejects arbitrary status strings
       updatedBy: 'op_uid',
     })
   );
+
+  // Turn 2 Hardening: Credit ledger entry for missing, deactivated, or cross-station customer -> DENIED!
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await setDoc(doc(db, 'creditCustomers', 'cust_inactive'), {
+      customerId: 'cust_inactive',
+      stationId: STATION_ID,
+      displayName: 'Suspended Fleet',
+      normalizedName: 'suspended fleet',
+      isActive: false,
+      ledgerVersion: 1,
+      cachedOutstandingBalance: 0,
+      createdAt: serverTimestamp(),
+      createdBy: 'sa_uid',
+      updatedAt: serverTimestamp(),
+      updatedBy: 'sa_uid',
+    });
+    await setDoc(doc(db, 'creditCustomers', 'cust_other_station'), {
+      customerId: 'cust_other_station',
+      stationId: 'station-other',
+      displayName: 'Remote Station Fleet',
+      normalizedName: 'remote station fleet',
+      isActive: true,
+      ledgerVersion: 1,
+      cachedOutstandingBalance: 0,
+      createdAt: serverTimestamp(),
+      createdBy: 'sa_uid',
+      updatedAt: serverTimestamp(),
+      updatedBy: 'sa_uid',
+    });
+  });
+
+  for (const badCustId of ['cust_missing', 'cust_inactive', 'cust_other_station']) {
+    await assertFails(
+      setDoc(doc(opDb, 'creditLedger', `cl_bad_${badCustId}`), {
+        stationId: STATION_ID,
+        businessDate: TODAY_IST,
+        customerId: badCustId,
+        customerName: 'Invalid Target',
+        entryType: 'credit_sale',
+        amount: 500,
+        status: 'posted',
+        idempotencyKey: `idem_bad_${badCustId}`,
+        createdBy: 'op_uid',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+        updatedBy: 'op_uid',
+      })
+    );
+  }
 });
 
 test('Firestore Rules (Defect 10): Audit logs block client forgery of financial/security events & allow only whitelisted client_telemetry', async () => {

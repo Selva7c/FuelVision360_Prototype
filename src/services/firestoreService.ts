@@ -1992,8 +1992,8 @@ export async function fetchLoaderHistory(stationId: string): Promise<LoaderExecu
     return snap.docs
       .map((d) => ({ id: d.id, ...(d.data() as Omit<LoaderExecutionHistory, 'id'>) }))
       .sort((a, b) => b.version - a.version);
-  } catch {
-    return [];
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'loaderExecutionHistory');
   }
 }
 

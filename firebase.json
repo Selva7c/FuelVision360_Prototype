@@ -1,5 +1,6 @@
 {
   "firestore": {
+    "database": "ai-studio-bc8d5f10-7960-433e-938f-831ab68ff49c",
     "rules": "firestore.rules",
     "indexes": "firestore.indexes.json"
   },
@@ -7,21 +8,32 @@
     {
       "source": "functions",
       "codebase": "default",
+      "predeploy": [
+        "npm --prefix \"$RESOURCE_DIR\" run build"
+      ],
       "ignore": [
         "node_modules",
         ".git",
         "firebase-debug.log",
-        "firebase-debug.*.log"
+        "firebase-debug.*.log",
+        "*.local"
       ]
     }
   ],
   "emulators": {
-    "firestore": {
-      "port": 8080
-    },
     "auth": {
+      "host": "127.0.0.1",
       "port": 9099
     },
+    "firestore": {
+      "host": "127.0.0.1",
+      "port": 8085
+    },
+    "functions": {
+      "host": "127.0.0.1",
+      "port": 5001
+    },
+    "singleProjectMode": true,
     "ui": {
       "enabled": false
     }

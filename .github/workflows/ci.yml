@@ -1,0 +1,66 @@
+name: FuelVision 360 CI Verification
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Typecheck, Rules Lint, Build, Unit & Firebase Emulator Suites
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Java 21 (Temurin) for Firebase Emulators
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install root dependencies
+        run: npm ci
+
+      - name: Install Cloud Functions dependencies
+        run: npm --prefix functions ci
+
+      - name: Install Firebase CLI
+        run: npm install -g firebase-tools
+
+      - name: TypeScript typecheck (frontend & tests)
+        run: npm run lint
+
+      - name: Firestore Security Rules ESLint audit
+        run: npm run lint:rules
+
+      - name: Build frontend production bundle
+        run: npm run build
+
+      - name: Build Cloud Functions (TypeScript)
+        run: npm run build:functions
+
+      - name: Run unit & financial calculation tests
+        run: npm run test:unit
+
+      - name: Run Firestore Security Rules Emulator suite
+        run: npm run test:rules
+
+      - name: Run Cloud Functions + Auth + Named Firestore DB Emulator integration suite
+        run: npm run test:functions

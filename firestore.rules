@@ -689,7 +689,9 @@ service cloud.firestore {
         && matchesStaffStation(incoming().stationId)
         && isValidDate(incoming().businessDate)
         && isBusinessDayOpen(incoming().stationId, incoming().businessDate)
-        && incoming().tankId is string && exists(/databases/$(database)/documents/tanks/$(incoming().tankId))
+        && incoming().tankId is string
+        && exists(/databases/$(database)/documents/tanks/$(incoming().tankId))
+        && get(/databases/$(database)/documents/tanks/$(incoming().tankId)).data.stationId == incoming().stationId
         && isNonNegNum(incoming().quantityLitres) && incoming().quantityLitres > 0
         && incoming().status in ['draft', 'submitted', 'pending_exception_review']
         && incoming().get('locked', false) == false
@@ -827,12 +829,17 @@ service cloud.firestore {
               'remarks', 'referenceNumber', 'customerName', 'vehicleNumber', 'settlementStatus', 'recordVersion', 'updatedAt', 'updatedBy'
             ])
           ) ||
-          // Settlement sign-off (Supervisor+ with whitelisted settlement fields only)
+          // Settlement sign-off (Supervisor+ with whitelisted settlement fields, digital-only & atomic UTR lock)
           (
-            existing().settlementStatus in ['pending', 'submitted']
+            existing().modeCategory == 'digital'
+            && existing().settlementStatus in ['pending', 'submitted']
             && incoming().settlementStatus == 'settled'
             && incoming().status == 'locked'
             && incoming().get('locked', true) == true
+            && incoming().normalizedUtr is string
+            && incoming().normalizedUtr.size() >= 4
+            && incoming().normalizedUtr.size() <= 64
+            && existsAfter(/databases/$(database)/documents/utrRegistry/$(existing().stationId + '_' + incoming().normalizedUtr))
             && isSupervisorOrAbove()
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'settlementStatus', 'bankSettlementRef', 'normalizedUtr', 'status', 'locked',
@@ -905,6 +912,9 @@ service cloud.firestore {
         && isValidDate(incoming().businessDate)
         && isBusinessDayOpen(incoming().stationId, incoming().businessDate)
         && incoming().customerId is string && incoming().customerId.size() >= 1 && incoming().customerId.size() <= 128
+        && exists(/databases/$(database)/documents/creditCustomers/$(incoming().customerId))
+        && get(/databases/$(database)/documents/creditCustomers/$(incoming().customerId)).data.stationId == incoming().stationId
+        && get(/databases/$(database)/documents/creditCustomers/$(incoming().customerId)).data.get('isActive', true) == true
         && isNonNegNum(incoming().amount) && incoming().amount > 0
         && incoming().entryType in ['credit_sale', 'credit_collection', 'reversal', 'adjustment']
         && incoming().status == 'posted'
