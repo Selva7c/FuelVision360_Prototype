@@ -13,6 +13,77 @@ The repository contains meaningful safeguards and an extensive automated test su
 
 Do not use this decision as a claim that the application is broken. It means the evidence needed to safely make it the station's system of record is not complete.
 
+
+
+> **Visual guide:** This audit includes a source-derived architecture overview, role icons and representative screen illustrations. Screen illustrations are documentation mock-ups, not verified screenshots from a running production deployment.
+
+## 🧭 Architecture overview — how FuelVision 360 is structured
+
+The diagram below is a high-level explanation of the repository structure reviewed. It is not a deployment topology: the live hosting provider, production project and deployed resources still require verification (Finding F-04).
+
+```mermaid
+flowchart TB
+  U[👤 Station users<br/>Shift Operator • Supervisor • Owner • Admin • Super Admin]
+  UI[🖥️ React + TypeScript frontend<br/>FuelVision 360 screens]
+  AUTH[🔐 Firebase Authentication<br/>Verified identity]
+  SVC[⚙️ Frontend services<br/>Firestore reads + callable requests]
+  RULES[🛡️ Firestore Security Rules<br/>Role + station scope + data validation]
+  DB[(🗄️ Named Cloud Firestore database)]
+  CF[☁️ Cloud Functions<br/>Trusted validation • transactions • audit writes]
+  AUDIT[(🧾 Audit records)]
+  CI[🧪 GitHub Actions<br/>12 configured quality gates]
+  EMU[🧰 Local Firebase emulators<br/>Auth • Firestore • Functions]
+  U --> UI
+  UI <--> AUTH
+  UI --> SVC
+  SVC --> RULES
+  RULES <--> DB
+  SVC --> CF
+  CF <--> DB
+  CF --> AUDIT
+  CI --> EMU
+  EMU -. automated tests .-> RULES
+  EMU -. automated tests .-> CF
+```
+
+**Read it from left to right:** staff use the React screens; Firebase Authentication identifies the person; Firestore Rules protect direct database access; trusted Cloud Functions re-check sensitive operations and write transactional/audit data. GitHub Actions runs automated checks, with local emulators used by several test gates. A successful emulator test does not prove that the live Firebase project is configured correctly.
+
+## 👥 Application roles — icon reference
+
+| Icon | Role | Main responsibility | Audit caution |
+|---|---|---|---|
+| 👷 | **Shift Operator** | Enter assigned shift readings, sales and operational records | Must not approve their own submitted records unless an explicitly approved exception exists. |
+| 🧑‍💼 | **Supervisor / Manager** | Review shift submissions, exceptions and operational activity | Confirm approval scope and separation of duties with the station owner. |
+| 🏪 | **Owner** | Review station performance, financial summaries and exceptions | Confirm which approvals and overrides the owner may perform. |
+| 🛠️ | **Admin** | Manage station-level setup, staff and permitted configuration | Must not inherit Super Admin-only controls by accident. |
+| 🛡️ | **Super Admin** | Platform-level administration and exceptional controls | Highest privilege; provisioning, recovery, revocation and every override must be controlled and audited. |
+
+These icons are visual labels only. They do not grant permissions. Actual authorization must be enforced by Firestore Rules and Cloud Functions, not by hiding or showing a screen.
+
+## 🖼️ Representative application screen illustrations
+
+The gallery below makes the main operational areas easier to recognize while reading the audit. These are **illustrative wireframes** based on the application’s documented/source-reviewed modules; they are not actual screenshots and must not be treated as evidence that a screen or workflow has passed production acceptance.
+
+![FuelVision 360 representative screen gallery: dashboard, retail nozzle readings, stock and tank dip, collections and UTR, and daily close/reports](assets/production-audit-screen-gallery.svg)
+
+*For real screen evidence, capture the current application using approved test accounts and sanitized data after the corresponding workflow has passed acceptance. Store dated screenshots separately and label the role, environment, build SHA and test scenario.*
+
+## 🚦 Production audit findings — quick reference
+
+| Finding | Severity | What it means in plain English | Required closure evidence |
+|---|---|---|---|
+| F-01 🔐 Bootstrap Super Admin identity | **HIGH** | A personal email is hard-coded as a privileged bootstrap identity in multiple layers. | Controlled provisioning, recovery/revocation tests and removal or strict limitation of the bypass. |
+| F-02 🧪 Hosted browser setup | **HIGH** | The GitHub runner's browser install does not match the Playwright CLI expectation from the previous hosted failure. | Correct runner setup and a fresh complete hosted CI run; keep all E2E assertions. |
+| F-03 📊 Workbook verification | **BLOCKER** | One workbook test was skipped because the approved source workbook was unavailable; real financial reconciliation is not complete. | Safe fixture passes, actual workbook reconciles, owner/accountant sign-off and repeat-import/idempotency proof. |
+| F-04 ☁️ Live Firebase deployment | **BLOCKER** | Repository configuration is not proof that the correct live project, database, rules, Functions and hosting are deployed. | Console/deployment evidence, HTTPS, smoke test, monitoring and rollback verification. |
+| F-05 💾 Backup and restore | **BLOCKER** | A backup plan is not enough; a restore has not been demonstrated. | Isolated restore with verified records, financial totals, audit history and measured RPO/RTO. |
+| F-06 ⚙️ Production configuration | **HIGH** | Environment separation and release configuration need a repeatable checklist. | Reviewed local/test/staging/production configuration records and release SHA. |
+| F-07 📦 Moderate dependencies | **MEDIUM** | Nine moderate transitive UUID findings were reported in Functions. | Advisory/path/reachability review, compatible updates where possible, owner and due date. |
+| F-08 🧾 Draft shift policy | **MEDIUM** | Confirm whether one active staff member may submit another user's draft. | Written business decision and positive/negative emulator tests. |
+| F-09 🛡️ Authorization parity | **MEDIUM** | UI, Firestore Rules and Functions are separate enforcement points. | Permission matrix plus direct-API negative tests for every sensitive callable. |
+
+**Decision remains unchanged:** NOT APPROVED FOR LIVE PRODUCTION USE YET. The findings are not closed by adding diagrams or screenshots; each must be closed with the evidence listed above.
+
 ## 1. Evidence reviewed
 
 Repository files inspected include:
