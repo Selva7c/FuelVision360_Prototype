@@ -1,10 +1,12 @@
 import React from 'react';
-import { AlertTriangle, RotateCcw } from 'lucide-react';
-import { parseFriendlyError } from '../firebase';
+import { RotateCcw } from 'lucide-react';
+import { resolveGuidedError, type GuidedError } from '../utils/errorCatalog';
+import { recordSystemError } from '../services/firestoreService';
+import { GuidedErrorAlert } from './GuidedErrorAlert';
 
 interface ErrorBoundaryState {
   hasError: boolean;
-  message: string;
+  guidedError: GuidedError | null;
 }
 
 export class ErrorBoundary extends React.Component<
@@ -13,48 +15,54 @@ export class ErrorBoundary extends React.Component<
 > {
   constructor(props: { children: React.ReactNode }) {
     super(props);
-    this.state = { hasError: false, message: '' };
+    this.state = { hasError: false, guidedError: null };
   }
 
   static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
+    const guided = resolveGuidedError(error, {
+      explicitCode: 'FV_SYS_UNEXPECTED',
+      screen: 'global',
+      operation: 'react_error_boundary',
+    });
     return {
       hasError: true,
-      message: parseFriendlyError(error),
+      guidedError: guided,
     };
   }
 
   componentDidCatch(error: unknown): void {
-    console.error('Application error caught by ErrorBoundary:', error);
+    const guided = this.state.guidedError || resolveGuidedError(error, {
+      explicitCode: 'FV_SYS_UNEXPECTED',
+      screen: 'global',
+      operation: 'react_error_boundary',
+    });
+    recordSystemError({
+      screen: 'global',
+      operation: 'react_error_boundary',
+      severity: 'critical',
+      message: `[${guided.refId}] ${guided.diagnosticSummary}`,
+    });
+    console.error('Application error caught by ErrorBoundary:', guided.refId);
   }
 
   render() {
-    if (this.state.hasError) {
+    if (this.state.hasError && this.state.guidedError) {
       return (
-        <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
-          <div className="max-w-lg w-full bg-white border border-slate-200 rounded-lg p-6">
-            <div className="flex items-start gap-3">
-              <AlertTriangle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
-              <div className="space-y-2">
-                <h1 className="text-lg font-semibold text-slate-900">
-                  Something went wrong
-                </h1>
-                <p className="text-sm text-slate-600 leading-relaxed">
-                  {this.state.message || 'An unexpected error occurred while processing your request.'}
-                </p>
-                <div className="pt-3">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      this.setState({ hasError: false, message: '' });
-                      window.location.reload();
-                    }}
-                    className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 transition-colors"
-                  >
-                    <RotateCcw className="w-4 h-4" aria-hidden="true" />
-                    Reload Application
-                  </button>
-                </div>
-              </div>
+        <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-6">
+          <div className="max-w-2xl w-full space-y-4">
+            <GuidedErrorAlert error={this.state.guidedError} />
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => {
+                  this.setState({ hasError: false, guidedError: null });
+                  window.location.reload();
+                }}
+                className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 transition-colors"
+              >
+                <RotateCcw className="w-4 h-4" aria-hidden="true" />
+                Reload Application
+              </button>
             </div>
           </div>
         </div>

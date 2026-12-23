@@ -48,6 +48,7 @@ export type AdminTabId =
   | 'paymentModes'
   | 'expenseCategories'
   | 'modules'
+  | 'cloudFunctions'
   | 'general'
   | 'staffAudit'
   | 'rolesPermissions'
@@ -186,6 +187,7 @@ export interface StationConfig {
   id?: string;
   stationId: string;
   modules: ModuleConfig;
+  cloudFunctionsEnabled?: boolean;
   adminTabVisibility?: AdminTabVisibilityMap;
   roleModuleAccess?: RoleModuleAccessMap;
   currency: string;

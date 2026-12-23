@@ -22,6 +22,7 @@ import {
   type QueryDocumentSnapshot,
   type QuerySnapshot,
   type Unsubscribe,
+  type Firestore,
 } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
 import {
@@ -31,12 +32,14 @@ import {
   type OoxmlWorksheet,
 } from '../utils/ooxmlWorkbook';
 import {
+  auth,
   BOOTSTRAPPED_SUPER_ADMIN_EMAIL,
   db,
   DEFAULT_STATION_ID,
   functions,
   handleFirestoreError,
   OperationType,
+  usingFirebaseEmulators,
 } from '../firebase';
 import {
   buildDefaultReportConfigMap,
@@ -51,6 +54,7 @@ import {
   fromPaise,
   hasPermission,
   normalizeRole,
+  resolveStationModulesFailClosed,
   toPaise,
 } from '../utils/calculations';
 import type {
@@ -127,8 +131,11 @@ import {
   assertRetailTransition,
   assertSettlementTransition,
   assertStaffRoleMutationAllowed,
+  AuthenticationRequiredError,
   AuthorizationError,
+  BackendFunctionError,
   DuplicateIdempotencyError,
+  InvalidConfigurationError,
   StateTransitionError,
 } from '../utils/calculations';
 
@@ -139,13 +146,57 @@ export const DEFAULT_MODULE_CONFIG: ModuleConfig = {
   retail: true,
   tankStock: true,
   collections: true,
-  creditLedger: true,
+  creditLedger: false, // STRICT REQUIREMENT: Disabled by default; never alters historical data
   cashDenominations: true,
   expenses: true,
   dailySummary: true,
   reports: true,
   lubricants: false, // STRICT REQUIREMENT: Disabled by default; never alters historical data
 };
+
+/**
+ * Pure helper for building safe module configurations while preserving existing customer settings.
+ * - Non-Super Admin callers NEVER mutate module toggles (always preserve existingModules, or DEFAULT_MODULE_CONFIG).
+ * - Super Admin callers merge explicit incoming boolean flags over existingModules (or DEFAULT_MODULE_CONFIG)
+ *   so unrelated module flags are never accidentally wiped.
+ */
+export function buildSafeModules(
+  incomingModules?: Partial<ModuleConfig> | null,
+  existingModules?: Partial<ModuleConfig> | null,
+  actorRole: UserRole = 'super_admin'
+): ModuleConfig {
+  const base: ModuleConfig = {
+    ...DEFAULT_MODULE_CONFIG,
+    ...(existingModules
+      ? Object.fromEntries(
+          Object.entries(existingModules).filter(([, v]) => typeof v === 'boolean')
+        )
+      : {}),
+  };
+  if (actorRole !== 'super_admin' || !incomingModules) {
+    return resolveStationModulesFailClosed(base);
+  }
+  const merged: ModuleConfig = { ...base };
+  (Object.keys(DEFAULT_MODULE_CONFIG) as Array<keyof ModuleConfig>).forEach((k) => {
+    if (typeof incomingModules[k] === 'boolean') {
+      merged[k] = incomingModules[k] as boolean;
+    }
+  });
+  return resolveStationModulesFailClosed(merged);
+}
+
+// Runtime mode switch controlled by Super Admin via stationConfig.cloudFunctionsEnabled.
+// Defaults to `false` (Option A — Firestore Security Rules mode) in live/AI Studio environments
+// and `true` inside local Firebase Emulators where Cloud Functions are actively running.
+let activeCloudFunctionsEnabled: boolean = usingFirebaseEmulators;
+
+export function setCloudFunctionsEnabled(enabled: boolean): void {
+  activeCloudFunctionsEnabled = Boolean(enabled);
+}
+
+export function isCloudFunctionsEnabled(): boolean {
+  return activeCloudFunctionsEnabled;
+}
 
 /**
  * Invokes a trusted Firebase Callable Cloud Function (DEFECT 11 FIX: Fail-Closed by Default).
@@ -166,8 +217,10 @@ export async function invokeTrustedCallable<TReq, TRes = Record<string, unknown>
     if (allowFallback) {
       return { invoked: false, fallbackReason: 'functions_not_configured' };
     }
-    throw new StateTransitionError(
-      `Trusted backend Cloud Function "${functionName}" is required for this financial/security operation, but Firebase Functions is not configured.`
+    throw new BackendFunctionError(
+      functionName,
+      'functions/not-configured',
+      `Trusted backend operation "${functionName}" failed (functions/not-configured): Firebase Functions is not configured.`
     );
   }
   try {
@@ -177,26 +230,65 @@ export async function invokeTrustedCallable<TReq, TRes = Record<string, unknown>
   } catch (err) {
     const code = String((err as { code?: string })?.code || '');
     const msg = err instanceof Error ? err.message : String(err || '');
-    if (code === 'functions/permission-denied' || code === 'functions/unauthenticated') {
+    const lowerMsg = msg.toLowerCase();
+
+    if (code === 'functions/unauthenticated') {
+      throw new AuthenticationRequiredError(
+        msg || `Authentication session required for "${functionName}". Please sign in again.`
+      );
+    }
+    if (code === 'functions/permission-denied') {
       throw new AuthorizationError(msg || `Cloud Function "${functionName}" denied access.`);
     }
     if (code === 'functions/already-exists') {
       throw new DuplicateIdempotencyError(msg || `Duplicate operation blocked by "${functionName}".`);
     }
-    if (
-      code === 'functions/failed-precondition' ||
-      code === 'functions/aborted' ||
-      code === 'functions/invalid-argument'
-    ) {
-      throw new StateTransitionError(msg || `Business rule rejected by "${functionName}".`);
+    if (code === 'functions/invalid-argument') {
+      throw new InvalidConfigurationError(msg || `Invalid input or configuration rejected by "${functionName}".`);
     }
+    if (code === 'functions/failed-precondition') {
+      throw new StateTransitionError(msg || `Business rule or state transition rejected by "${functionName}".`);
+    }
+    if (code === 'functions/aborted') {
+      throw new BackendFunctionError(
+        functionName,
+        'functions/aborted',
+        msg || `Firestore transaction aborted during "${functionName}". Refresh and retry.`
+      );
+    }
+
     const isUndeployed = code === 'functions/unimplemented' || code === 'functions/not-found';
     if (allowFallback && isUndeployed) {
       return { invoked: false, fallbackReason: code };
     }
-    // FAIL CLOSED on all unexpected/internal/network/unavailable errors!
-    throw new StateTransitionError(
-      `Trusted backend operation "${functionName}" failed (${code || 'backend-error'}): ${msg || 'Service unavailable. Direct write fallback is blocked to protect financial integrity.'}`
+    if (isUndeployed) {
+      throw new BackendFunctionError(
+        functionName,
+        code,
+        `Trusted backend operation "${functionName}" failed (${code}): Cloud Function is not deployed in region us-central1.`
+      );
+    }
+    if (
+      !code &&
+      (lowerMsg.includes('failed to fetch') ||
+        lowerMsg.includes('networkerror') ||
+        lowerMsg.includes('network error') ||
+        lowerMsg.includes('client is offline') ||
+        lowerMsg.includes('err_network'))
+    ) {
+      throw new BackendFunctionError(
+        functionName,
+        'network-request-failed',
+        `Network error while invoking "${functionName}": ${msg}`
+      );
+    }
+
+    // FAIL CLOSED on all unexpected/internal/unavailable/deadline errors using BackendFunctionError
+    // (never StateTransitionError / INVALID_STATE_TRANSITION).
+    throw new BackendFunctionError(
+      functionName,
+      code || 'functions/internal',
+      `Trusted backend operation "${functionName}" failed (${code || 'functions/internal'}): ${msg || 'Unexpected backend error.'}`
     );
   }
 }
@@ -298,17 +390,19 @@ export async function updateUserRoleAndStatus(
   assertStaffRoleMutationAllowed(actorRole, updates.role, targetUser.role);
   const path = `users/${targetUser.uid}`;
   try {
-    // 1. Prefer trusted backend Cloud Function (sets custom claims + revokes refresh tokens + server audit)
-    const callableRes = await invokeTrustedCallable('assignStaffUserRole', {
-      targetUid: targetUser.uid,
-      targetRole: updates.role,
-      active: updates.active,
-      displayName: clampStr(updates.displayName, 100) || targetUser.displayName,
-      reason,
-    });
-    if (callableRes.invoked) return;
+    // 1. When Cloud Functions mode is enabled, invoke the trusted backend Cloud Function
+    if (isCloudFunctionsEnabled()) {
+      const callableRes = await invokeTrustedCallable('assignStaffUserRole', {
+        targetUid: targetUser.uid,
+        targetRole: updates.role,
+        active: updates.active,
+        displayName: clampStr(updates.displayName, 100) || targetUser.displayName,
+        reason,
+      });
+      if (callableRes.invoked) return;
+    }
 
-    // 2. Fallback to Firestore-rules-enforced write when Cloud Functions endpoint is not yet deployed
+    // 2. Option A (Firestore Security Rules mode): server-enforced user profile update + audit log
     await updateDoc(doc(db, 'users', targetUser.uid), {
       displayName: clampStr(updates.displayName, 100) || targetUser.displayName,
       role: updates.role,
@@ -317,7 +411,8 @@ export async function updateUserRoleAndStatus(
     });
     await logAuditEvent({
       stationId: targetUser.stationId,
-      action: 'update_user_access',
+      action: 'save_master_config',
+      operation: 'update_user_access',
       entityType: 'user',
       entityId: targetUser.uid,
       summary: `Updated ${targetUser.email} role from ${targetUser.role} to ${updates.role} (${updates.active ? 'active' : 'disabled'})`,
@@ -328,7 +423,7 @@ export async function updateUserRoleAndStatus(
       after: { role: updates.role, active: updates.active, displayName: updates.displayName },
       reason,
       sourceScreen: actorRole === 'super_admin' ? 'superAdmin' : 'admin',
-      auditSource: 'client_fallback',
+      auditSource: 'client_telemetry',
     });
   } catch (error) {
     if (error instanceof AuthorizationError || error instanceof StateTransitionError) throw error;
@@ -686,6 +781,7 @@ export async function initializeDefaultStationMasterData(
   batch.set(doc(firestoreDb, 'stationConfig', stationId), {
     stationId,
     modules: { ...DEFAULT_MODULE_CONFIG },
+    cloudFunctionsEnabled: usingFirebaseEmulators,
     currency: 'INR',
     currencySymbol: '₹',
     dateFormat: 'DD-MM-YYYY',
@@ -869,15 +965,17 @@ export async function initializeDefaultStationMasterData(
     });
   }
 
-  // Persist all 16 default Report Configurations
-  for (const rcfg of buildDefaultReportConfigMap(stationId)) {
-    batch.set(doc(firestoreDb, 'reportConfigurations', `${stationId}_${rcfg.reportId}`), {
-      ...rcfg,
-      updatedBy: actorUid,
-      updatedByRole: actorRole,
-      updatedAt: now,
-      lastUpdateReason: 'Initial 16-report registry bootstrap',
-    });
+  // Persist all 16 default Report Configurations (Super Admin only)
+  if (hasPermission(actorRole, 'config.reportConfiguration')) {
+    for (const rcfg of buildDefaultReportConfigMap(stationId)) {
+      batch.set(doc(firestoreDb, 'reportConfigurations', `${stationId}_${rcfg.reportId}`), {
+        ...rcfg,
+        updatedBy: actorUid,
+        updatedByRole: actorRole,
+        updatedAt: now,
+        lastUpdateReason: 'Initial 16-report registry bootstrap',
+      });
+    }
   }
 
   // Determine which target documents already exist. Unreadable documents (e.g. legacy
@@ -1574,19 +1672,22 @@ export async function import17Dec2026WorkbookBaseline(params: {
     });
   });
 
-  // 3. Report configurations (missing only)
-  for (const rcfg of buildDefaultReportConfigMap(params.stationId)) {
-    pendingCreates.push({
-      col: 'reportConfigurations',
-      id: `${params.stationId}_${rcfg.reportId}`,
-      data: {
-        ...rcfg,
-        updatedBy: params.actorUid,
-        updatedByRole: params.actorRole,
-        updatedAt: now,
-        lastUpdateReason: `Initialized via ${parsed.fileName} baseline importer`,
-      },
-    });
+  // 3. Report configurations (missing only — Super Admin only)
+  const canManageReportConfig = hasPermission(params.actorRole, 'config.reportConfiguration');
+  if (canManageReportConfig) {
+    for (const rcfg of buildDefaultReportConfigMap(params.stationId)) {
+      pendingCreates.push({
+        col: 'reportConfigurations',
+        id: `${params.stationId}_${rcfg.reportId}`,
+        data: {
+          ...rcfg,
+          updatedBy: params.actorUid,
+          updatedByRole: params.actorRole,
+          updatedAt: now,
+          lastUpdateReason: `Initialized via ${parsed.fileName} baseline importer`,
+        },
+      });
+    }
   }
 
   // Check existence non-destructively
@@ -1668,7 +1769,9 @@ export async function import17Dec2026WorkbookBaseline(params: {
     actorRole: params.actorRole,
     serverTimestamp: now,
     reason: clampStr(params.reason, 300),
-    targetCollections: ['fuelRateHistory', 'lubricantProducts', 'reportConfigurations', 'baselineReferences'],
+    targetCollections: canManageReportConfig
+      ? ['fuelRateHistory', 'lubricantProducts', 'reportConfigurations', 'baselineReferences']
+      : ['fuelRateHistory', 'lubricantProducts', 'baselineReferences'],
     affectedRecordCount: createdCount,
     createdCount,
     skippedExistingCount: wouldSkipCount,
@@ -1896,13 +1999,16 @@ export async function recordBaselineMetadataSnapshot(params: {
     : 0;
   const nextVersion = prevVersion + 1;
 
+  const canManageReportConfig = hasPermission(params.actorRole, 'config.reportConfiguration');
   const [txSnap, colSnap, expSnap, lubeSnap, staffSnap, rcfgSnap] = await Promise.all([
     getDocs(query(collection(db, 'retailTransactions'), where('stationId', '==', params.stationId), limit(500))),
     getDocs(query(collection(db, 'collections'), where('stationId', '==', params.stationId), limit(500))),
     getDocs(query(collection(db, 'expenses'), where('stationId', '==', params.stationId), limit(500))),
     getDocs(query(collection(db, 'lubricantProducts'), where('stationId', '==', params.stationId), limit(100))),
     getDocs(query(collection(db, 'staff'), where('stationId', '==', params.stationId), limit(100))),
-    getDocs(query(collection(db, 'reportConfigurations'), where('stationId', '==', params.stationId), limit(50))),
+    canManageReportConfig
+      ? getDocs(query(collection(db, 'reportConfigurations'), where('stationId', '==', params.stationId), limit(50)))
+      : Promise.resolve(null),
   ]);
 
   let createdCount = 0;
@@ -1910,20 +2016,22 @@ export async function recordBaselineMetadataSnapshot(params: {
   const batch = writeBatch(db);
   const now = serverTimestamp();
 
-  const existingRcfgIds = new Set(rcfgSnap.docs.map((d) => d.id));
-  for (const rcfg of buildDefaultReportConfigMap(params.stationId)) {
-    const id = `${params.stationId}_${rcfg.reportId}`;
-    if (existingRcfgIds.has(id)) {
-      skippedExistingCount += 1;
-    } else {
-      batch.set(doc(db, 'reportConfigurations', id), {
-        ...rcfg,
-        updatedBy: params.actorUid,
-        updatedByRole: params.actorRole,
-        updatedAt: now,
-        lastUpdateReason: 'Initialized via Baseline Metadata Sync',
-      });
-      createdCount += 1;
+  if (canManageReportConfig && rcfgSnap) {
+    const existingRcfgIds = new Set(rcfgSnap.docs.map((d) => d.id));
+    for (const rcfg of buildDefaultReportConfigMap(params.stationId)) {
+      const id = `${params.stationId}_${rcfg.reportId}`;
+      if (existingRcfgIds.has(id)) {
+        skippedExistingCount += 1;
+      } else {
+        batch.set(doc(db, 'reportConfigurations', id), {
+          ...rcfg,
+          updatedBy: params.actorUid,
+          updatedByRole: params.actorRole,
+          updatedAt: now,
+          lastUpdateReason: 'Initialized via Baseline Metadata Sync',
+        });
+        createdCount += 1;
+      }
     }
   }
 
@@ -1986,7 +2094,9 @@ export async function recordBaselineMetadataSnapshot(params: {
     actorRole: params.actorRole,
     serverTimestamp: now,
     reason: clampStr(params.reason, 300),
-    targetCollections: ['reportConfigurations', 'baselineReferences', 'loaderExecutionHistory'],
+    targetCollections: canManageReportConfig
+      ? ['reportConfigurations', 'baselineReferences', 'loaderExecutionHistory']
+      : ['baselineReferences', 'loaderExecutionHistory'],
     affectedRecordCount: createdCount,
     createdCount,
     skippedExistingCount,
@@ -2072,10 +2182,26 @@ export async function fetchMasterData(
     };
 
     const canReadBaseline = hasPermission(actorRole, 'view.baselineReference');
+    const canReadReportConfig = hasPermission(actorRole, 'config.reportConfiguration');
+
+    // Fetch station & stationConfig first so disabled modules are NEVER queried for non-Super Admin roles
+    const [stationSnap, configSnap] = await Promise.all([
+      getDoc(doc(db, 'stations', stationId)),
+      getDoc(doc(db, 'stationConfig', stationId)),
+    ]);
+
+    const rawConfigPreview = configSnap.exists()
+      ? (configSnap.data() as Partial<StationConfig>)
+      : null;
+    const resolvedModulesPreview = resolveStationModulesFailClosed(rawConfigPreview?.modules);
+    const canReadLubricantsData =
+      actorRole === 'super_admin' || resolvedModulesPreview.lubricants === true;
+    const canReadCreditLedgerData =
+      actorRole === 'super_admin' || resolvedModulesPreview.creditLedger === true;
+
+    const emptyColResult = { docs: [] as QueryDocumentSnapshot<DocumentData>[] };
 
     const [
-      stationSnap,
-      configSnap,
       productsSnap,
       ratesSnap,
       dispensersSnap,
@@ -2090,8 +2216,6 @@ export async function fetchMasterData(
       reportCfgSnap,
       baselineSnap,
     ] = await Promise.all([
-      getDoc(doc(db, 'stations', stationId)),
-      getDoc(doc(db, 'stationConfig', stationId)),
       fetchMasterCol('fuelProducts'),
       fetchMasterCol('fuelRateHistory'),
       fetchMasterCol('dispensers'),
@@ -2100,10 +2224,16 @@ export async function fetchMasterData(
       fetchMasterCol('shifts'),
       fetchMasterCol('paymentModes'),
       fetchMasterCol('expenseCategories'),
-      fetchMasterCol('lubricantProducts'),
+      canReadLubricantsData
+        ? fetchMasterCol('lubricantProducts')
+        : Promise.resolve(emptyColResult),
       fetchMasterCol('staff'),
-      fetchMasterCol('creditCustomers'),
-      fetchMasterCol('reportConfigurations'),
+      canReadCreditLedgerData
+        ? fetchMasterCol('creditCustomers')
+        : Promise.resolve(emptyColResult),
+      canReadReportConfig
+        ? fetchMasterCol('reportConfigurations')
+        : Promise.resolve(emptyColResult),
       canReadBaseline
         ? fetchSingleDocTracked('baselineReferences', `${stationId}_baseline_2026-12-17`)
         : Promise.resolve(null),
@@ -2127,7 +2257,7 @@ export async function fetchMasterData(
       config: rawConfig
         ? {
             ...rawConfig,
-            modules: { ...DEFAULT_MODULE_CONFIG, ...(rawConfig.modules || {}) },
+            modules: resolveStationModulesFailClosed(rawConfig.modules),
             adminTabVisibility: authoritativeAdminTabVis,
             roleModuleAccess: authoritativeRoleAccess,
             timeZone: rawConfig.timeZone || 'Asia/Kolkata',
@@ -2366,6 +2496,391 @@ export async function saveStationDetails(
   }
 }
 
+export async function saveStationModulesViaSecurityRulesTx(params: {
+  stationId: string;
+  modules: Partial<ModuleConfig>;
+  actorUid: string;
+  actorName: string;
+  reason?: string;
+  idempotencyKey?: string;
+  firestoreDb?: Firestore;
+}): Promise<{
+  ok: true;
+  modules: ModuleConfig;
+  configVersion: number;
+  unchanged: boolean;
+  persistedVia: 'firestore_security_rules';
+}> {
+  const targetDb = params.firestoreDb ?? db;
+  const cleanStationId = params.stationId.trim();
+  const cleanIdempotencyKey =
+    typeof params.idempotencyKey === 'string' && params.idempotencyKey.trim().length > 0
+      ? params.idempotencyKey.trim().slice(0, 120)
+      : undefined;
+
+  const knownKeys = Object.keys(DEFAULT_MODULE_CONFIG) as Array<keyof ModuleConfig>;
+  const cfgRef = doc(targetDb, 'stationConfig', cleanStationId);
+  let savedModules: ModuleConfig = { ...DEFAULT_MODULE_CONFIG };
+  let savedVersion = 1;
+  let unchanged = false;
+
+  await runTransaction(targetDb, async (tx) => {
+    const snap = await tx.get(cfgRef);
+    const cur = snap.exists() ? (snap.data() as Record<string, unknown>) : undefined;
+    const existingRawModules =
+      cur?.modules && typeof cur.modules === 'object' && !Array.isArray(cur.modules)
+        ? (cur.modules as Record<string, unknown>)
+        : {};
+
+    const existingNormalized: ModuleConfig = { ...DEFAULT_MODULE_CONFIG };
+    const mergedModules: ModuleConfig = { ...DEFAULT_MODULE_CONFIG };
+    let existingHasAllExplicitKeys = snap.exists();
+
+    for (const key of knownKeys) {
+      const hasExistingBool = typeof existingRawModules[key] === 'boolean';
+      if (!hasExistingBool) {
+        existingHasAllExplicitKeys = false;
+      }
+      const currentVal: boolean = hasExistingBool
+        ? (existingRawModules[key] as boolean)
+        : Boolean(DEFAULT_MODULE_CONFIG[key]);
+      existingNormalized[key] = currentVal;
+      mergedModules[key] =
+        typeof params.modules[key] === 'boolean'
+          ? (params.modules[key] as boolean)
+          : currentVal;
+    }
+
+    const curVersion = typeof cur?.configVersion === 'number' && Number.isInteger(cur.configVersion) && cur.configVersion >= 1
+      ? cur.configVersion
+      : 0;
+    const diffKeys = knownKeys.filter((k) => mergedModules[k] !== existingNormalized[k]);
+
+    // Idempotency guard: retries with same idempotencyKey or unchanged module flags succeed without version bump or duplicate audit
+    if (
+      snap.exists() &&
+      ((cleanIdempotencyKey && cur?.lastModulesIdempotencyKey === cleanIdempotencyKey) ||
+        (existingHasAllExplicitKeys && diffKeys.length === 0))
+    ) {
+      savedModules = existingNormalized;
+      savedVersion = curVersion || 1;
+      unchanged = true;
+      return;
+    }
+
+    const nextVersion = curVersion + 1;
+    savedModules = mergedModules;
+    savedVersion = nextVersion;
+    unchanged = false;
+
+    const nextConfigDoc: Record<string, unknown> = {
+      stationId: cleanStationId,
+      modules: mergedModules,
+      currency:
+        typeof cur?.currency === 'string' && cur.currency.trim().length > 0
+          ? clampStr(cur.currency, 10)
+          : 'INR',
+      currencySymbol:
+        typeof cur?.currencySymbol === 'string' && cur.currencySymbol.trim().length > 0
+          ? clampStr(cur.currencySymbol, 6)
+          : '₹',
+      dateFormat:
+        typeof cur?.dateFormat === 'string' && cur.dateFormat.trim().length > 0
+          ? clampStr(cur.dateFormat, 20)
+          : 'DD-MM-YYYY',
+      timeZone:
+        typeof cur?.timeZone === 'string' && cur.timeZone.trim().length > 0
+          ? clampStr(cur.timeZone, 64)
+          : 'Asia/Kolkata',
+      allowFutureDates: typeof cur?.allowFutureDates === 'boolean' ? cur.allowFutureDates : false,
+      pettyCashFloatAmount:
+        typeof cur?.pettyCashFloatAmount === 'number' && Number.isFinite(cur.pettyCashFloatAmount) && cur.pettyCashFloatAmount >= 0
+          ? roundTo(cur.pettyCashFloatAmount, 2)
+          : DEFAULT_PETTY_CASH_FLOAT,
+      defaultMeterCapacity:
+        typeof cur?.defaultMeterCapacity === 'number' && Number.isFinite(cur.defaultMeterCapacity) && cur.defaultMeterCapacity > 0
+          ? roundTo(cur.defaultMeterCapacity, 2)
+          : 999999.99,
+      configVersion: nextVersion,
+      updatedAt: serverTimestamp(),
+      updatedBy: params.actorUid,
+    };
+
+    if (typeof cur?.cloudFunctionsEnabled === 'boolean') {
+      nextConfigDoc.cloudFunctionsEnabled = cur.cloudFunctionsEnabled;
+    }
+    if (cur?.adminTabVisibility && typeof cur.adminTabVisibility === 'object' && !Array.isArray(cur.adminTabVisibility)) {
+      nextConfigDoc.adminTabVisibility = cur.adminTabVisibility;
+    }
+    if (cur?.roleModuleAccess && typeof cur.roleModuleAccess === 'object' && !Array.isArray(cur.roleModuleAccess)) {
+      nextConfigDoc.roleModuleAccess = cur.roleModuleAccess;
+    }
+    if (Array.isArray(cur?.nonOperatingDates)) {
+      nextConfigDoc.nonOperatingDates = cur.nonOperatingDates;
+    }
+    if (Array.isArray(cur?.approvedHistoricalExceptions)) {
+      nextConfigDoc.approvedHistoricalExceptions = cur.approvedHistoricalExceptions;
+    }
+    if (typeof cur?.reportFooterNote === 'string') {
+      nextConfigDoc.reportFooterNote = clampStr(cur.reportFooterNote, 250);
+    }
+    if (typeof cur?.allowOperatorEditDrafts === 'boolean') {
+      nextConfigDoc.allowOperatorEditDrafts = cur.allowOperatorEditDrafts;
+    }
+    if (typeof cur?.requireClosingRemarks === 'boolean') {
+      nextConfigDoc.requireClosingRemarks = cur.requireClosingRemarks;
+    }
+    if (cleanIdempotencyKey) {
+      nextConfigDoc.lastModulesIdempotencyKey = cleanIdempotencyKey;
+    }
+
+    tx.set(cfgRef, nextConfigDoc);
+
+    const changeSummary =
+      diffKeys.length > 0
+        ? diffKeys.map((k) => `${k}=${mergedModules[k]}`).join(', ')
+        : 'normalized module defaults';
+    const auditId = makeId('aud');
+    tx.set(
+      doc(targetDb, 'auditLogs', auditId),
+      buildAuditPayload(auditId, {
+        stationId: cleanStationId,
+        action: 'save_master_config',
+        operation: 'update_station_modules',
+        entityType: 'stationConfig',
+        entityId: cleanStationId,
+        summary: `Super Admin updated H. Modules (v${nextVersion}): ${changeSummary}`,
+        actorUid: params.actorUid,
+        actorName: params.actorName || 'Super Admin',
+        actorRole: 'super_admin',
+        before: existingRawModules,
+        after: mergedModules as unknown as Record<string, unknown>,
+        reason: params.reason || 'Super Admin H. Modules toggle update',
+        recordVersion: nextVersion,
+        idempotencyKey: cleanIdempotencyKey,
+        sourceScreen: 'superAdmin',
+      })
+    );
+  });
+
+  return {
+    ok: true,
+    modules: resolveStationModulesFailClosed(savedModules),
+    configVersion: savedVersion,
+    unchanged,
+    persistedVia: 'firestore_security_rules',
+  };
+}
+
+export async function saveStationModules(
+  stationId: string,
+  modules: Partial<ModuleConfig>,
+  actorRole: UserRole,
+  reason = 'Super Admin H. Modules toggle update',
+  idempotencyKey?: string,
+  actorContext?: { uid?: string; displayName?: string; firestoreDb?: Firestore }
+): Promise<{
+  ok: true;
+  modules: ModuleConfig;
+  configVersion?: number;
+  unchanged?: boolean;
+  persistedVia?: 'cloud_function' | 'firestore_security_rules';
+}> {
+  if (actorRole !== 'super_admin' || !hasPermission(actorRole, 'config.modules')) {
+    throw new AuthorizationError(
+      'Only an active, verified Super Admin may modify H. Modules toggles. Admin is strictly excluded.'
+    );
+  }
+  if (!stationId || typeof stationId !== 'string' || !stationId.trim()) {
+    throw new InvalidConfigurationError('A valid stationId is required before saving module settings.');
+  }
+  const cleanPayload: Partial<ModuleConfig> = {};
+  (Object.keys(DEFAULT_MODULE_CONFIG) as Array<keyof ModuleConfig>).forEach((k) => {
+    if (typeof modules[k] === 'boolean') {
+      cleanPayload[k] = modules[k] as boolean;
+    }
+  });
+  if (Object.keys(cleanPayload).length === 0) {
+    throw new InvalidConfigurationError('Select at least one valid module setting before saving.');
+  }
+
+  const resolveActorAndCommitViaRules = () => {
+    const actorUid = actorContext?.uid || auth?.currentUser?.uid || '';
+    if (!actorUid) {
+      throw new AuthenticationRequiredError(
+        'Your sign-in session could not be verified. Please sign in again before saving module settings.'
+      );
+    }
+    const actorName =
+      actorContext?.displayName ||
+      auth?.currentUser?.displayName ||
+      auth?.currentUser?.email ||
+      'Super Admin';
+
+    return saveStationModulesViaSecurityRulesTx({
+      stationId: stationId.trim(),
+      modules: cleanPayload,
+      actorUid,
+      actorName,
+      reason,
+      idempotencyKey,
+      firestoreDb: actorContext?.firestoreDb,
+    });
+  };
+
+  // Option A (Cloud Functions OFF): commit directly via server-enforced Firestore Security Rules transaction
+  if (!isCloudFunctionsEnabled()) {
+    return resolveActorAndCommitViaRules();
+  }
+
+  // Cloud Functions ON: invoke trusted Cloud Function updateStationModulesSuperAdminOnly
+  try {
+    const callableRes = await invokeTrustedCallable<
+      { stationId: string; modules: Partial<ModuleConfig>; reason: string; idempotencyKey?: string },
+      { ok: boolean; modules?: ModuleConfig; configVersion?: number; unchanged?: boolean }
+    >('updateStationModulesSuperAdminOnly', {
+      stationId: stationId.trim(),
+      modules: cleanPayload,
+      reason,
+      ...(idempotencyKey ? { idempotencyKey } : {}),
+    });
+
+    if (!callableRes.invoked || !callableRes.data?.ok) {
+      throw new BackendFunctionError(
+        'updateStationModulesSuperAdminOnly',
+        'functions/internal',
+        'Module settings could not be confirmed by the trusted Cloud Function (updateStationModulesSuperAdminOnly).'
+      );
+    }
+
+    return {
+      ok: true,
+      modules: resolveStationModulesFailClosed(callableRes.data.modules ?? cleanPayload),
+      configVersion: callableRes.data.configVersion,
+      unchanged: callableRes.data.unchanged === true,
+      persistedVia: 'cloud_function',
+    };
+  } catch (err) {
+    throw err;
+  }
+}
+
+/**
+ * Super Admin-only toggle for Firebase Cloud Functions execution mode (`stationConfig.cloudFunctionsEnabled`).
+ * Always commits via atomic Firestore Security Rules transaction (enforced strictly to `isSuperAdmin()` on the server)
+ * so Super Admin can safely enable or disable Cloud Functions mode at any time without getting locked out.
+ */
+export async function saveCloudFunctionsSetting(params: {
+  stationId: string;
+  enabled: boolean;
+  actorUid: string;
+  actorName: string;
+  actorRole: UserRole;
+  reason?: string;
+  firestoreDb?: Firestore;
+}): Promise<{ ok: true; cloudFunctionsEnabled: boolean; configVersion: number }> {
+  if (params.actorRole !== 'super_admin' || !hasPermission(params.actorRole, 'config.cloudFunctions')) {
+    throw new AuthorizationError(
+      'Only an active, verified Super Admin may enable or disable Cloud Functions mode.'
+    );
+  }
+  const cleanStationId = params.stationId.trim();
+  if (!cleanStationId) {
+    throw new InvalidConfigurationError('A valid stationId is required to update Cloud Functions mode.');
+  }
+  const targetDb = params.firestoreDb || db;
+  const cfgRef = doc(targetDb, 'stationConfig', cleanStationId);
+  let savedVersion = 1;
+
+  try {
+    await runTransaction(targetDb, async (tx) => {
+      const snap = await tx.get(cfgRef);
+      const cur = snap.exists() ? (snap.data() as Partial<StationConfig>) : null;
+      const previousEnabled = typeof cur?.cloudFunctionsEnabled === 'boolean' ? cur.cloudFunctionsEnabled : usingFirebaseEmulators;
+      const currentVersion =
+        typeof cur?.configVersion === 'number' && Number.isInteger(cur.configVersion) && cur.configVersion >= 1
+          ? cur.configVersion
+          : 0;
+      const nextVersion = currentVersion + 1;
+      savedVersion = nextVersion;
+
+      const existingModules = buildSafeModules(undefined, cur?.modules, 'super_admin');
+      const nextConfigDoc: Record<string, unknown> = {
+        stationId: cleanStationId,
+        modules: existingModules,
+        cloudFunctionsEnabled: Boolean(params.enabled),
+        currency: typeof cur?.currency === 'string' && cur.currency.trim().length > 0 ? clampStr(cur.currency, 10) : 'INR',
+        currencySymbol: typeof cur?.currencySymbol === 'string' && cur.currencySymbol.trim().length > 0 ? clampStr(cur.currencySymbol, 6) : '₹',
+        dateFormat: typeof cur?.dateFormat === 'string' && cur.dateFormat.trim().length > 0 ? clampStr(cur.dateFormat, 20) : 'DD-MM-YYYY',
+        timeZone: typeof cur?.timeZone === 'string' && cur.timeZone.trim().length > 0 ? clampStr(cur.timeZone, 64) : 'Asia/Kolkata',
+        allowFutureDates: typeof cur?.allowFutureDates === 'boolean' ? cur.allowFutureDates : false,
+        pettyCashFloatAmount:
+          typeof cur?.pettyCashFloatAmount === 'number' && Number.isFinite(cur.pettyCashFloatAmount) && cur.pettyCashFloatAmount >= 0
+            ? roundTo(cur.pettyCashFloatAmount, 2)
+            : DEFAULT_PETTY_CASH_FLOAT,
+        defaultMeterCapacity:
+          typeof cur?.defaultMeterCapacity === 'number' && Number.isFinite(cur.defaultMeterCapacity) && cur.defaultMeterCapacity > 0
+            ? roundTo(cur.defaultMeterCapacity, 2)
+            : 999999.99,
+        configVersion: nextVersion,
+        updatedAt: serverTimestamp(),
+        updatedBy: params.actorUid,
+      };
+
+      if (cur?.adminTabVisibility && typeof cur.adminTabVisibility === 'object' && !Array.isArray(cur.adminTabVisibility)) {
+        nextConfigDoc.adminTabVisibility = cur.adminTabVisibility;
+      }
+      if (cur?.roleModuleAccess && typeof cur.roleModuleAccess === 'object' && !Array.isArray(cur.roleModuleAccess)) {
+        nextConfigDoc.roleModuleAccess = cur.roleModuleAccess;
+      }
+      if (Array.isArray(cur?.nonOperatingDates)) {
+        nextConfigDoc.nonOperatingDates = cur.nonOperatingDates;
+      }
+      if (Array.isArray(cur?.approvedHistoricalExceptions)) {
+        nextConfigDoc.approvedHistoricalExceptions = cur.approvedHistoricalExceptions;
+      }
+      if (typeof cur?.reportFooterNote === 'string') {
+        nextConfigDoc.reportFooterNote = clampStr(cur.reportFooterNote, 250);
+      }
+      if (typeof cur?.allowOperatorEditDrafts === 'boolean') {
+        nextConfigDoc.allowOperatorEditDrafts = cur.allowOperatorEditDrafts;
+      }
+      if (typeof cur?.requireClosingRemarks === 'boolean') {
+        nextConfigDoc.requireClosingRemarks = cur.requireClosingRemarks;
+      }
+
+      tx.set(cfgRef, nextConfigDoc);
+
+      const auditId = makeId('aud');
+      tx.set(
+        doc(targetDb, 'auditLogs', auditId),
+        buildAuditPayload(auditId, {
+          stationId: cleanStationId,
+          action: 'save_master_config',
+          operation: 'toggle_cloud_functions_mode',
+          entityType: 'stationConfig',
+          entityId: cleanStationId,
+          summary: `Super Admin ${params.enabled ? 'ENABLED' : 'DISABLED'} Cloud Functions mode (v${nextVersion})`,
+          actorUid: params.actorUid,
+          actorName: params.actorName || 'Super Admin',
+          actorRole: 'super_admin',
+          before: { cloudFunctionsEnabled: previousEnabled },
+          after: { cloudFunctionsEnabled: Boolean(params.enabled) },
+          reason: params.reason || (params.enabled ? 'Enabled Firebase Cloud Functions mode' : 'Switched to Option A (Firestore Security Rules mode)'),
+          recordVersion: nextVersion,
+          sourceScreen: 'superAdmin',
+        })
+      );
+    });
+
+    setCloudFunctionsEnabled(Boolean(params.enabled));
+    return { ok: true, cloudFunctionsEnabled: Boolean(params.enabled), configVersion: savedVersion };
+  } catch (error) {
+    if (error instanceof AuthorizationError || error instanceof InvalidConfigurationError) throw error;
+    handleFirestoreError(error, OperationType.WRITE, `stationConfig/${cleanStationId}`);
+  }
+}
+
 export async function saveStationConfig(
   config: Omit<StationConfig, 'updatedAt' | 'updatedBy'>,
   actorUid: string,
@@ -2382,75 +2897,72 @@ export async function saveStationConfig(
   const path = `stationConfig/${config.stationId}`;
   const ref = doc(db, 'stationConfig', config.stationId);
 
-  const buildSafeModules = (existingModules?: ModuleConfig): ModuleConfig =>
-    actorRole === 'super_admin'
-      ? {
-          dashboard: Boolean(config.modules.dashboard),
-          retail: Boolean(config.modules.retail),
-          tankStock: config.modules.tankStock !== false,
-          collections: Boolean(config.modules.collections),
-          creditLedger: config.modules.creditLedger !== false,
-          cashDenominations: Boolean(config.modules.cashDenominations),
-          expenses: Boolean(config.modules.expenses),
-          dailySummary: Boolean(config.modules.dailySummary),
-          reports: Boolean(config.modules.reports),
-          lubricants: Boolean(config.modules.lubricants),
-        }
-      : existingModules ?? { ...DEFAULT_MODULE_CONFIG };
+  const sanitizeRoleOverrides = (
+    overrides?: Partial<Record<string, boolean>>
+  ): Partial<Record<string, boolean>> => {
+    const clean: Partial<Record<string, boolean>> = { ...(overrides || {}) };
+    delete clean['adminTab:modules'];
+    delete clean['adminTab:reportConfig'];
+    delete clean['adminTab:cloudFunctions'];
+    return clean;
+  };
 
   try {
-    // Prefer trusted backend callable for Super Admin H. Modules toggle when only toggling modules
-    if (isModuleUpdate && actorRole === 'super_admin' && !config.roleModuleAccess && !config.adminTabVisibility) {
-      const callableRes = await invokeTrustedCallable('updateStationModulesSuperAdminOnly', {
-        stationId: config.stationId,
-        modules: buildSafeModules(),
-        reason: 'Super Admin H. Modules toggle update',
-      });
-      if (callableRes.invoked) return;
+    // STRICT: H. Modules updates MUST always execute via trusted Cloud Function updateStationModulesSuperAdminOnly.
+    // Never bypass this with direct client Firestore writes.
+    if (isModuleUpdate) {
+      await saveStationModules(
+        config.stationId,
+        config.modules,
+        actorRole,
+        'Super Admin H. Modules toggle update'
+      );
+      return;
     }
 
     await runTransaction(db, async (tx) => {
       const snap = await tx.get(ref);
       const existing = snap.exists() ? (snap.data() as StationConfig) : null;
       const nextVersion = (existing?.configVersion ?? 0) + 1;
-      const safeModules = buildSafeModules(existing?.modules);
+      // Non-module config updates preserve existing station module settings faithfully
+      const safeModules = buildSafeModules(undefined, existing?.modules, 'admin');
       const existingRoleAccess: RoleModuleAccessMap = existing?.roleModuleAccess || {};
       const incomingRoleAccess: RoleModuleAccessMap = config.roleModuleAccess || {};
       const safeRoleModuleAccess: RoleModuleAccessMap =
         actorRole === 'super_admin'
           ? {
-              shift_operator: {
+              shift_operator: sanitizeRoleOverrides({
                 ...(existingRoleAccess.shift_operator || {}),
                 ...(incomingRoleAccess.shift_operator || {}),
-              },
-              supervisor_manager: {
+              }),
+              supervisor_manager: sanitizeRoleOverrides({
                 ...(existingRoleAccess.supervisor_manager || {}),
                 ...(incomingRoleAccess.supervisor_manager || {}),
-              },
-              owner: {
+              }),
+              owner: sanitizeRoleOverrides({
                 ...(existingRoleAccess.owner || {}),
                 ...(incomingRoleAccess.owner || {}),
-              },
-              admin: {
+              }),
+              admin: sanitizeRoleOverrides({
                 ...(existingRoleAccess.admin || {}),
                 ...(incomingRoleAccess.admin || {}),
-              },
+              }),
             }
           : {
-              shift_operator: {
+              shift_operator: sanitizeRoleOverrides({
                 ...(existingRoleAccess.shift_operator || {}),
                 ...(incomingRoleAccess.shift_operator || {}),
-              },
-              supervisor_manager: {
+              }),
+              supervisor_manager: sanitizeRoleOverrides({
                 ...(existingRoleAccess.supervisor_manager || {}),
                 ...(incomingRoleAccess.supervisor_manager || {}),
-              },
-              owner: {
+              }),
+              owner: sanitizeRoleOverrides({
                 ...(existingRoleAccess.owner || {}),
                 ...(incomingRoleAccess.owner || {}),
-              },
+              }),
               // Admin NEVER modifies Admin's own column
-              ...(existingRoleAccess.admin ? { admin: existingRoleAccess.admin } : {}),
+              ...(existingRoleAccess.admin ? { admin: sanitizeRoleOverrides(existingRoleAccess.admin) } : {}),
             };
 
       const safeAdminTabVis: AdminTabVisibilityMap =
@@ -2459,7 +2971,7 @@ export async function saveStationConfig(
               ...(existing?.adminTabVisibility || {}),
               ...(config.adminTabVisibility || {}),
             })
-          : existing?.adminTabVisibility || {};
+          : extractAdminTabVisibilityFromRoleMatrix(existingRoleAccess, existing?.adminTabVisibility || {});
 
       const cleanNonOpDates = Array.isArray(config.nonOperatingDates)
         ? Array.from(new Set(config.nonOperatingDates.map((d) => String(d).trim()).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)))).sort()
@@ -2470,7 +2982,7 @@ export async function saveStationConfig(
         : existing?.approvedHistoricalExceptions || [];
 
       // Note: Do NOT store access permissions in localStorage. Firestore stationConfig is the single source of truth.
-      tx.set(ref, {
+      const nextStationConfigPayload: Record<string, unknown> = {
         stationId: config.stationId,
         modules: safeModules,
         adminTabVisibility: safeAdminTabVis,
@@ -2490,7 +3002,11 @@ export async function saveStationConfig(
         configVersion: nextVersion,
         updatedAt: serverTimestamp(),
         updatedBy: actorUid,
-      });
+      };
+      if (typeof existing?.cloudFunctionsEnabled === 'boolean') {
+        nextStationConfigPayload.cloudFunctionsEnabled = existing.cloudFunctionsEnabled;
+      }
+      tx.set(ref, nextStationConfigPayload);
 
       const auditId = makeId('aud');
       tx.set(
@@ -2910,9 +3426,34 @@ async function fetchAllStationDocs(
 }
 
 export async function fetchStationOperationalData(
-  stationId = DEFAULT_STATION_ID
+  stationId = DEFAULT_STATION_ID,
+  opts?: { actorRole?: UserRole; modules?: Partial<ModuleConfig> | null }
 ): Promise<StationOperationalBundle> {
   try {
+    const actorRole = opts?.actorRole;
+    let resolvedModules = opts?.modules ? resolveStationModulesFailClosed(opts.modules) : null;
+    if (!resolvedModules && actorRole && actorRole !== 'super_admin') {
+      try {
+        const cfgSnap = await getDoc(doc(db, 'stationConfig', stationId));
+        resolvedModules = resolveStationModulesFailClosed(
+          cfgSnap.exists() ? (cfgSnap.data() as Partial<StationConfig>).modules : null
+        );
+      } catch {
+        resolvedModules = resolveStationModulesFailClosed(null);
+      }
+    }
+
+    const canReadCreditLedger =
+      !actorRole || actorRole === 'super_admin' || resolvedModules?.creditLedger === true;
+    const canReadLubricants =
+      !actorRole || actorRole === 'super_admin' || resolvedModules?.lubricants === true;
+
+    const skippedResult = {
+      docs: [] as QueryDocumentSnapshot<DocumentData>[],
+      truncated: false,
+      failed: false,
+    };
+
     const [
       txRes,
       readRes,
@@ -2934,12 +3475,18 @@ export async function fetchStationOperationalData(
       fetchAllStationDocs('tankDips', stationId, { captureFailure: true }),
       fetchAllStationDocs('stockAdjustments', stationId, { captureFailure: true }),
       fetchAllStationDocs('collections', stationId, { captureFailure: true }),
-      fetchAllStationDocs('creditLedger', stationId, { captureFailure: true }),
+      canReadCreditLedger
+        ? fetchAllStationDocs('creditLedger', stationId, { captureFailure: true })
+        : Promise.resolve(skippedResult),
       fetchAllStationDocs('cashDenominations', stationId, { captureFailure: true }),
       fetchAllStationDocs('expenses', stationId, { captureFailure: true }),
       fetchAllStationDocs('dailyClosings', stationId, { captureFailure: true }),
-      fetchAllStationDocs('lubricantTransactions', stationId, { captureFailure: true }),
-      fetchAllStationDocs('lubricant2TMeterReadings', stationId, { captureFailure: true }),
+      canReadLubricants
+        ? fetchAllStationDocs('lubricantTransactions', stationId, { captureFailure: true })
+        : Promise.resolve(skippedResult),
+      canReadLubricants
+        ? fetchAllStationDocs('lubricant2TMeterReadings', stationId, { captureFailure: true })
+        : Promise.resolve(skippedResult),
       fetchAllStationDocs('pettyCashMovements', stationId, { captureFailure: true }),
     ]);
 
@@ -3238,8 +3785,8 @@ export async function saveRetailShiftEntry(params: {
   const txRef = doc(db, 'retailTransactions', txId);
 
   try {
-    // 1. Prefer trusted backend Cloud Function for shift approval or exceptional unlock
-    if (params.existingTransaction && (params.status === 'approved' || params.isExceptionalUnlock)) {
+    // 1. When Cloud Functions mode is enabled, invoke trusted backend Cloud Function for shift approval or exceptional unlock
+    if (isCloudFunctionsEnabled() && params.existingTransaction && (params.status === 'approved' || params.isExceptionalUnlock)) {
       const callableRes = await invokeTrustedCallable('transitionRetailShiftState', {
         transactionId: txId,
         targetStatus: params.status,
@@ -3657,8 +4204,9 @@ export async function saveCollectionEntry(params: {
       : null;
 
   try {
-    // 1. Prefer trusted backend Cloud Function for atomic idempotent UTR settlement
+    // 1. When Cloud Functions mode is enabled, invoke trusted backend Cloud Function for atomic idempotent UTR settlement
     if (
+      isCloudFunctionsEnabled() &&
       params.existing &&
       params.paymentMode.trackBankSettlement &&
       targetSettlement === 'settled' &&
@@ -3698,45 +4246,68 @@ export async function saveCollectionEntry(params: {
       const now = serverTimestamp();
       const idempotencyKey = buildIdempotencyKey('col', params.stationId, params.businessDate, id);
 
-      const fields: Record<string, unknown> = {
-        paymentModeId: params.paymentMode.id,
-        paymentModeName: clampStr(params.paymentMode.name, 60),
-        modeCategory: params.paymentMode.category,
-        paymentChannel: channel,
-        amount: roundTo(Math.max(0, params.amount), 2),
-        referenceNumber: clampStr(params.referenceNumber, 100),
-        normalizedReference: normRef,
-        settlementStatus: targetSettlement,
-        bankSettlementRef: targetSettlement === 'settled' ? normUtr : clampStr(params.bankSettlementRef, 100),
-        normalizedUtr: targetSettlement === 'settled' ? normUtr : '',
-        staffId: clampStr(params.staffId, 80),
-        recordedByName: clampStr(params.recordedByName || params.actorName, 100),
-        remarks: clampStr(params.remarks, 300),
-        status: targetSettlement === 'settled' ? 'locked' : 'active',
-        locked: targetSettlement === 'settled',
-        recordVersion: nextVersion,
-        idempotencyKey,
-        updatedAt: now,
-        updatedBy: params.actorUid,
-      };
+      const isDigitalSettlementTransition =
+        Boolean(serverData) &&
+        serverData!.modeCategory === 'digital' &&
+        targetSettlement === 'settled' &&
+        serverData!.settlementStatus !== 'settled';
 
-      if (targetSettlement === 'settled') {
-        fields.settledBy = params.actorUid;
-        fields.settledByRole = actorRole;
-        fields.settledAt = now;
-        fields.settlementDate = getTodayISO();
-      }
-
-      if (serverData) {
-        tx.update(colRef, fields);
-      } else {
-        tx.set(colRef, {
-          stationId: params.stationId,
-          businessDate: params.businessDate,
-          ...fields,
-          createdAt: now,
-          createdBy: params.actorUid,
+      if (serverData && isDigitalSettlementTransition) {
+        // Strict whitelisted fields matching firestore.rules settlement branch
+        tx.update(colRef, {
+          settlementStatus: 'settled',
+          bankSettlementRef: normUtr,
+          normalizedUtr: normUtr,
+          status: 'locked',
+          locked: true,
+          settledBy: params.actorUid,
+          settledByRole: actorRole,
+          settledAt: now,
+          recordVersion: nextVersion,
+          updatedAt: now,
+          updatedBy: params.actorUid,
         });
+      } else {
+        const fields: Record<string, unknown> = {
+          paymentModeId: params.paymentMode.id,
+          paymentModeName: clampStr(params.paymentMode.name, 60),
+          modeCategory: params.paymentMode.category,
+          paymentChannel: channel,
+          amount: roundTo(Math.max(0, params.amount), 2),
+          referenceNumber: clampStr(params.referenceNumber, 100),
+          normalizedReference: normRef,
+          settlementStatus: targetSettlement,
+          bankSettlementRef: targetSettlement === 'settled' ? normUtr : clampStr(params.bankSettlementRef, 100),
+          normalizedUtr: targetSettlement === 'settled' ? normUtr : '',
+          staffId: clampStr(params.staffId, 80),
+          recordedByName: clampStr(params.recordedByName || params.actorName, 100),
+          remarks: clampStr(params.remarks, 300),
+          status: targetSettlement === 'settled' ? 'locked' : 'active',
+          locked: targetSettlement === 'settled',
+          recordVersion: nextVersion,
+          idempotencyKey,
+          updatedAt: now,
+          updatedBy: params.actorUid,
+        };
+
+        if (targetSettlement === 'settled') {
+          fields.settledBy = params.actorUid;
+          fields.settledByRole = actorRole;
+          fields.settledAt = now;
+          fields.settlementDate = getTodayISO();
+        }
+
+        if (serverData) {
+          tx.update(colRef, fields);
+        } else {
+          tx.set(colRef, {
+            stationId: params.stationId,
+            businessDate: params.businessDate,
+            ...fields,
+            createdAt: now,
+            createdBy: params.actorUid,
+          });
+        }
       }
 
       if (utrLockRef && targetSettlement === 'settled') {
@@ -4448,34 +5019,53 @@ export async function saveDailyClosingRecord(params: {
   const ref = doc(db, 'dailyClosings', id);
 
   try {
-    // 1. Prefer trusted backend Cloud Function (enforces strict lifecycle, separation of duties, server audit)
-    const callableRes = await invokeTrustedCallable('transitionDailyClosingState', {
-      stationId: params.stationId,
-      businessDate: params.businessDate,
-      targetStatus: params.status,
-      summaryPayload: {
-        msLitres: roundTo(params.msLitres, 3),
-        msAmount: roundTo(params.msAmount, 2),
-        hsdLitres: roundTo(params.hsdLitres, 3),
-        hsdAmount: roundTo(params.hsdAmount, 2),
-        totalFuelSales: roundTo(params.totalFuelSales, 2),
-        lubesSalesTotal: roundTo(params.lubricantsSales ?? 0, 2),
-        cashTotal: roundTo(params.cashCollections, 2),
-        digitalTotal: roundTo(params.digitalCollections, 2),
-        creditTotal: roundTo(params.creditSales, 2),
-        receiptsTotal: roundTo(params.receiptsTotal ?? 0, 2),
-        advancesTotal: roundTo(params.advancesTotal ?? 0, 2),
-        expenseTotal: roundTo(params.totalExpenses, 2),
-        pettyCashClosing: roundTo(params.pettyCashClosing ?? params.pettyCashFloat ?? DEFAULT_PETTY_CASH_FLOAT, 2),
-        expectedCash: roundTo(params.expectedCash, 2),
-        actualCash: roundTo(params.actualCash, 2),
-        cashDifference: roundTo(params.cashDifference, 2),
-      },
-      remarks: params.remarks,
-      reason: params.reason,
-      expectedVersion: params.existing?.recordVersion,
-    });
-    if (callableRes.invoked) return id;
+    // 1. When Cloud Functions mode is enabled, invoke trusted backend Cloud Function
+    if (isCloudFunctionsEnabled()) {
+      const callableRes = await invokeTrustedCallable('transitionDailyClosingState', {
+        stationId: params.stationId,
+        businessDate: params.businessDate,
+        targetStatus: params.status,
+        summaryPayload: {
+          msLitres: roundTo(params.msLitres, 3),
+          msAmount: roundTo(params.msAmount, 2),
+          hsdLitres: roundTo(params.hsdLitres, 3),
+          hsdAmount: roundTo(params.hsdAmount, 2),
+          totalFuelSales: roundTo(params.totalFuelSales, 2),
+          lubesSalesTotal: roundTo(params.lubricantsSales ?? 0, 2),
+          cashTotal: roundTo(params.cashCollections, 2),
+          digitalTotal: roundTo(params.digitalCollections, 2),
+          creditTotal: roundTo(params.creditSales, 2),
+          receiptsTotal: roundTo(params.receiptsTotal ?? 0, 2),
+          advancesTotal: roundTo(params.advancesTotal ?? 0, 2),
+          expenseTotal: roundTo(params.totalExpenses, 2),
+          pettyCashClosing: roundTo(params.pettyCashClosing ?? params.pettyCashFloat ?? DEFAULT_PETTY_CASH_FLOAT, 2),
+          expectedCash: roundTo(params.expectedCash, 2),
+          actualCash: roundTo(params.actualCash, 2),
+          cashDifference: roundTo(params.cashDifference, 2),
+        },
+        remarks: params.remarks,
+        reason: params.reason,
+        expectedVersion: params.existing?.recordVersion,
+      });
+      if (callableRes.invoked) return id;
+    }
+
+    // Option A first-run initialization: if stationConfig lacks explicit cloudFunctionsEnabled field on a non-emulator station,
+    // persist cloudFunctionsEnabled: false once for Super Admin so firestore.rules allows hardened Option A closing transitions.
+    if (!usingFirebaseEmulators && !isCloudFunctionsEnabled() && actorRole === 'super_admin') {
+      const cfgSnap = await getDoc(doc(db, 'stationConfig', params.stationId));
+      const cfgData = cfgSnap.exists() ? (cfgSnap.data() as Partial<StationConfig>) : null;
+      if (cfgData && typeof cfgData.cloudFunctionsEnabled !== 'boolean') {
+        await saveCloudFunctionsSetting({
+          stationId: params.stationId,
+          enabled: false,
+          actorUid: params.actorUid,
+          actorName: params.actorName,
+          actorRole,
+          reason: 'Initialized Option A (Firestore Security Rules mode) for daily closing',
+        });
+      }
+    }
 
     await runTransaction(db, async (tx) => {
       const snap = await tx.get(ref);
@@ -4588,7 +5178,7 @@ export async function saveDailyClosingRecord(params: {
         reopenHistory,
         verifiedSnapshotHistory: existingVerifiedHistory,
         ...(newVerifiedSnapshot ? { verifiedSnapshot: newVerifiedSnapshot } : {}),
-        ...(isReopen ? { reopenReason: clampStr(params.reason, 300) } : {}),
+        ...(isReopen ? { reopenReason: clampStr(params.reason, 300), reopenApproved: true } : {}),
         sourceVersion: nextVersion,
         recordVersion: nextVersion,
         updatedAt: now,
@@ -4783,14 +5373,59 @@ export interface LogAuditEventParams {
   auditSource?: 'client_telemetry' | 'client_fallback';
 }
 
+const CLIENT_TELEMETRY_EXACT_ACTIONS = new Set([
+  'export_report_excel',
+  'export_report_pdf',
+  'export_report_csv',
+  'export_report_print',
+  'save_draft',
+  'save_master_config',
+  'bootstrap_station_master',
+  'import_workbook_reference',
+  'record_baseline_metadata',
+]);
+
+const MASTER_CONFIG_AUDIT_ENTITIES = new Set([
+  'station',
+  'stationConfig',
+  'fuelProduct',
+  'fuelRate',
+  'fuelRateHistory',
+  'dispenser',
+  'nozzle',
+  'tank',
+  'shift',
+  'paymentMode',
+  'expenseCategory',
+  'lubricantProduct',
+  'staff',
+  'reportConfiguration',
+  'creditCustomer',
+]);
+
+function resolveClientTelemetryAction(op: string, entityType: string): string {
+  if (CLIENT_TELEMETRY_EXACT_ACTIONS.has(op)) return op;
+  if (op === 'import_17_dec_2026_workbook' || op.includes('import_workbook')) {
+    return 'import_workbook_reference';
+  }
+  if (op === 'record_baseline_metadata_snapshot' || op.includes('baseline_metadata')) {
+    return 'record_baseline_metadata';
+  }
+  if (op.includes('bootstrap')) return 'bootstrap_station_master';
+  if (MASTER_CONFIG_AUDIT_ENTITIES.has(entityType)) return 'save_master_config';
+  return 'save_draft';
+}
+
 export function buildAuditPayload(id: string, params: LogAuditEventParams): Record<string, unknown> {
   const op = clampStr(params.operation || params.action, 60) || 'mutation';
+  const entityType = clampStr(params.entityType, 60) || 'record';
+  const telemetryAction = resolveClientTelemetryAction(op, entityType);
   const payload: Record<string, unknown> = {
     auditId: id,
     stationId: params.stationId,
-    action: op,
+    action: telemetryAction,
     operation: op,
-    entityType: clampStr(params.entityType, 60) || 'record',
+    entityType,
     entityId: clampStr(params.entityId, 128) || id,
     summary: clampStr(params.summary, 300) || 'Operational action recorded',
     actorUid: params.actorUid,
@@ -5745,8 +6380,8 @@ export async function postCreditLedgerEntry(params: {
   const utrLockRef = normUtr ? doc(db, 'utrRegistry', `${params.stationId}_${normUtr}`) : null;
 
   try {
-    // 1. Prefer trusted backend Cloud Function for atomic server-side balance & UTR settlement
-    if (params.entryType === 'credit_collection' && !params.allowOverCollection) {
+    // 1. When Cloud Functions mode is enabled, invoke trusted backend Cloud Function for atomic server-side balance & UTR settlement
+    if (isCloudFunctionsEnabled() && params.entryType === 'credit_collection' && !params.allowOverCollection) {
       const callableRes = await invokeTrustedCallable<Record<string, unknown>, { ok: boolean; entryId: string }>(
         'postCreditSettlement',
         {

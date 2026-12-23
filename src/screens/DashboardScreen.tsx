@@ -14,6 +14,7 @@ import {
 } from 'recharts';
 import { ArrowRight, BookOpen, Database, Fuel, Receipt, Wallet } from 'lucide-react';
 import type {
+  AdminTabVisibilityMap,
   AppScreenId,
   CashDenomination,
   CollectionEntry,
@@ -26,22 +27,29 @@ import type {
   Nozzle,
   RetailNozzleReading,
   RetailTransaction,
+  RoleModuleAccessMap,
   StockAdjustment,
   TankDip,
   TankerReceipt,
+  UserRole,
 } from '../types/models';
 import {
   buildDailySummary,
   calculateCustomerBalancesFromLedger,
   calculateTankBookAndVariance,
+  canAccessScreen,
   DEFAULT_PETTY_CASH_FLOAT,
   isApprovedFinancialReading,
+  isStationModuleEnabled,
 } from '../utils/calculations';
 import { formatDateDDMMYYYY, formatINR, formatIndianNumber, roundTo } from '../utils/formatting';
 
 interface DashboardScreenProps {
   businessDate: string;
   modules: ModuleConfig;
+  effectiveRole?: UserRole;
+  roleModuleAccess?: RoleModuleAccessMap;
+  adminTabVisibility?: AdminTabVisibilityMap;
   pettyCashFloat?: number;
   tanks?: FuelTank[];
   nozzles?: Nozzle[];
@@ -64,6 +72,9 @@ const MODE_COLORS = ['#0f172a', '#0284c7', '#059669', '#d97706', '#64748b'];
 export const DashboardScreen: React.FC<DashboardScreenProps> = ({
   businessDate,
   modules,
+  effectiveRole,
+  roleModuleAccess,
+  adminTabVisibility,
   pettyCashFloat = DEFAULT_PETTY_CASH_FLOAT,
   tanks = [],
   nozzles = [],
@@ -80,6 +91,19 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
   closings,
   onNavigate,
 }) => {
+  const isModuleVisible = (key: keyof ModuleConfig): boolean => {
+    if (!isStationModuleEnabled(modules, key)) return false;
+    if (!effectiveRole) return true;
+    return canAccessScreen(effectiveRole, key, roleModuleAccess, adminTabVisibility, modules);
+  };
+
+  const retailVisible = isModuleVisible('retail');
+  const tankStockVisible = isModuleVisible('tankStock');
+  const collectionsVisible = isModuleVisible('collections');
+  const creditLedgerVisible = isModuleVisible('creditLedger');
+  const expensesVisible = isModuleVisible('expenses');
+  const dailySummaryVisible = isModuleVisible('dailySummary');
+
   const daySummary = useMemo(() => {
     return buildDailySummary({
       businessDate,
@@ -231,7 +255,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {modules.retail && (
+          {retailVisible && (
             <button
               type="button"
               onClick={() => onNavigate('retail')}
@@ -241,7 +265,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
               Enter Nozzle Readings
             </button>
           )}
-          {modules.collections && (
+          {collectionsVisible && (
             <button
               type="button"
               onClick={() => onNavigate('collections')}
@@ -251,7 +275,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
               Collections
             </button>
           )}
-          {modules.dailySummary && (
+          {dailySummaryVisible && (
             <button
               type="button"
               onClick={() => onNavigate('dailySummary')}
@@ -264,307 +288,335 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
         </div>
       </div>
 
-      {/* Primary KPI Grid (Fuel Sales + Collections + Expenses + Reconciliation) */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white border border-slate-200 rounded-lg p-4">
-          <div className="text-xs font-medium text-emerald-700">Total MS (Petrol) Sales</div>
-          <div className="mt-1 font-num text-xl font-bold text-slate-900">
-            {formatINR(daySummary.retail.msAmount)}
-          </div>
-          <div className="mt-1 font-num text-xs text-slate-500">
-            {formatIndianNumber(daySummary.retail.msLitres, 2)} Litres
-          </div>
-        </div>
+      {/* Primary KPI Grid (Fuel Sales + Expenses — hidden fail-closed when backing module is disabled) */}
+      {(retailVisible || expensesVisible) && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          {retailVisible && (
+            <>
+              <div className="bg-white border border-slate-200 rounded-lg p-4">
+                <div className="text-xs font-medium text-emerald-700">Total MS (Petrol) Sales</div>
+                <div className="mt-1 font-num text-xl font-bold text-slate-900">
+                  {formatINR(daySummary.retail.msAmount)}
+                </div>
+                <div className="mt-1 font-num text-xs text-slate-500">
+                  {formatIndianNumber(daySummary.retail.msLitres, 2)} Litres
+                </div>
+              </div>
 
-        <div className="bg-white border border-slate-200 rounded-lg p-4">
-          <div className="text-xs font-medium text-amber-700">Total HSD (Diesel) Sales</div>
-          <div className="mt-1 font-num text-xl font-bold text-slate-900">
-            {formatINR(daySummary.retail.hsdAmount)}
-          </div>
-          <div className="mt-1 font-num text-xs text-slate-500">
-            {formatIndianNumber(daySummary.retail.hsdLitres, 2)} Litres
-          </div>
-        </div>
+              <div className="bg-white border border-slate-200 rounded-lg p-4">
+                <div className="text-xs font-medium text-amber-700">Total HSD (Diesel) Sales</div>
+                <div className="mt-1 font-num text-xl font-bold text-slate-900">
+                  {formatINR(daySummary.retail.hsdAmount)}
+                </div>
+                <div className="mt-1 font-num text-xs text-slate-500">
+                  {formatIndianNumber(daySummary.retail.hsdLitres, 2)} Litres
+                </div>
+              </div>
 
-        <div className="bg-slate-900 text-white rounded-lg p-4">
-          <div className="text-xs font-medium text-slate-300">Combined Fuel Sales</div>
-          <div className="mt-1 font-num text-xl font-bold text-white">
-            {formatINR(daySummary.retail.totalAmount)}
-          </div>
-          <div className="mt-1 font-num text-xs text-amber-300">
-            {formatIndianNumber(daySummary.retail.totalLitres, 2)} Litres total
-          </div>
-        </div>
+              <div className="bg-slate-900 text-white rounded-lg p-4">
+                <div className="text-xs font-medium text-slate-300">Combined Fuel Sales</div>
+                <div className="mt-1 font-num text-xl font-bold text-white">
+                  {formatINR(daySummary.retail.totalAmount)}
+                </div>
+                <div className="mt-1 font-num text-xs text-amber-300">
+                  {formatIndianNumber(daySummary.retail.totalLitres, 2)} Litres total
+                </div>
+              </div>
+            </>
+          )}
 
-        <div className="bg-white border border-slate-200 rounded-lg p-4">
-          <div className="text-xs font-medium text-slate-500">Total Expenses</div>
-          <div className="mt-1 font-num text-xl font-bold text-slate-900">
-            {formatINR(daySummary.expenses.totalExpenses)}
-          </div>
-          <div className="mt-1 font-num text-xs text-slate-500">
-            Cash Drawer: {formatINR(daySummary.expenses.cashExpenses)}
-          </div>
+          {expensesVisible && (
+            <div className="bg-white border border-slate-200 rounded-lg p-4" data-testid="dashboard-card-expenses">
+              <div className="text-xs font-medium text-slate-500">Total Expenses</div>
+              <div className="mt-1 font-num text-xl font-bold text-slate-900">
+                {formatINR(daySummary.expenses.totalExpenses)}
+              </div>
+              <div className="mt-1 font-num text-xs text-slate-500">
+                Cash Drawer: {formatINR(daySummary.expenses.cashExpenses)}
+              </div>
+            </div>
+          )}
         </div>
-      </div>
+      )}
 
       {/* Collections & Receivables Breakdown Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white border border-slate-200 rounded-lg p-4">
-          <div className="text-xs font-medium text-slate-500">Cash Collections</div>
-          <div className="mt-1 font-num text-lg font-bold text-slate-900">
-            {formatINR(daySummary.collections.cashTotal)}
-          </div>
-          <div className="mt-1 text-xs text-slate-500 font-num">
-            Expected: {formatINR(daySummary.expectedCashInHand)}
-          </div>
-        </div>
+      {(collectionsVisible || creditLedgerVisible) && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          {collectionsVisible && (
+            <>
+              <div className="bg-white border border-slate-200 rounded-lg p-4">
+                <div className="text-xs font-medium text-slate-500">Cash Collections</div>
+                <div className="mt-1 font-num text-lg font-bold text-slate-900">
+                  {formatINR(daySummary.collections.cashTotal)}
+                </div>
+                <div className="mt-1 text-xs text-slate-500 font-num">
+                  Expected: {formatINR(daySummary.expectedCashInHand)}
+                </div>
+              </div>
 
-        <div className="bg-white border border-slate-200 rounded-lg p-4">
-          <div className="text-xs font-medium text-slate-500">Paytm / UPI / Bank</div>
-          <div className="mt-1 font-num text-lg font-bold text-slate-900">
-            {formatINR(daySummary.collections.paytmUpiTotal)}
-          </div>
-          <div className="mt-1 text-xs text-slate-500 font-num">
-            Pending Settlement: {formatINR(daySummary.collections.pendingBankSettlementTotal)}
-          </div>
-        </div>
+              <div className="bg-white border border-slate-200 rounded-lg p-4">
+                <div className="text-xs font-medium text-slate-500">Paytm / UPI / Bank</div>
+                <div className="mt-1 font-num text-lg font-bold text-slate-900">
+                  {formatINR(daySummary.collections.paytmUpiTotal)}
+                </div>
+                <div className="mt-1 text-xs text-slate-500 font-num">
+                  Pending Settlement: {formatINR(daySummary.collections.pendingBankSettlementTotal)}
+                </div>
+              </div>
 
-        <div className="bg-white border border-slate-200 rounded-lg p-4">
-          <div className="text-xs font-medium text-slate-500">Card / POS Collections</div>
-          <div className="mt-1 font-num text-lg font-bold text-slate-900">
-            {formatINR(daySummary.collections.cardTotal)}
-          </div>
-          <div className="mt-1 text-xs text-slate-500">Terminal swipe settlements</div>
-        </div>
+              <div className="bg-white border border-slate-200 rounded-lg p-4">
+                <div className="text-xs font-medium text-slate-500">Card / POS Collections</div>
+                <div className="mt-1 font-num text-lg font-bold text-slate-900">
+                  {formatINR(daySummary.collections.cardTotal)}
+                </div>
+                <div className="mt-1 text-xs text-slate-500">Terminal swipe settlements</div>
+              </div>
+            </>
+          )}
 
-        <div className="bg-white border border-slate-200 rounded-lg p-4">
-          <div className="text-xs font-medium text-amber-700">Today&apos;s Credit Sales</div>
-          <div className="mt-1 font-num text-lg font-bold text-slate-900">
-            {formatINR(daySummary.collections.creditReceivablesTotal)}
-          </div>
-          <div className="mt-1 text-xs text-slate-500 font-num">
-            Credit Receipts Today: {formatINR(daySummary.creditCollectionsReceived)}
-          </div>
+          {creditLedgerVisible && (
+            <div className="bg-white border border-slate-200 rounded-lg p-4" data-testid="dashboard-card-credit-sales">
+              <div className="text-xs font-medium text-amber-700">Today&apos;s Credit Sales</div>
+              <div className="mt-1 font-num text-lg font-bold text-slate-900">
+                {formatINR(daySummary.collections.creditReceivablesTotal)}
+              </div>
+              <div className="mt-1 text-xs text-slate-500 font-num">
+                Credit Receipts Today: {formatINR(daySummary.creditCollectionsReceived)}
+              </div>
+            </div>
+          )}
         </div>
-      </div>
+      )}
 
       {/* Fuel Stock & Customer Credit Operational Strip */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div className="bg-white border border-slate-200 rounded-lg p-4 flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-1.5 text-xs font-medium text-slate-500">
-              <Database className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
-              Fuel Stock Book Position ({tankBookOverview.activeCount} active tanks)
-            </div>
-            <div className="mt-1 font-num text-base font-bold text-slate-900">
-              MS: {formatIndianNumber(tankBookOverview.msBook, 2)} L &nbsp; HSD:{' '}
-              {formatIndianNumber(tankBookOverview.hsdBook, 2)} L
-            </div>
-            <div className="mt-1 text-xs text-slate-500">
-              {tankBookOverview.dipLoggedToday
-                ? `Physical dip logged for ${formatDateDDMMYYYY(businessDate)}.`
-                : 'No tank dip reading logged for this date yet.'}
-            </div>
-          </div>
-          {modules.tankStock !== false && (
-            <button
-              type="button"
-              onClick={() => onNavigate('tankStock')}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 whitespace-nowrap"
+      {(tankStockVisible || creditLedgerVisible) && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {tankStockVisible && (
+            <div
+              className="bg-white border border-slate-200 rounded-lg p-4 flex flex-wrap items-center justify-between gap-3"
+              data-testid="dashboard-card-tank-stock"
             >
-              Tank Stock &amp; Dip
-              <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
-            </button>
-          )}
-        </div>
-
-        <div className="bg-white border border-slate-200 rounded-lg p-4 flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-1.5 text-xs font-medium text-slate-500">
-              <BookOpen className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
-              Total Outstanding Customer Credit
-            </div>
-            <div className="mt-1 font-num text-base font-bold text-slate-900">
-              {formatINR(creditOverview.totalOutstanding)}
-            </div>
-            <div className="mt-1 text-xs text-slate-500 font-num">
-              {creditOverview.activeWithBalance} active party(ies) with balance out of{' '}
-              {creditOverview.totalCustomers}
-            </div>
-          </div>
-          {modules.creditLedger !== false && (
-            <button
-              type="button"
-              onClick={() => onNavigate('creditLedger')}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 whitespace-nowrap"
-            >
-              Credit Ledger
-              <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* Charts Section */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Chart 1: MS vs HSD Sales */}
-        <div className="lg:col-span-6 bg-white border border-slate-200 rounded-lg p-5">
-          <div className="mb-4">
-            <h3 className="font-display text-sm font-semibold text-slate-900">
-              MS vs HSD Sales ({formatDateDDMMYYYY(businessDate)})
-            </h3>
-            <p className="text-xs text-slate-500">Sales revenue comparison in INR</p>
-          </div>
-          {!hasDayData || daySummary.retail.totalAmount === 0 ? (
-            <div className="h-60 flex flex-col items-center justify-center text-center text-sm text-slate-500 border border-dashed border-slate-200 rounded-md p-6">
-              <p>No nozzle sales saved for {formatDateDDMMYYYY(businessDate)}.</p>
-              {modules.retail && (
-                <button
-                  type="button"
-                  onClick={() => onNavigate('retail')}
-                  className="mt-3 text-xs font-medium text-slate-900 underline"
-                >
-                  Log Retail MS &amp; HSD Entry
-                </button>
-              )}
-            </div>
-          ) : (
-            <div className="h-60 w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={msVsHsdData} margin={{ top: 8, right: 16, left: 10, bottom: 4 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
-                  <XAxis dataKey="fuel" tick={{ fontSize: 12, fill: '#475569' }} />
-                  <YAxis
-                    tick={{ fontSize: 11, fill: '#64748b' }}
-                    tickFormatter={(v) => `₹${Math.round(Number(v) / 1000)}k`}
-                  />
-                  <Tooltip
-                    formatter={(val) => [formatINR(Number(val ?? 0)), 'Sales Amount']}
-                    contentStyle={{
-                      borderRadius: '6px',
-                      border: '1px solid #e2e8f0',
-                      fontSize: '12px',
-                    }}
-                  />
-                  <Bar dataKey="amount" radius={[4, 4, 0, 0]} maxBarSize={72}>
-                    <Cell fill="#059669" />
-                    <Cell fill="#d97706" />
-                  </Bar>
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          )}
-        </div>
-
-        {/* Chart 2: Payment-Mode Breakdown */}
-        <div className="lg:col-span-6 bg-white border border-slate-200 rounded-lg p-5">
-          <div className="mb-4">
-            <h3 className="font-display text-sm font-semibold text-slate-900">
-              Payment-Mode Breakdown ({formatDateDDMMYYYY(businessDate)})
-            </h3>
-            <p className="text-xs text-slate-500">Cash, digital collections, and credit receivables</p>
-          </div>
-          {paymentChartData.length === 0 ? (
-            <div className="h-60 flex flex-col items-center justify-center text-center text-sm text-slate-500 border border-dashed border-slate-200 rounded-md p-6">
-              <p>No payment collections recorded for {formatDateDDMMYYYY(businessDate)}.</p>
-              {modules.collections && (
-                <button
-                  type="button"
-                  onClick={() => onNavigate('collections')}
-                  className="mt-3 text-xs font-medium text-slate-900 underline"
-                >
-                  Record Daily Collections
-                </button>
-              )}
-            </div>
-          ) : (
-            <div className="h-60 w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <PieChart>
-                  <Pie
-                    data={paymentChartData}
-                    dataKey="value"
-                    nameKey="name"
-                    cx="50%"
-                    cy="50%"
-                    innerRadius={52}
-                    outerRadius={84}
-                    paddingAngle={2}
-                  >
-                    {paymentChartData.map((entry, idx) => (
-                      <Cell key={entry.name} fill={MODE_COLORS[idx % MODE_COLORS.length]} />
-                    ))}
-                  </Pie>
-                  <Tooltip
-                    formatter={(val) => formatINR(Number(val ?? 0))}
-                    contentStyle={{
-                      borderRadius: '6px',
-                      border: '1px solid #e2e8f0',
-                      fontSize: '12px',
-                    }}
-                  />
-                  <Legend wrapperStyle={{ fontSize: '12px' }} />
-                </PieChart>
-              </ResponsiveContainer>
-            </div>
-          )}
-        </div>
-
-        {/* Chart 3: Recent Daily Sales Trend */}
-        <div className="lg:col-span-12 bg-white border border-slate-200 rounded-lg p-5">
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="font-display text-sm font-semibold text-slate-900">
-                Recent Daily Fuel Sales Trend
-              </h3>
-              <p className="text-xs text-slate-500">
-                Up to last 10 operating dates with saved Firestore nozzle readings
-              </p>
-            </div>
-            {modules.expenses && (
+              <div>
+                <div className="flex items-center gap-1.5 text-xs font-medium text-slate-500">
+                  <Database className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+                  Fuel Stock Book Position ({tankBookOverview.activeCount} active tanks)
+                </div>
+                <div className="mt-1 font-num text-base font-bold text-slate-900">
+                  MS: {formatIndianNumber(tankBookOverview.msBook, 2)} L &nbsp; HSD:{' '}
+                  {formatIndianNumber(tankBookOverview.hsdBook, 2)} L
+                </div>
+                <div className="mt-1 text-xs text-slate-500">
+                  {tankBookOverview.dipLoggedToday
+                    ? `Physical dip logged for ${formatDateDDMMYYYY(businessDate)}.`
+                    : 'No tank dip reading logged for this date yet.'}
+                </div>
+              </div>
               <button
                 type="button"
-                onClick={() => onNavigate('expenses')}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900"
+                onClick={() => onNavigate('tankStock')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 whitespace-nowrap"
               >
-                <Receipt className="w-3.5 h-3.5" aria-hidden="true" />
-                View Expenses
+                Tank Stock &amp; Dip
+                <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
-            )}
-          </div>
-
-          {recentDailySales.length === 0 ? (
-            <div className="h-56 flex items-center justify-center text-sm text-slate-500 border border-dashed border-slate-200 rounded-md p-6 text-center">
-              Save your first Retail MS &amp; HSD shift entry to populate the daily sales history chart.
             </div>
-          ) : (
-            <div className="h-64 w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={recentDailySales} margin={{ top: 8, right: 16, left: 10, bottom: 4 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
-                  <XAxis dataKey="label" tick={{ fontSize: 12, fill: '#475569' }} />
-                  <YAxis
-                    tick={{ fontSize: 11, fill: '#64748b' }}
-                    tickFormatter={(v) => `₹${Math.round(Number(v) / 1000)}k`}
-                  />
-                  <Tooltip
-                    labelFormatter={(_, payload) => payload?.[0]?.payload?.fullDate || ''}
-                    formatter={(val, name) => [formatINR(Number(val ?? 0)), `${String(name ?? '')} Sales`]}
-                    contentStyle={{
-                      borderRadius: '6px',
-                      border: '1px solid #e2e8f0',
-                      fontSize: '12px',
-                    }}
-                  />
-                  <Legend wrapperStyle={{ fontSize: '12px' }} />
-                  <Bar dataKey="MS" stackId="fuel" fill="#059669" radius={[0, 0, 0, 0]} maxBarSize={44} />
-                  <Bar dataKey="HSD" stackId="fuel" fill="#d97706" radius={[4, 4, 0, 0]} maxBarSize={44} />
-                </BarChart>
-              </ResponsiveContainer>
+          )}
+
+          {creditLedgerVisible && (
+            <div
+              className="bg-white border border-slate-200 rounded-lg p-4 flex flex-wrap items-center justify-between gap-3"
+              data-testid="dashboard-card-credit-ledger"
+            >
+              <div>
+                <div className="flex items-center gap-1.5 text-xs font-medium text-slate-500">
+                  <BookOpen className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+                  Total Outstanding Customer Credit
+                </div>
+                <div className="mt-1 font-num text-base font-bold text-slate-900">
+                  {formatINR(creditOverview.totalOutstanding)}
+                </div>
+                <div className="mt-1 text-xs text-slate-500 font-num">
+                  {creditOverview.activeWithBalance} active party(ies) with balance out of{' '}
+                  {creditOverview.totalCustomers}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigate('creditLedger')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 whitespace-nowrap"
+              >
+                Credit Ledger
+                <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
             </div>
           )}
         </div>
-      </div>
+      )}
+
+      {/* Charts Section */}
+      {(retailVisible || collectionsVisible) && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          {/* Chart 1: MS vs HSD Sales */}
+          {retailVisible && (
+            <div className="lg:col-span-6 bg-white border border-slate-200 rounded-lg p-5">
+              <div className="mb-4">
+                <h3 className="font-display text-sm font-semibold text-slate-900">
+                  MS vs HSD Sales ({formatDateDDMMYYYY(businessDate)})
+                </h3>
+                <p className="text-xs text-slate-500">Sales revenue comparison in INR</p>
+              </div>
+              {!hasDayData || daySummary.retail.totalAmount === 0 ? (
+                <div className="h-60 flex flex-col items-center justify-center text-center text-sm text-slate-500 border border-dashed border-slate-200 rounded-md p-6">
+                  <p>No nozzle sales saved for {formatDateDDMMYYYY(businessDate)}.</p>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('retail')}
+                    className="mt-3 text-xs font-medium text-slate-900 underline"
+                  >
+                    Log Retail MS &amp; HSD Entry
+                  </button>
+                </div>
+              ) : (
+                <div className="h-60 w-full">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={msVsHsdData} margin={{ top: 8, right: 16, left: 10, bottom: 4 }}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+                      <XAxis dataKey="fuel" tick={{ fontSize: 12, fill: '#475569' }} />
+                      <YAxis
+                        tick={{ fontSize: 11, fill: '#64748b' }}
+                        tickFormatter={(v) => `₹${Math.round(Number(v) / 1000)}k`}
+                      />
+                      <Tooltip
+                        formatter={(val) => [formatINR(Number(val ?? 0)), 'Sales Amount']}
+                        contentStyle={{
+                          borderRadius: '6px',
+                          border: '1px solid #e2e8f0',
+                          fontSize: '12px',
+                        }}
+                      />
+                      <Bar dataKey="amount" radius={[4, 4, 0, 0]} maxBarSize={72}>
+                        <Cell fill="#059669" />
+                        <Cell fill="#d97706" />
+                      </Bar>
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Chart 2: Payment-Mode Breakdown */}
+          {collectionsVisible && (
+            <div className="lg:col-span-6 bg-white border border-slate-200 rounded-lg p-5">
+              <div className="mb-4">
+                <h3 className="font-display text-sm font-semibold text-slate-900">
+                  Payment-Mode Breakdown ({formatDateDDMMYYYY(businessDate)})
+                </h3>
+                <p className="text-xs text-slate-500">Cash, digital collections, and credit receivables</p>
+              </div>
+              {paymentChartData.length === 0 ? (
+                <div className="h-60 flex flex-col items-center justify-center text-center text-sm text-slate-500 border border-dashed border-slate-200 rounded-md p-6">
+                  <p>No payment collections recorded for {formatDateDDMMYYYY(businessDate)}.</p>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('collections')}
+                    className="mt-3 text-xs font-medium text-slate-900 underline"
+                  >
+                    Record Daily Collections
+                  </button>
+                </div>
+              ) : (
+                <div className="h-60 w-full">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <PieChart>
+                      <Pie
+                        data={paymentChartData}
+                        dataKey="value"
+                        nameKey="name"
+                        cx="50%"
+                        cy="50%"
+                        innerRadius={52}
+                        outerRadius={84}
+                        paddingAngle={2}
+                      >
+                        {paymentChartData.map((entry, idx) => (
+                          <Cell key={entry.name} fill={MODE_COLORS[idx % MODE_COLORS.length]} />
+                        ))}
+                      </Pie>
+                      <Tooltip
+                        formatter={(val) => formatINR(Number(val ?? 0))}
+                        contentStyle={{
+                          borderRadius: '6px',
+                          border: '1px solid #e2e8f0',
+                          fontSize: '12px',
+                        }}
+                      />
+                      <Legend wrapperStyle={{ fontSize: '12px' }} />
+                    </PieChart>
+                  </ResponsiveContainer>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Chart 3: Recent Daily Sales Trend */}
+          {retailVisible && (
+            <div className="lg:col-span-12 bg-white border border-slate-200 rounded-lg p-5">
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-display text-sm font-semibold text-slate-900">
+                    Recent Daily Fuel Sales Trend
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Up to last 10 operating dates with saved Firestore nozzle readings
+                  </p>
+                </div>
+                {expensesVisible && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('expenses')}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900"
+                  >
+                    <Receipt className="w-3.5 h-3.5" aria-hidden="true" />
+                    View Expenses
+                  </button>
+                )}
+              </div>
+
+              {recentDailySales.length === 0 ? (
+                <div className="h-56 flex items-center justify-center text-sm text-slate-500 border border-dashed border-slate-200 rounded-md p-6 text-center">
+                  Save your first Retail MS &amp; HSD shift entry to populate the daily sales history chart.
+                </div>
+              ) : (
+                <div className="h-64 w-full">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={recentDailySales} margin={{ top: 8, right: 16, left: 10, bottom: 4 }}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+                      <XAxis dataKey="label" tick={{ fontSize: 12, fill: '#475569' }} />
+                      <YAxis
+                        tick={{ fontSize: 11, fill: '#64748b' }}
+                        tickFormatter={(v) => `₹${Math.round(Number(v) / 1000)}k`}
+                      />
+                      <Tooltip
+                        labelFormatter={(_, payload) => payload?.[0]?.payload?.fullDate || ''}
+                        formatter={(val, name) => [formatINR(Number(val ?? 0)), `${String(name ?? '')} Sales`]}
+                        contentStyle={{
+                          borderRadius: '6px',
+                          border: '1px solid #e2e8f0',
+                          fontSize: '12px',
+                        }}
+                      />
+                      <Legend wrapperStyle={{ fontSize: '12px' }} />
+                      <Bar dataKey="MS" stackId="fuel" fill="#059669" radius={[0, 0, 0, 0]} maxBarSize={44} />
+                      <Bar dataKey="HSD" stackId="fuel" fill="#d97706" radius={[4, 4, 0, 0]} maxBarSize={44} />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 };

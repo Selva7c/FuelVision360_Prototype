@@ -1,14 +1,22 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
-import { AlertCircle, Database, Loader2 } from 'lucide-react';
-import { AppShell, ThemeProvider, ToastProvider } from './components/AppShell';
+import { AlertCircle, Database, Loader2, Lock } from 'lucide-react';
+import {
+  AppShell,
+  ThemeProvider,
+  ToastProvider,
+  useRegisterErrorGuidanceContext,
+} from './components/AppShell';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { GuidedErrorAlert } from './components/GuidedErrorAlert';
 import { LoginScreen } from './components/LoginScreen';
+import { resolveGuidedError, type GuidedNavigationTarget } from './utils/errorCatalog';
 import {
   auth,
   DEFAULT_STATION_ID,
   isFirebaseConfigured,
   parseFriendlyError,
+  usingFirebaseEmulators,
 } from './firebase';
 import { CashDenominationsScreen } from './screens/CashDenominationsScreen';
 import { CollectionsScreen, CreditLedgerScreen } from './screens/CollectionsScreen';
@@ -19,20 +27,28 @@ import { LubricantsScreen } from './screens/LubricantsScreen';
 import { ReportsScreen } from './screens/ReportsScreen';
 import { SuperAdminScreen } from './screens/SuperAdminScreen';
 import { RetailScreen, TankStockScreen } from './screens/RetailScreen';
-import { canAccessScreen, resolveEffectiveRole } from './utils/calculations';
+import {
+  canAccessAdminTab,
+  canAccessScreen,
+  DEFAULT_PETTY_CASH_FLOAT,
+  isStationModuleEnabled,
+  resolveCloudFunctionsEnabled,
+  resolveEffectiveRole,
+  resolveStationModulesFailClosed,
+} from './utils/calculations';
 import { buildDefaultReportConfigMap } from './utils/exportReports';
 import {
-  DEFAULT_MODULE_CONFIG,
   ensureUserProfile,
   fetchMasterData,
   fetchStationOperationalData,
   initializeDefaultStationMasterData,
   recordSystemError,
+  saveCloudFunctionsSetting,
+  setCloudFunctionsEnabled,
   subscribeToStationStaff,
   type StationOperationalBundle,
 } from './services/firestoreService';
-import type { AppScreenId, MasterDataBundle, UserProfile } from './types/models';
-import { DEFAULT_PETTY_CASH_FLOAT } from './utils/calculations';
+import type { AdminTabId, AppScreenId, MasterDataBundle, UserProfile } from './types/models';
 import { getTodayISO } from './utils/formatting';
 
 const EMPTY_MASTER: MasterDataBundle = {
@@ -69,6 +85,64 @@ const EMPTY_OPS: StationOperationalBundle = {
   pettyCashMovements: [],
 };
 
+const ALL_APP_SCREENS: readonly AppScreenId[] = [
+  'dashboard',
+  'retail',
+  'tankStock',
+  'collections',
+  'creditLedger',
+  'cashDenominations',
+  'expenses',
+  'dailySummary',
+  'lubricants',
+  'reports',
+  'admin',
+  'superAdmin',
+] as const;
+
+const KNOWN_ADMIN_TABS = new Set<AdminTabId>([
+  'station',
+  'products',
+  'lubricantsCatalog',
+  'dispensers',
+  'tanks',
+  'rates',
+  'shifts',
+  'paymentModes',
+  'expenseCategories',
+  'modules',
+  'cloudFunctions',
+  'general',
+  'staffAudit',
+  'rolesPermissions',
+  'reportConfig',
+  'errorLog',
+  'productGuide',
+  'screenFlow',
+  'referenceLoader',
+]);
+
+function parseDeepLinkFromLocation(): { requestedScreen: string | null; requestedTab: string | null } {
+  if (typeof window === 'undefined') return { requestedScreen: null, requestedTab: null };
+  const params = new URLSearchParams(window.location.search);
+  let requestedScreen = params.get('screen')?.trim() || null;
+  let requestedTab = params.get('tab')?.trim() || null;
+
+  const rawHash = window.location.hash.replace(/^#\/?/, '').trim();
+  if (rawHash) {
+    if (rawHash.includes('=')) {
+      const hashParams = new URLSearchParams(rawHash);
+      requestedScreen = requestedScreen || hashParams.get('screen')?.trim() || null;
+      requestedTab = requestedTab || hashParams.get('tab')?.trim() || null;
+    } else if (KNOWN_ADMIN_TABS.has(rawHash as AdminTabId)) {
+      requestedTab = requestedTab || rawHash;
+    } else {
+      requestedScreen = requestedScreen || rawHash;
+    }
+  }
+  return { requestedScreen, requestedTab };
+}
+
 function FuelVisionApp() {
   const [authReady, setAuthReady] = useState(false);
   const [fbUser, setFbUser] = useState<User | null>(null);
@@ -79,6 +153,9 @@ function FuelVisionApp() {
   const [bootstrapping, setBootstrapping] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [staffSubError, setStaffSubError] = useState<string | null>(null);
+  const [accessDeniedNotice, setAccessDeniedNotice] = useState<{ title: string; message: string } | null>(null);
+  const [requestedAdminTab, setRequestedAdminTab] = useState<AdminTabId | null>(null);
+  const [deepLinkRevision, setDeepLinkRevision] = useState(0);
 
   const [activeScreen, setActiveScreen] = useState<AppScreenId>('dashboard');
   const [businessDate, setBusinessDate] = useState<string>(getTodayISO());
@@ -106,10 +183,14 @@ function FuelVisionApp() {
       setUserProfile(profile);
       const resolvedRole = resolveEffectiveRole(user, profile);
       const sid = profile.stationId || DEFAULT_STATION_ID;
-      const [master, ops] = await Promise.all([
-        fetchMasterData(sid, resolvedRole),
-        fetchStationOperationalData(sid),
-      ]);
+      // Fetch master data first so stationConfig.modules gates operational reads fail-closed
+      const master = await fetchMasterData(sid, resolvedRole);
+      setCloudFunctionsEnabled(resolveCloudFunctionsEnabled(master.config, usingFirebaseEmulators));
+      const resolvedModules = resolveStationModulesFailClosed(master.config?.modules);
+      const ops = await fetchStationOperationalData(sid, {
+        actorRole: resolvedRole,
+        modules: resolvedModules,
+      });
       setMasterData(master);
       setOpsData(ops);
     } catch (err) {
@@ -168,53 +249,287 @@ function FuelVisionApp() {
   const isSuperAdmin = effectiveRole === 'super_admin';
 
   const modules = useMemo(
-    () => ({ ...DEFAULT_MODULE_CONFIG, ...(masterData.config?.modules || {}) }),
+    () => resolveStationModulesFailClosed(masterData.config?.modules),
     [masterData.config]
   );
+
+  const autoInitCloudFnRef = useRef<string | null>(null);
+
+  // Keep live Cloud Functions routing flag synced with stationConfig (Option A OFF by default on AI Studio)
+  useEffect(() => {
+    setCloudFunctionsEnabled(resolveCloudFunctionsEnabled(masterData.config, usingFirebaseEmulators));
+  }, [masterData.config]);
+
+  // One-shot Option A persistence for non-emulator stations when Super Admin logs in and cloudFunctionsEnabled is unset
+  useEffect(() => {
+    if (
+      usingFirebaseEmulators ||
+      !isSuperAdmin ||
+      !hasActiveProfile ||
+      !userProfile ||
+      !masterData.config ||
+      typeof masterData.config.cloudFunctionsEnabled === 'boolean' ||
+      autoInitCloudFnRef.current === stationId
+    ) {
+      return;
+    }
+    autoInitCloudFnRef.current = stationId;
+    void saveCloudFunctionsSetting({
+      stationId,
+      enabled: false,
+      actorUid: userProfile.uid,
+      actorName: userProfile.displayName,
+      actorRole: effectiveRole,
+      reason: 'Auto-initialized Option A (Firestore Security Rules mode) for live station',
+    })
+      .then(() => {
+        setMasterData((prev) =>
+          prev.config ? { ...prev, config: { ...prev.config, cloudFunctionsEnabled: false } } : prev
+        );
+      })
+      .catch(() => {
+        // Non-blocking: Super Admin can still toggle manually in Cloud Functions tab
+      });
+  }, [isSuperAdmin, hasActiveProfile, userProfile, masterData.config, stationId, effectiveRole]);
 
   const roleModuleAccess = masterData.config?.roleModuleAccess;
   const adminTabVisibility = masterData.config?.adminTabVisibility;
 
-  // Route guard: redirect away from disabled modules or unauthorized Admin/Super Admin screens
-  useEffect(() => {
-    const allowedScreens: AppScreenId[] = [
-      'dashboard',
-      'retail',
-      'tankStock',
-      'collections',
-      'creditLedger',
-      'cashDenominations',
-      'expenses',
-      'dailySummary',
-      'lubricants',
-      'reports',
-      'admin',
-      'superAdmin',
-    ];
-    const fallbackScreen =
-      allowedScreens.find(
-        (s) =>
-          canAccessScreen(effectiveRole, s, roleModuleAccess, adminTabVisibility) &&
-          !(s === 'admin' && effectiveRole === 'super_admin') &&
-          (s === 'admin' || s === 'superAdmin' || modules[s as keyof typeof modules] !== false)
-      ) || 'dashboard';
+  const fallbackScreen = useMemo<AppScreenId | null>(() => {
+    const firstAllowed = ALL_APP_SCREENS.find(
+      (s) =>
+        canAccessScreen(effectiveRole, s, roleModuleAccess, adminTabVisibility, modules) &&
+        !(s === 'admin' && effectiveRole === 'super_admin')
+    );
+    return firstAllowed ?? null;
+  }, [effectiveRole, roleModuleAccess, adminTabVisibility, modules]);
 
-    if (!canAccessScreen(effectiveRole, activeScreen, roleModuleAccess, adminTabVisibility)) {
-      if (activeScreen !== fallbackScreen) setActiveScreen(fallbackScreen);
+  // Listen for direct browser URL hash/popstate changes to enforce deep-link route guards
+  useEffect(() => {
+    const onNavChange = () => setDeepLinkRevision((n) => n + 1);
+    window.addEventListener('hashchange', onNavChange);
+    window.addEventListener('popstate', onNavChange);
+    return () => {
+      window.removeEventListener('hashchange', onNavChange);
+      window.removeEventListener('popstate', onNavChange);
+    };
+  }, []);
+
+  // Deep-link guard: inspect ?screen=... / ?tab=... / #... once profile & stationConfig are loaded
+  useEffect(() => {
+    if (!authReady || !fbUser || !userProfile || loadingData) return;
+    const { requestedScreen, requestedTab } = parseDeepLinkFromLocation();
+    if (!requestedScreen && !requestedTab) return;
+
+    const clearUrlLink = () => {
+      if (typeof window !== 'undefined' && (window.location.search || window.location.hash)) {
+        const nextParams = new URLSearchParams(window.location.search);
+        nextParams.delete('screen');
+        nextParams.delete('tab');
+        const qs = nextParams.toString();
+        window.history.replaceState(null, '', qs ? `${window.location.pathname}?${qs}` : window.location.pathname);
+      }
+    };
+
+    // 1. Direct Report Configuration or H. Modules deep-link enforcement
+    const normalizedScreen = requestedScreen?.trim() || null;
+    const normalizedTab = requestedTab?.trim() || null;
+    const targetsReportConfig =
+      normalizedScreen === 'reportConfig' || normalizedTab === 'reportConfig';
+    const targetsModulesTab =
+      normalizedScreen === 'modules' || normalizedTab === 'modules';
+    const targetsCloudFunctionsTab =
+      normalizedScreen === 'cloudFunctions' || normalizedTab === 'cloudFunctions';
+
+    if (targetsReportConfig) {
+      if (!isSuperAdmin) {
+        setAccessDeniedNotice({
+          title: 'Access Denied — Report Configuration (Super Admin Only)',
+          message:
+            'Report Configuration is locked exclusively to Super Admin. You have been redirected to an authorized screen.',
+        });
+        setRequestedAdminTab(null);
+        if (fallbackScreen) setActiveScreen(fallbackScreen);
+        clearUrlLink();
+        return;
+      }
+      setAccessDeniedNotice(null);
+      setActiveScreen('superAdmin');
+      setRequestedAdminTab('reportConfig');
       return;
     }
+
+    if (targetsModulesTab) {
+      if (!isSuperAdmin) {
+        setAccessDeniedNotice({
+          title: 'Access Denied — H. Modules (Super Admin Only)',
+          message:
+            'Global module visibility settings (H. Modules) are restricted exclusively to Super Admin.',
+        });
+        setRequestedAdminTab(null);
+        if (fallbackScreen) setActiveScreen(fallbackScreen);
+        clearUrlLink();
+        return;
+      }
+      setAccessDeniedNotice(null);
+      setActiveScreen('superAdmin');
+      setRequestedAdminTab('modules');
+      return;
+    }
+
+    if (targetsCloudFunctionsTab) {
+      if (!isSuperAdmin) {
+        setAccessDeniedNotice({
+          title: 'Access Denied — Cloud Functions (Super Admin Only)',
+          message:
+            'Cloud Functions & Backend Mode controls are restricted exclusively to Super Admin.',
+        });
+        setRequestedAdminTab(null);
+        if (fallbackScreen) setActiveScreen(fallbackScreen);
+        clearUrlLink();
+        return;
+      }
+      setAccessDeniedNotice(null);
+      setActiveScreen('superAdmin');
+      setRequestedAdminTab('cloudFunctions');
+      return;
+    }
+
+    // 2. Direct admin tab deep-link (?tab=...)
+    if (normalizedTab && KNOWN_ADMIN_TABS.has(normalizedTab as AdminTabId)) {
+      const tabId = normalizedTab as AdminTabId;
+      if (!canAccessAdminTab(effectiveRole, tabId, adminTabVisibility, roleModuleAccess)) {
+        setAccessDeniedNotice({
+          title: 'Access Denied — Restricted Administrative Tab',
+          message: `You do not have permission to access "${tabId}".`,
+        });
+        setRequestedAdminTab(null);
+        if (fallbackScreen) setActiveScreen(fallbackScreen);
+        clearUrlLink();
+        return;
+      }
+      setAccessDeniedNotice(null);
+      setActiveScreen(isSuperAdmin ? 'superAdmin' : 'admin');
+      setRequestedAdminTab(tabId);
+      return;
+    }
+
+    // 3. Direct screen deep-link (?screen=...)
+    if (normalizedScreen && ALL_APP_SCREENS.includes(normalizedScreen as AppScreenId)) {
+      const targetScreen = normalizedScreen as AppScreenId;
+      if (targetScreen === 'superAdmin' && !isSuperAdmin) {
+        setAccessDeniedNotice({
+          title: 'Access Denied — Super Admin Console',
+          message: 'Only Super Admin accounts may open the Super Admin Console.',
+        });
+        if (fallbackScreen) setActiveScreen(fallbackScreen);
+        clearUrlLink();
+        return;
+      }
+      if (targetScreen === 'admin' && isSuperAdmin) {
+        setAccessDeniedNotice(null);
+        setActiveScreen('superAdmin');
+        return;
+      }
+      if (!canAccessScreen(effectiveRole, targetScreen, roleModuleAccess, adminTabVisibility, modules)) {
+        setAccessDeniedNotice({
+          title: 'Access Denied — Module Disabled or Unauthorized',
+          message: `The requested screen ("${targetScreen}") is disabled in Super Admin module settings or restricted for your role.`,
+        });
+        if (fallbackScreen) setActiveScreen(fallbackScreen);
+        clearUrlLink();
+        return;
+      }
+      setAccessDeniedNotice(null);
+      setActiveScreen(targetScreen);
+    }
+  }, [
+    authReady,
+    fbUser,
+    userProfile,
+    loadingData,
+    isSuperAdmin,
+    effectiveRole,
+    roleModuleAccess,
+    adminTabVisibility,
+    modules,
+    fallbackScreen,
+    deepLinkRevision,
+  ]);
+
+  // Route guard: fail-closed redirect away from disabled modules or unauthorized screens
+  useEffect(() => {
+    if (!userProfile || loadingData) return;
     if (activeScreen === 'admin' && effectiveRole === 'super_admin') {
       setActiveScreen('superAdmin');
       return;
     }
-    if (
-      activeScreen !== 'superAdmin' &&
-      activeScreen !== 'admin' &&
-      modules[activeScreen as keyof typeof modules] === false
-    ) {
-      if (activeScreen !== fallbackScreen) setActiveScreen(fallbackScreen);
+    if (!canAccessScreen(effectiveRole, activeScreen, roleModuleAccess, adminTabVisibility, modules)) {
+      if (fallbackScreen && activeScreen !== fallbackScreen) {
+        setActiveScreen(fallbackScreen);
+      }
     }
-  }, [activeScreen, modules, effectiveRole, roleModuleAccess, adminTabVisibility]);
+  }, [
+    userProfile,
+    loadingData,
+    activeScreen,
+    modules,
+    effectiveRole,
+    roleModuleAccess,
+    adminTabVisibility,
+    fallbackScreen,
+  ]);
+
+  const handleSelectScreen = useCallback(
+    (nextScreen: AppScreenId) => {
+      if (nextScreen === 'admin' && isSuperAdmin) {
+        setAccessDeniedNotice(null);
+        setActiveScreen('superAdmin');
+        return;
+      }
+      if (!canAccessScreen(effectiveRole, nextScreen, roleModuleAccess, adminTabVisibility, modules)) {
+        setAccessDeniedNotice({
+          title: 'Access Denied — Module Disabled or Unauthorized',
+          message: `The requested screen ("${nextScreen}") is disabled in Super Admin module settings or restricted for your role.`,
+        });
+        if (fallbackScreen && activeScreen !== fallbackScreen) {
+          setActiveScreen(fallbackScreen);
+        }
+        return;
+      }
+      setAccessDeniedNotice(null);
+      setActiveScreen(nextScreen);
+    },
+    [isSuperAdmin, effectiveRole, roleModuleAccess, adminTabVisibility, modules, fallbackScreen, activeScreen]
+  );
+
+  const handleGuidedNavigate = useCallback(
+    (target: GuidedNavigationTarget) => {
+      if (target.adminTab) {
+        if (!canAccessAdminTab(effectiveRole, target.adminTab, adminTabVisibility, roleModuleAccess)) {
+          setAccessDeniedNotice({
+            title: 'Access Denied — Restricted Administrative Tab',
+            message: `You do not have permission to open "${target.adminTab}".`,
+          });
+          return;
+        }
+        setAccessDeniedNotice(null);
+        setRequestedAdminTab(target.adminTab);
+        setActiveScreen(isSuperAdmin ? 'superAdmin' : 'admin');
+        return;
+      }
+      handleSelectScreen(target.screen);
+    },
+    [effectiveRole, adminTabVisibility, roleModuleAccess, isSuperAdmin, handleSelectScreen]
+  );
+
+  useRegisterErrorGuidanceContext({
+    role: effectiveRole,
+    modules,
+    roleModuleAccess,
+    adminTabVisibility,
+    onNavigate: handleGuidedNavigate,
+  });
 
   const handleSignOut = async () => {
     if (auth) await signOut(auth);
@@ -354,7 +669,7 @@ function FuelVisionApp() {
   return (
     <AppShell
       activeScreen={activeScreen}
-      onSelectScreen={setActiveScreen}
+      onSelectScreen={handleSelectScreen}
       businessDate={businessDate}
       onChangeBusinessDate={setBusinessDate}
       stationTimeZone={stationTimeZone}
@@ -369,33 +684,64 @@ function FuelVisionApp() {
       onRefresh={() => void loadAllStationData(fbUser)}
       onSignOut={() => void handleSignOut()}
     >
+      {accessDeniedNotice && (
+        <div data-testid="access-denied-banner" className="mb-6">
+          <GuidedErrorAlert
+            error={resolveGuidedError(accessDeniedNotice.message, {
+              explicitCode: accessDeniedNotice.title.toLowerCase().includes('module')
+                ? 'FV_MOD_DISABLED'
+                : 'FV_RBAC_PERMISSION_DENIED',
+              role: effectiveRole,
+              screen: activeScreen,
+              modules,
+              roleModuleAccess,
+              adminTabVisibility,
+            })}
+            viewerRole={effectiveRole}
+            onNavigate={handleGuidedNavigate}
+            onDismiss={() => setAccessDeniedNotice(null)}
+          />
+        </div>
+      )}
+
       {loadError && (
-        <div className="mb-6 p-4 bg-red-50 border border-red-200 rounded-lg flex items-start gap-3 text-sm text-red-800 no-print">
-          <AlertCircle className="w-5 h-5 shrink-0 mt-0.5 text-red-600" aria-hidden="true" />
-          <div>
-            <div className="font-semibold">Firestore Operation Error</div>
-            <p className="mt-0.5 text-xs leading-relaxed">{loadError}</p>
-          </div>
+        <div className="mb-6">
+          <GuidedErrorAlert
+            error={resolveGuidedError(loadError, {
+              role: effectiveRole,
+              screen: activeScreen,
+              operation: 'load_station_data',
+              modules,
+              roleModuleAccess,
+              adminTabVisibility,
+            })}
+            viewerRole={effectiveRole}
+            onNavigate={handleGuidedNavigate}
+            onRetry={() => void loadAllStationData(fbUser)}
+            onDismiss={() => setLoadError(null)}
+          />
         </div>
       )}
 
       {!loadingData && combinedFailedCollections.length > 0 && (
-        <div className="mb-6 p-4 bg-red-50 border border-red-300 rounded-lg flex items-start gap-3 text-sm text-red-900 no-print">
-          <AlertCircle className="w-5 h-5 shrink-0 mt-0.5 text-red-700" aria-hidden="true" />
-          <div className="space-y-1">
-            <div className="font-semibold">
-              Database Retrieval Incomplete ({combinedFailedCollections.length} collection(s) failed to load)
-            </div>
-            <p className="text-xs leading-relaxed">
-              Failed collections are NEVER treated as empty data. Affected: <strong>{combinedFailedCollections.join(', ')}</strong>.
-              {' '}Check Firestore permissions, network connectivity, or composite indexes and click Refresh.
-            </p>
-            <div className="text-[11px] font-mono text-red-800 space-y-0.5">
-              {combinedFailedCollections.slice(0, 4).map((col) => (
-                <div key={col}>{col}: {combinedFetchErrors[col] || 'Query failed'}</div>
-              ))}
-            </div>
-          </div>
+        <div className="mb-6">
+          <GuidedErrorAlert
+            error={resolveGuidedError(
+              `Database retrieval incomplete for ${combinedFailedCollections.join(', ')}: ${Object.values(combinedFetchErrors).slice(0, 2).join('; ')}`,
+              {
+                explicitCode: 'FV_DB_INCOMPLETE_LOAD',
+                role: effectiveRole,
+                screen: activeScreen,
+                operation: 'fetch_station_collections',
+                modules,
+                roleModuleAccess,
+                adminTabVisibility,
+              }
+            )}
+            viewerRole={effectiveRole}
+            onNavigate={handleGuidedNavigate}
+            onRetry={() => void loadAllStationData(fbUser)}
+          />
         </div>
       )}
 
@@ -425,10 +771,44 @@ function FuelVisionApp() {
         </div>
       )}
 
-      {activeScreen === 'dashboard' && modules.dashboard && (
+      {!loadingData &&
+        masterData.station &&
+        !canAccessScreen(effectiveRole, activeScreen, roleModuleAccess, adminTabVisibility, modules) && (
+          <div
+            role="alert"
+            data-testid="module-access-blocked-card"
+            className="bg-white border border-slate-200 rounded-lg p-8 text-center max-w-xl mx-auto my-8 space-y-3"
+          >
+            <div className="w-10 h-10 rounded-full bg-amber-50 border border-amber-200 flex items-center justify-center mx-auto">
+              <Lock className="w-5 h-5 text-amber-700" aria-hidden="true" />
+            </div>
+            <h2 className="font-display text-base font-bold text-slate-900">
+              Module Access Disabled or Restricted
+            </h2>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              This screen is currently disabled in Super Admin module settings or restricted for your role. Contact your Super Admin to enable required operational modules.
+            </p>
+            {fallbackScreen && fallbackScreen !== activeScreen && (
+              <button
+                type="button"
+                onClick={() => handleSelectScreen(fallbackScreen)}
+                className="inline-flex items-center px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-md hover:bg-slate-800"
+              >
+                Return to Available Screen
+              </button>
+            )}
+          </div>
+        )}
+
+      {activeScreen === 'dashboard' &&
+        isStationModuleEnabled(modules, 'dashboard') &&
+        canAccessScreen(effectiveRole, 'dashboard', roleModuleAccess, adminTabVisibility, modules) && (
         <DashboardScreen
           businessDate={businessDate}
           modules={modules}
+          effectiveRole={effectiveRole}
+          roleModuleAccess={roleModuleAccess}
+          adminTabVisibility={adminTabVisibility}
           pettyCashFloat={pettyCashFloat}
           tanks={masterData.tanks}
           nozzles={masterData.nozzles}
@@ -443,11 +823,13 @@ function FuelVisionApp() {
           expenses={opsData.expenses}
           denominations={opsData.denominations}
           closings={opsData.closings}
-          onNavigate={setActiveScreen}
+          onNavigate={handleSelectScreen}
         />
       )}
 
-      {activeScreen === 'retail' && modules.retail && (
+      {activeScreen === 'retail' &&
+        isStationModuleEnabled(modules, 'retail') &&
+        canAccessScreen(effectiveRole, 'retail', roleModuleAccess, adminTabVisibility, modules) && (
         <RetailScreen
           stationId={stationId}
           businessDate={businessDate}
@@ -460,7 +842,9 @@ function FuelVisionApp() {
         />
       )}
 
-      {activeScreen === 'tankStock' && modules.tankStock !== false && (
+      {activeScreen === 'tankStock' &&
+        isStationModuleEnabled(modules, 'tankStock') &&
+        canAccessScreen(effectiveRole, 'tankStock', roleModuleAccess, adminTabVisibility, modules) && (
         <TankStockScreen
           stationId={stationId}
           businessDate={businessDate}
@@ -471,11 +855,21 @@ function FuelVisionApp() {
           stockAdjustments={opsData.stockAdjustments}
           userProfile={effectiveProfile}
           effectiveRole={effectiveRole}
+          canOpenDispensersTab={canAccessAdminTab(effectiveRole, 'dispensers', adminTabVisibility, roleModuleAccess)}
+          onOpenDispenserSetup={() =>
+            handleGuidedNavigate({
+              screen: isSuperAdmin ? 'superAdmin' : 'admin',
+              adminTab: 'dispensers',
+              label: 'Open C. Dispensers & Nozzles',
+            })
+          }
           onDataChanged={() => loadAllStationData(fbUser)}
         />
       )}
 
-      {activeScreen === 'collections' && modules.collections && (
+      {activeScreen === 'collections' &&
+        isStationModuleEnabled(modules, 'collections') &&
+        canAccessScreen(effectiveRole, 'collections', roleModuleAccess, adminTabVisibility, modules) && (
         <CollectionsScreen
           stationId={stationId}
           businessDate={businessDate}
@@ -488,7 +882,9 @@ function FuelVisionApp() {
         />
       )}
 
-      {activeScreen === 'creditLedger' && modules.creditLedger !== false && (
+      {activeScreen === 'creditLedger' &&
+        isStationModuleEnabled(modules, 'creditLedger') &&
+        canAccessScreen(effectiveRole, 'creditLedger', roleModuleAccess, adminTabVisibility, modules) && (
         <CreditLedgerScreen
           stationId={stationId}
           businessDate={businessDate}
@@ -500,7 +896,9 @@ function FuelVisionApp() {
         />
       )}
 
-      {activeScreen === 'cashDenominations' && modules.cashDenominations && (
+      {activeScreen === 'cashDenominations' &&
+        isStationModuleEnabled(modules, 'cashDenominations') &&
+        canAccessScreen(effectiveRole, 'cashDenominations', roleModuleAccess, adminTabVisibility, modules) && (
         <CashDenominationsScreen
           stationId={stationId}
           businessDate={businessDate}
@@ -514,7 +912,9 @@ function FuelVisionApp() {
         />
       )}
 
-      {activeScreen === 'expenses' && modules.expenses && (
+      {activeScreen === 'expenses' &&
+        isStationModuleEnabled(modules, 'expenses') &&
+        canAccessScreen(effectiveRole, 'expenses', roleModuleAccess, adminTabVisibility, modules) && (
         <ExpensesScreen
           stationId={stationId}
           businessDate={businessDate}
@@ -527,7 +927,9 @@ function FuelVisionApp() {
         />
       )}
 
-      {activeScreen === 'dailySummary' && modules.dailySummary && (
+      {activeScreen === 'dailySummary' &&
+        isStationModuleEnabled(modules, 'dailySummary') &&
+        canAccessScreen(effectiveRole, 'dailySummary', roleModuleAccess, adminTabVisibility, modules) && (
         <DailySummaryScreen
           stationId={stationId}
           businessDate={businessDate}
@@ -549,7 +951,9 @@ function FuelVisionApp() {
         />
       )}
 
-      {activeScreen === 'lubricants' && modules.lubricants && (
+      {activeScreen === 'lubricants' &&
+        isStationModuleEnabled(modules, 'lubricants') &&
+        canAccessScreen(effectiveRole, 'lubricants', roleModuleAccess, adminTabVisibility, modules) && (
         <LubricantsScreen
           stationId={stationId}
           businessDate={businessDate}
@@ -562,7 +966,9 @@ function FuelVisionApp() {
         />
       )}
 
-      {activeScreen === 'reports' && modules.reports && (
+      {activeScreen === 'reports' &&
+        isStationModuleEnabled(modules, 'reports') &&
+        canAccessScreen(effectiveRole, 'reports', roleModuleAccess, adminTabVisibility, modules) && (
         <ReportsScreen
           stationId={stationId}
           masterData={masterData}
@@ -589,7 +995,7 @@ function FuelVisionApp() {
       )}
 
       {activeScreen === 'admin' &&
-        canAccessScreen(effectiveRole, 'admin', roleModuleAccess, adminTabVisibility) &&
+        canAccessScreen(effectiveRole, 'admin', roleModuleAccess, adminTabVisibility, modules) &&
         !isSuperAdmin && (
         <SuperAdminScreen
           panelMode="admin"
@@ -597,6 +1003,23 @@ function FuelVisionApp() {
           masterData={masterData}
           userProfile={effectiveProfile}
           effectiveRole={effectiveRole}
+          requestedTab={requestedAdminTab}
+          onBlockedTabAccess={(tabId) =>
+            setAccessDeniedNotice({
+              title:
+                tabId === 'reportConfig'
+                  ? 'Access Denied — Report Configuration (Super Admin Only)'
+                  : tabId === 'cloudFunctions'
+                    ? 'Access Denied — Cloud Functions (Super Admin Only)'
+                    : 'Access Denied — Restricted Administrative Tab',
+              message:
+                tabId === 'reportConfig'
+                  ? 'Report Configuration is locked exclusively to Super Admin.'
+                  : tabId === 'cloudFunctions'
+                    ? 'Cloud Functions & Backend Mode controls are locked exclusively to Super Admin.'
+                    : `You do not have permission to access "${tabId}".`,
+            })
+          }
           onDataChanged={() => loadAllStationData(fbUser)}
         />
       )}
@@ -608,6 +1031,7 @@ function FuelVisionApp() {
           masterData={masterData}
           userProfile={effectiveProfile}
           effectiveRole={effectiveRole}
+          requestedTab={requestedAdminTab}
           onDataChanged={() => loadAllStationData(fbUser)}
         />
       )}

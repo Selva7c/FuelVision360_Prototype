@@ -68,12 +68,14 @@ jobs:
           npm run test:unit
           npm run test:load
 
-      - name: Install Pinned Firebase CLI (16.0.1) & Playwright CLI (0.1.22, Chromium)
+      - name: Install Pinned Firebase CLI (16.0.1) & Playwright CLI (0.1.22, Chrome for Testing)
         run: |
           npm install -g firebase-tools@16.0.1 @playwright/cli@0.1.22
           java -version
           firebase --version
-          npx playwright install --with-deps chromium
+          playwright-cli --version
+          playwright-cli install-browser chrome-for-testing --with-deps
+          playwright-cli install-browser --list
 
       # Gate 8: Firestore Security Rules Emulator suite
       - name: Gate 8 — Firestore security rules emulator tests

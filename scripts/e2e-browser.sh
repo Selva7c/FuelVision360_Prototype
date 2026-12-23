@@ -228,7 +228,7 @@ playwright-cli run-code "async page => {
     { label: 'Daily Summary', expectRegex: /51,315|20,000/i },
     { label: 'Lubricants', expectRegex: /2T Machine 1|Lubricant/i },
     { label: 'Reports & Audit', expectRegex: /1\. Daily Sales Report|16/i },
-    { label: 'Super Admin', expectRegex: /H\. Modules/i },
+    { label: 'Super Admin', expectRegex: /H\. Modules[\s\S]*Report Configuration \(16 Reports\)|Report Configuration \(16 Reports\)[\s\S]*H\. Modules/i },
   ];
 
   for (const sc of screenExpectations) {
@@ -245,6 +245,7 @@ playwright-cli run-code "async page => {
     }
   }
 
+  await page.locator('[data-testid="super-admin-vertical-nav"]').waitFor({ state: 'visible', timeout: 8000 });
   const darkBtn = page.locator('header button').filter({ hasText: /^Dark$/ }).first();
   await darkBtn.click();
   await page.waitForTimeout(400);
@@ -272,7 +273,7 @@ done
 playwright-cli resize 1440 900 >/dev/null
 sign_out_now
 
-echo "=== 4. Role 2: Admin (admin@durai.in) — Parity EXCEPT H. Modules ==="
+echo "=== 4. Role 2: Admin (admin@durai.in) — Parity EXCEPT H. Modules & Report Configuration ==="
 sign_in_as "admin@durai.in"
 playwright-cli run-code "async page => {
   await page.waitForSelector('text=Dashboard', { timeout: 15000 });
@@ -286,6 +287,18 @@ playwright-cli run-code "async page => {
   await page.waitForTimeout(800);
   const hModulesCount = await page.locator('button').filter({ hasText: /H\. Modules/i }).count();
   if (hModulesCount !== 0) throw new Error('Admin must NOT have H. Modules access!');
+  const reportConfigCount = await page.locator('button').filter({ hasText: /Report Configuration/i }).count();
+  if (reportConfigCount !== 0) throw new Error('Admin must NOT have Report Configuration tab access!');
+
+  // Deep-link guard: direct &tab=reportConfig navigation MUST be blocked with Guided Access Denied
+  await page.goto('${APP_URL}&tab=reportConfig');
+  await page.waitForSelector('[data-testid=\"access-denied-banner\"]', { timeout: 15000 });
+  const deniedText = await page.locator('[data-testid=\"access-denied-banner\"]').innerText();
+  if (!/Report Configuration|Super Admin|Action Restricted|Access Denied/i.test(deniedText)) {
+    throw new Error('Expected Guided Access Denied banner for Admin direct ?tab=reportConfig navigation!');
+  }
+  const reportConfigHeading = await page.locator('text=Authoritative 16-Report Inventory').count();
+  if (reportConfigHeading !== 0) throw new Error('Report Configuration content leaked to Admin via deep link!');
   console.log('ADMIN_E2E_PASS');
 }"
 sign_out_now
@@ -330,6 +343,154 @@ playwright-cli run-code "async page => {
   const adminCount = await page.locator('aside button, nav button').filter({ hasText: /Super Admin|Admin Config/i }).count();
   if (adminCount !== 0) throw new Error('Shift Operator must not see Admin nav!');
   console.log('OPERATOR_E2E_PASS');
+}"
+sign_out_now
+
+echo "=== 7b. Module Settings Save, Browser Reload Persistence, Disabled-Module Enforcement (Expenses, Lubricants, Credit Ledger), and Historical Data Preservation ==="
+sign_in_as "kumar.selva.c@gmail.com"
+playwright-cli run-code "async page => {
+  await page.waitForSelector('text=Dashboard', { timeout: 15000 });
+  await page.locator('aside button, nav button').filter({ hasText: 'Super Admin' }).first().click();
+  await page.waitForSelector('[data-testid=\"super-admin-vertical-nav\"]', { timeout: 10000 });
+  await page.locator('[data-testid=\"admin-tab-modules\"]').click();
+  await page.waitForSelector('[data-testid=\"save-module-settings-btn\"]', { timeout: 10000 });
+
+  for (const modKey of ['expenses', 'lubricants', 'creditLedger']) {
+    const toggle = page.locator('[data-testid=\"module-toggle-' + modKey + '\"]');
+    if (await toggle.isChecked()) {
+      await toggle.uncheck();
+    }
+  }
+  await page.locator('[data-testid=\"save-module-settings-btn\"]').click();
+  await page.waitForSelector('[data-testid=\"module-save-success\"]', { timeout: 15000 });
+
+  // Hard browser reload to verify Cloud Function persistence!
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('text=Dashboard', { timeout: 15000 });
+  await page.locator('aside button, nav button').filter({ hasText: 'Super Admin' }).first().click();
+  await page.waitForSelector('[data-testid=\"admin-tab-modules\"]', { timeout: 10000 });
+  await page.locator('[data-testid=\"admin-tab-modules\"]').click();
+  await page.waitForSelector('[data-testid=\"module-toggle-lubricants\"]', { timeout: 10000 });
+
+  for (const modKey of ['expenses', 'lubricants', 'creditLedger']) {
+    const isStillChecked = await page.locator('[data-testid=\"module-toggle-' + modKey + '\"]').isChecked();
+    if (isStillChecked) throw new Error('PERSISTENCE FAILURE: ' + modKey + ' reverted to checked after reload!');
+  }
+  const superAdminNavCount = await page.locator('aside button, nav button').filter({ hasText: 'Super Admin' }).count();
+  if (superAdminNavCount === 0) throw new Error('Super Admin lost Super Admin Console nav after toggling H. Modules!');
+
+  // Super Admin MUST still be able to configure disabled modules (e.g. Lubricants Catalog tab)
+  await page.locator('[data-testid=\"admin-tab-lubricantsCatalog\"]').click();
+  await page.waitForTimeout(500);
+  const lubeCatalogBody = await page.innerText('body');
+  if (!/Servo 4T 1L|Lubricants Catalog/i.test(lubeCatalogBody)) {
+    throw new Error('Super Admin must remain able to configure Lubricants Catalog while Lubricants module is disabled!');
+  }
+  console.log('SUPER_ADMIN_MODULE_SAVE_RELOAD_PERSIST_OK');
+}"
+sign_out_now
+
+sign_in_as "admin@durai.in"
+playwright-cli run-code "async page => {
+  await page.waitForSelector('text=Dashboard', { timeout: 15000 });
+  await page.waitForTimeout(1500);
+  const body = await page.innerText('body');
+  if (/failed collection|permission-denied|Missing or insufficient permissions/i.test(body)) {
+    throw new Error('Admin Dashboard showed permission error when Lubricants & Credit Ledger were disabled!');
+  }
+  for (const label of ['Expenses', 'Lubricants', 'Credit Ledger']) {
+    const cnt = await page.locator('aside button, nav button').filter({ hasText: new RegExp('^' + label + '$') }).count();
+    if (cnt !== 0) throw new Error('Disabled ' + label + ' module still appeared in Admin sidebar nav!');
+  }
+  const expensesCardCount = await page.locator('[data-testid=\"dashboard-card-expenses\"]').count();
+  if (expensesCardCount !== 0) throw new Error('Disabled Expenses KPI card still appeared on Admin Dashboard!');
+  const viewExpensesBtnCount = await page.locator('button').filter({ hasText: /View Expenses/i }).count();
+  if (viewExpensesBtnCount !== 0) throw new Error('Disabled View Expenses action still appeared on Admin Dashboard!');
+
+  // Deep-link guard: direct ?screen=expenses, ?screen=lubricants, and ?screen=creditLedger MUST all be blocked with Guided Error Alert
+  for (const sc of ['expenses', 'lubricants', 'creditLedger']) {
+    await page.goto('${APP_URL}&screen=' + sc);
+    await page.waitForSelector('[data-testid=\"access-denied-banner\"]', { timeout: 15000 });
+    const deniedText = await page.locator('[data-testid=\"access-denied-banner\"]').innerText();
+    if (!/Disabled|Super Admin|H\. Modules|Access Denied/i.test(deniedText)) {
+      throw new Error('Expected Guided Disabled Module banner when Admin navigated directly to ?screen=' + sc);
+    }
+  }
+  console.log('DISABLED_MODULES_FAIL_CLOSED_E2E_PASS');
+}"
+sign_out_now
+
+echo "=== 7c. Independent Enable/Reload Cycles for Lubricants & Credit Ledger, Unrelated Flag Preservation, and Historical Data Intact ==="
+sign_in_as "kumar.selva.c@gmail.com"
+playwright-cli run-code "async page => {
+  await page.waitForSelector('text=Dashboard', { timeout: 15000 });
+  await page.locator('aside button, nav button').filter({ hasText: 'Super Admin' }).first().click();
+  await page.waitForSelector('[data-testid=\"admin-tab-modules\"]', { timeout: 10000 });
+  await page.locator('[data-testid=\"admin-tab-modules\"]').click();
+
+  // Step 1: Enable Lubricants ONLY -> Save -> Reload -> verify Lubricants=ON while Credit Ledger=OFF & Expenses=OFF
+  await page.locator('[data-testid=\"module-toggle-lubricants\"]').check();
+  await page.locator('[data-testid=\"save-module-settings-btn\"]').click();
+  await page.waitForSelector('[data-testid=\"module-save-success\"]', { timeout: 15000 });
+
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('text=Dashboard', { timeout: 15000 });
+  await page.locator('aside button, nav button').filter({ hasText: 'Super Admin' }).first().click();
+  await page.waitForSelector('[data-testid=\"admin-tab-modules\"]', { timeout: 10000 });
+  await page.locator('[data-testid=\"admin-tab-modules\"]').click();
+  if (!(await page.locator('[data-testid=\"module-toggle-lubricants\"]').isChecked())) {
+    throw new Error('Lubricants failed to persist ENABLED after reload!');
+  }
+  if (await page.locator('[data-testid=\"module-toggle-creditLedger\"]').isChecked()) {
+    throw new Error('Enabling Lubricants unexpectedly altered Credit Ledger flag!');
+  }
+  if (await page.locator('[data-testid=\"module-toggle-expenses\"]').isChecked()) {
+    throw new Error('Enabling Lubricants unexpectedly altered Expenses flag!');
+  }
+
+  // Step 2: Enable Credit Ledger -> Save -> Reload -> verify BOTH Lubricants=ON & Credit Ledger=ON while Expenses=OFF
+  await page.locator('[data-testid=\"module-toggle-creditLedger\"]').check();
+  await page.locator('[data-testid=\"save-module-settings-btn\"]').click();
+  await page.waitForSelector('[data-testid=\"module-save-success\"]', { timeout: 15000 });
+
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('text=Dashboard', { timeout: 15000 });
+  await page.locator('aside button, nav button').filter({ hasText: 'Super Admin' }).first().click();
+  await page.waitForSelector('[data-testid=\"admin-tab-modules\"]', { timeout: 10000 });
+  await page.locator('[data-testid=\"admin-tab-modules\"]').click();
+  if (!(await page.locator('[data-testid=\"module-toggle-lubricants\"]').isChecked())) {
+    throw new Error('Lubricants lost ENABLED state when Credit Ledger was enabled!');
+  }
+  if (!(await page.locator('[data-testid=\"module-toggle-creditLedger\"]').isChecked())) {
+    throw new Error('Credit Ledger failed to persist ENABLED after reload!');
+  }
+  if (await page.locator('[data-testid=\"module-toggle-expenses\"]').isChecked()) {
+    throw new Error('Enabling Credit Ledger unexpectedly altered Expenses flag!');
+  }
+
+  // Step 3: Click Save again without changes -> idempotent save succeeds cleanly!
+  await page.locator('[data-testid=\"save-module-settings-btn\"]').click();
+  await page.waitForSelector('[data-testid=\"module-save-success\"]', { timeout: 15000 });
+  const idempMsg = await page.locator('[data-testid=\"module-save-success\"]').innerText();
+  if (!/already up to date/i.test(idempMsg)) {
+    throw new Error('Expected idempotent unchanged confirmation message, got: ' + idempMsg);
+  }
+
+  // Step 4: Verify historical Credit Ledger & Lubricants records survived full disable/enable cycle
+  await page.locator('aside button, nav button').filter({ hasText: 'Credit Ledger' }).first().click();
+  await page.waitForTimeout(1000);
+  const creditBody = await page.innerText('body');
+  if (!/ABC Fleet Logistics/i.test(creditBody)) {
+    throw new Error('Historical Credit Ledger record lost after disable/re-enable cycle!');
+  }
+
+  await page.locator('aside button, nav button').filter({ hasText: 'Lubricants' }).first().click();
+  await page.waitForTimeout(1000);
+  const lubeBody = await page.innerText('body');
+  if (!/2T Machine 1/i.test(lubeBody)) {
+    throw new Error('Historical Lubricants record lost after disable/re-enable cycle!');
+  }
+  console.log('MODULE_REENABLE_HISTORICAL_DATA_INTACT_OK');
 }"
 sign_out_now
 

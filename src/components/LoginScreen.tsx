@@ -15,6 +15,8 @@ import {
   firebaseProjectId,
   isFirebaseConfigured,
 } from '../firebase';
+import { resolveGuidedError, type GuidedError } from '../utils/errorCatalog';
+import { GuidedErrorAlert } from './GuidedErrorAlert';
 import { useTheme } from './AppShell';
 
 interface LoginScreenProps {
@@ -35,27 +37,41 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [guidedAuthError, setGuidedAuthError] = useState<GuidedError | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [showEmailConsoleGuide, setShowEmailConsoleGuide] = useState(false);
   const [showDomainConsoleGuide, setShowDomainConsoleGuide] = useState(false);
 
+  const setAuthError = (err: unknown, fallbackMessage?: string) => {
+    const resolved = resolveGuidedError(fallbackMessage || err, {
+      screen: 'login',
+      operation: 'firebase_auth',
+    });
+    setGuidedAuthError(resolved);
+    setErrorMsg(fallbackMessage || resolved.problem);
+  };
+
   const handleEmailAuth = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
+    setGuidedAuthError(null);
     setInfoMsg(null);
     setShowEmailConsoleGuide(false);
 
     const trimmedEmail = email.trim();
     if (!trimmedEmail || !password) {
-      setErrorMsg('Please enter both your email address and password.');
+      setAuthError(
+        'Please enter both your email address and password.',
+        'Please enter both your email address and password.'
+      );
       return;
     }
     if (mode === 'register' && password.length < 6) {
-      setErrorMsg('Password must be at least 6 characters.');
+      setAuthError('Password must be at least 6 characters.', 'Password must be at least 6 characters.');
       return;
     }
     if (mode === 'register' && !displayName.trim()) {
-      setErrorMsg('Please enter the staff member full name.');
+      setAuthError('Please enter the staff member full name.', 'Please enter the staff member full name.');
       return;
     }
 
@@ -75,17 +91,21 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       const code = (err as { code?: string })?.code || '';
       if (code === 'auth/operation-not-allowed') {
         setShowEmailConsoleGuide(true);
-        setErrorMsg(
+        setAuthError(
+          err,
           'Email/Password sign-in is not enabled yet in your Firebase project. Enable it in Firebase Console or use Sign in with Google below.'
         );
       } else if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
-        setErrorMsg('Invalid email or password. Check your credentials or register a new staff account.');
+        setAuthError(
+          err,
+          'Invalid email or password. Check your credentials or register a new staff account.'
+        );
       } else if (code === 'auth/email-already-in-use') {
-        setErrorMsg('An account with this email already exists. Switch to Sign In instead.');
+        setAuthError(err, 'An account with this email already exists. Switch to Sign In instead.');
       } else if (code === 'auth/invalid-email') {
-        setErrorMsg('Please enter a valid email address.');
+        setAuthError(err, 'Please enter a valid email address.');
       } else {
-        setErrorMsg(err instanceof Error ? err.message : 'Authentication failed.');
+        setAuthError(err);
       }
     } finally {
       setBusy(false);
@@ -94,6 +114,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
   const handleGoogleSignIn = async () => {
     setErrorMsg(null);
+    setGuidedAuthError(null);
     setInfoMsg(null);
     setShowEmailConsoleGuide(false);
     setShowDomainConsoleGuide(false);
@@ -105,17 +126,18 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     } catch (err: unknown) {
       const code = (err as { code?: string })?.code || '';
       if (code === 'auth/popup-closed-by-user') {
-        setErrorMsg('Google sign-in popup was closed before completing.');
+        setAuthError(err, 'Google sign-in popup was closed before completing.');
       } else if (code === 'auth/popup-blocked') {
-        setErrorMsg('Popup was blocked by the browser. Please allow popups for this site and try again.');
+        setAuthError(err, 'Popup was blocked by the browser. Please allow popups for this site and try again.');
       } else if (code === 'auth/unauthorized-domain') {
         const currentHost = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
         setShowDomainConsoleGuide(true);
-        setErrorMsg(
+        setAuthError(
+          err,
           `Google Sign-In is blocked because "${currentHost}" is not yet in Firebase Authorized Domains for project "${firebaseProjectId}". Add this domain in Firebase Console (steps below) or sign in with Email & Password.`
         );
       } else {
-        setErrorMsg(err instanceof Error ? err.message : 'Google sign-in failed.');
+        setAuthError(err);
       }
     } finally {
       setBusy(false);
@@ -126,11 +148,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     if (!unverifiedUser) return;
     setBusy(true);
     setErrorMsg(null);
+    setGuidedAuthError(null);
     try {
       await sendEmailVerification(unverifiedUser);
       setInfoMsg(`Verification link resent to ${unverifiedUser.email}.`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Could not send verification email.');
+      setAuthError(err, 'Could not send verification email.');
     } finally {
       setBusy(false);
     }
@@ -361,12 +384,22 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             </button>
           </div>
 
-          {errorMsg && (
+          {guidedAuthError ? (
+            <GuidedErrorAlert
+              error={guidedAuthError}
+              variant="inline"
+              onDismiss={() => {
+                setGuidedAuthError(null);
+                setErrorMsg(null);
+              }}
+              className="mb-4"
+            />
+          ) : errorMsg ? (
             <div className="mb-4 p-3 bg-red-50 border border-red-200 rounded-md flex items-start gap-2 text-xs text-red-700">
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
               <span>{errorMsg}</span>
             </div>
-          )}
+          ) : null}
 
           {showEmailConsoleGuide && (
             <div className="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-md text-xs text-amber-900 space-y-1">

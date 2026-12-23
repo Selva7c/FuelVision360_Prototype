@@ -11,7 +11,7 @@
     "lint": "tsc --noEmit",
     "lint:rules": "eslint firestore.rules",
     "build:functions": "npm --prefix functions run build",
-    "test:unit": "tsx --test src/utils/calculations.test.ts src/tests/rbac.test.ts src/tests/staff.test.ts src/tests/reports.test.ts src/tests/financial.test.ts src/tests/concurrency.test.ts src/tests/workbookOoxml.test.ts",
+    "test:unit": "tsx --test src/utils/calculations.test.ts src/tests/rbac.test.ts src/tests/staff.test.ts src/tests/reports.test.ts src/tests/financial.test.ts src/tests/concurrency.test.ts src/tests/workbookOoxml.test.ts src/tests/errorResolution.test.ts src/tests/tankMappingGuidance.test.ts",
     "test:load": "tsx --test src/tests/loadPerformance.test.ts",
     "test:rules": "firebase emulators:exec --only firestore --project master-woodland-ww2pc \"npx tsx --test src/tests/firestoreRules.test.ts\"",
     "test:functions": "npm run build:functions && firebase emulators:exec --only auth,firestore,functions --project master-woodland-ww2pc \"npx tsx --test src/tests/functionsEmulator.test.ts\"",

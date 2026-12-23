@@ -476,12 +476,112 @@ test('Scenarios 1-6, 19, 23 & 25: Auth guards, deactivation, bootstrap SA, role 
   );
   const modRes = await httpsCallable(boot.fns, 'updateStationModulesSuperAdminOnly')({
     stationId: STATION_ID,
-    modules: { dashboard: true, retail: true, lubricants: true },
+    modules: { lubricants: true },
     reason: 'Enable lubricants module for production pilot',
+    idempotencyKey: 'mod_lube_enable_1',
   });
-  assert.equal((modRes.data as { ok: boolean }).ok, true, 'Scenario 4/19b (Bootstrap SA allowed H. Modules)');
+  const modPayload = modRes.data as {
+    ok: boolean;
+    modules: Record<string, boolean>;
+    configVersion: number;
+    unchanged?: boolean;
+    changedKeys?: string[];
+  };
+  assert.equal(modPayload.ok, true, 'Scenario 4/19b (Bootstrap SA allowed H. Modules)');
+  assert.equal(modPayload.unchanged, false);
+  assert.equal(modPayload.modules.lubricants, true);
+  // Unrelated existing module settings MUST be preserved when updating a subset!
+  assert.equal(modPayload.modules.dashboard, true, 'Unrelated dashboard flag must be preserved');
+  assert.equal(modPayload.modules.retail, true, 'Unrelated retail flag must be preserved');
+  assert.equal(modPayload.modules.creditLedger, false, 'Credit Ledger remains false by default');
+  assert.ok(modPayload.configVersion >= 2, 'configVersion must increment on save');
   const cfgAfter = await adminGetDoc('stationConfig', STATION_ID);
   assert.equal((cfgAfter?.modules as Record<string, boolean>)?.lubricants, true);
+  assert.equal((cfgAfter?.modules as Record<string, boolean>)?.dashboard, true);
+
+  const auditsAfterEnableLube = (await adminListCollection('auditLogs')).filter(
+    (a) => a.data.operation === 'update_station_modules'
+  );
+  assert.equal(auditsAfterEnableLube.length, 1, 'Enabling Lubricants must create exactly 1 server audit log entry');
+
+  // Idempotency Check A: Exact retry with same idempotencyKey MUST succeed with unchanged=true, NO version bump, NO duplicate audit!
+  const retrySameKey = await httpsCallable(boot.fns, 'updateStationModulesSuperAdminOnly')({
+    stationId: STATION_ID,
+    modules: { lubricants: true },
+    reason: 'Retry same idempotency key',
+    idempotencyKey: 'mod_lube_enable_1',
+  });
+  const retrySameKeyData = retrySameKey.data as { ok: boolean; configVersion: number; unchanged?: boolean };
+  assert.equal(retrySameKeyData.ok, true);
+  assert.equal(retrySameKeyData.unchanged, true, 'Duplicate idempotencyKey retry must report unchanged=true');
+  assert.equal(retrySameKeyData.configVersion, modPayload.configVersion, 'Retry must NOT bump configVersion');
+
+  // Idempotency Check B: Re-submitting identical unchanged module flags with a new key MUST also be a clean no-op!
+  const retryUnchanged = await httpsCallable(boot.fns, 'updateStationModulesSuperAdminOnly')({
+    stationId: STATION_ID,
+    modules: { lubricants: true },
+    reason: 'Re-submit unchanged flags',
+    idempotencyKey: 'mod_lube_enable_2',
+  });
+  const retryUnchangedData = retryUnchanged.data as { ok: boolean; configVersion: number; unchanged?: boolean };
+  assert.equal(retryUnchangedData.ok, true);
+  assert.equal(retryUnchangedData.unchanged, true, 'Unchanged module flags save must report unchanged=true');
+  assert.equal(retryUnchangedData.configVersion, modPayload.configVersion, 'Unchanged save must NOT bump configVersion');
+
+  const auditsAfterRetries = (await adminListCollection('auditLogs')).filter(
+    (a) => a.data.operation === 'update_station_modules'
+  );
+  assert.equal(auditsAfterRetries.length, 1, 'Idempotent retries MUST NOT create duplicate audit log entries');
+
+  // Disable Lubricants -> Enable Credit Ledger -> Disable Credit Ledger (verifying unrelated flags remain untouched)
+  const disableLubeRes = await httpsCallable(boot.fns, 'updateStationModulesSuperAdminOnly')({
+    stationId: STATION_ID,
+    modules: { lubricants: false },
+    reason: 'Disable lubricants after pilot',
+    idempotencyKey: 'mod_lube_disable_1',
+  });
+  const disableLubeData = disableLubeRes.data as { ok: boolean; modules: Record<string, boolean>; configVersion: number; unchanged?: boolean };
+  assert.equal(disableLubeData.ok, true);
+  assert.equal(disableLubeData.unchanged, false);
+  assert.equal(disableLubeData.modules.lubricants, false);
+  assert.equal(disableLubeData.modules.creditLedger, false);
+  assert.equal(disableLubeData.configVersion, modPayload.configVersion + 1);
+
+  const enableCreditOnlyRes = await httpsCallable(boot.fns, 'updateStationModulesSuperAdminOnly')({
+    stationId: STATION_ID,
+    modules: { creditLedger: true },
+    reason: 'Enable credit ledger independently',
+    idempotencyKey: 'mod_credit_enable_1',
+  });
+  const enableCreditData = enableCreditOnlyRes.data as { ok: boolean; modules: Record<string, boolean>; configVersion: number };
+  assert.equal(enableCreditData.modules.creditLedger, true);
+  assert.equal(enableCreditData.modules.lubricants, false, 'Enabling Credit Ledger must NOT re-enable Lubricants');
+  assert.equal(enableCreditData.modules.retail, true, 'Unrelated retail flag must remain preserved');
+
+  const disableCreditRes = await httpsCallable(boot.fns, 'updateStationModulesSuperAdminOnly')({
+    stationId: STATION_ID,
+    modules: { creditLedger: false },
+    reason: 'Disable credit ledger cleanly',
+    idempotencyKey: 'mod_credit_disable_1',
+  });
+  const disableCreditData = disableCreditRes.data as { ok: boolean; modules: Record<string, boolean> };
+  assert.equal(disableCreditData.modules.creditLedger, false);
+  assert.equal(disableCreditData.modules.lubricants, false);
+
+  const auditsAfterFullCycle = (await adminListCollection('auditLogs')).filter(
+    (a) => a.data.operation === 'update_station_modules'
+  );
+  assert.equal(auditsAfterFullCycle.length, 4, 'Exactly 4 real module transitions must produce 4 audit log entries');
+
+  // Unknown module keys MUST be rejected with invalid-argument
+  await expectCallableCode(
+    httpsCallable(boot.fns, 'updateStationModulesSuperAdminOnly')({
+      stationId: STATION_ID,
+      modules: { unknownHackModule: true },
+    }),
+    ['invalid-argument'],
+    'Scenario 19c (unknown module key rejected)'
+  );
 
   // Scenario 5: Role escalation prevention (Admin cannot promote to super_admin or touch super_admin; Operator denied)
   await expectCallableCode(
@@ -948,8 +1048,32 @@ test('Scenarios 13, 14, 15, 21: Credit settlement, TRUE concurrent ₹800+₹800
     recordVersion: 1,
   });
 
+  const boot = await signInAs('kumar.selva.c@gmail.com');
   const sup = await signInAs('sup@durai.in');
   const own = await signInAs('owner@durai.in');
+
+  // Module Guard: Credit Ledger is disabled by default -> postCreditSettlement MUST fail closed!
+  await expectCallableCode(
+    httpsCallable(sup.fns, 'postCreditSettlement')({
+      stationId: STATION_ID,
+      businessDate: TODAY_IST,
+      customerId: 'cust_active',
+      customerName: 'ABC Fleet Logistics',
+      amount: 100,
+      paymentModeName: 'Cash',
+      idempotencyKey: 'disabled_credit_mod_1',
+    }),
+    ['failed-precondition'],
+    'Module Guard (postCreditSettlement rejected while creditLedger disabled)'
+  );
+
+  // Super Admin enables Credit Ledger via trusted Cloud Function -> credit settlement now allowed
+  const enableCreditRes = await httpsCallable(boot.fns, 'updateStationModulesSuperAdminOnly')({
+    stationId: STATION_ID,
+    modules: { creditLedger: true },
+    reason: 'Enable Credit Ledger for fleet billing test',
+  });
+  assert.equal((enableCreditRes.data as { ok: boolean; modules: Record<string, boolean> }).modules.creditLedger, true);
 
   // Scenario 15a: Over-settlement (> ₹1,000) blocked
   await expectCallableCode(

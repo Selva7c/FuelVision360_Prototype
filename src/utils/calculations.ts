@@ -17,7 +17,9 @@ import type {
   Lubricant2TMeterReading,
   LubricantProduct,
   LubricantTransaction,
+  ModuleConfig,
   PettyCashMovement,
+  ReportTypeId,
   RetailNozzleReading,
   RetailTransaction,
   StockAdjustment,
@@ -2135,6 +2137,7 @@ export type PermissionKey =
   | 'config.guides'
   | 'config.rolesPermissions'
   | 'config.modules' // SUPER ADMIN ONLY — Admin strictly excluded
+  | 'config.cloudFunctions' // SUPER ADMIN ONLY — Admin strictly excluded
   | 'system.errorLog' // SUPER ADMIN ONLY — Admin strictly excluded
   // Staff management
   | 'staff.view'
@@ -2225,7 +2228,6 @@ const ADMIN_PERMISSIONS: PermissionKey[] = [
   'config.paymentModes',
   'config.expenseCategories',
   'config.generalSettings',
-  'config.reportConfiguration',
   'config.guides',
   'config.rolesPermissions',
   'system.errorLog',
@@ -2237,8 +2239,9 @@ const ADMIN_PERMISSIONS: PermissionKey[] = [
   'edit.lockedRecordOverride',
   'edit.approvedExpenses',
   'delete.approvedRecords',
-  // STRICT EXCLUSIONS for Admin (Correction 1):
-  // - NO config.modules (H. Modules is the ONLY functional exclusion for Admin)
+  // STRICT EXCLUSIONS for Admin:
+  // - NO config.modules (H. Modules is strictly Super Admin-only)
+  // - NO config.reportConfiguration (Report Configuration is strictly Super Admin-only)
   // - NO screen.superAdmin (Admin uses Admin Console)
   // - NO staff.assignSuperAdmin (separate highest-privilege identity security safeguard)
 ];
@@ -2247,6 +2250,8 @@ const SUPER_ADMIN_PERMISSIONS: PermissionKey[] = [
   ...ADMIN_PERMISSIONS,
   'screen.superAdmin',
   'config.modules',
+  'config.cloudFunctions',
+  'config.reportConfiguration',
   'staff.assignSuperAdmin',
 ];
 
@@ -2291,7 +2296,7 @@ export function hasPermission(role: UserRole, permission: PermissionKey): boolea
   return ROLE_PERMISSION_MATRIX[role]?.has(permission) ?? false;
 }
 
-export const SUPER_ADMIN_ONLY_TABS: readonly AdminTabId[] = ['modules'] as const;
+export const SUPER_ADMIN_ONLY_TABS: readonly AdminTabId[] = ['modules', 'reportConfig', 'cloudFunctions'] as const;
 
 export const ADMIN_TOGGLEABLE_TABS: Array<{ id: AdminTabId; label: string; description: string }> = [
   { id: 'station', label: 'A. Station Details', description: 'Station name, HPCL dealer code, address, contact details' },
@@ -2306,7 +2311,6 @@ export const ADMIN_TOGGLEABLE_TABS: Array<{ id: AdminTabId; label: string; descr
   { id: 'general', label: 'I. General Settings', description: 'Currency, date format, petty cash float, non-operating days, disclaimers' },
   { id: 'staffAudit', label: 'Staff & Audit Log', description: 'Shared staff directory, role assignments (up to Admin), audit logs' },
   { id: 'rolesPermissions', label: 'Roles & Responsibilities', description: 'Role matrix and responsibility reference' },
-  { id: 'reportConfig', label: 'Report Configuration (16 Reports)', description: 'Configure report roles, export formats, approval gates & DRAFT watermarks' },
   { id: 'errorLog', label: 'System Error Log', description: 'Diagnostic error telemetry, root-cause explanations & recommended fixes' },
   { id: 'productGuide', label: 'Product Guide & Formulas', description: 'Interactive formulas, worked examples, and calculator' },
   { id: 'screenFlow', label: 'Screen Flow & Usage Guide', description: 'Interactive clickable workflow diagram and screen walkthroughs' },
@@ -2397,7 +2401,7 @@ export const MODULE_ROLE_MATRIX_ROWS: readonly ModuleRoleMatrixRow[] = [
     screenId: 'reports',
   },
 
-  // Admin Console Modules (All 17 modules accessible to Admin & Super Admin)
+  // Admin Console Modules (All 16 non-exclusive modules accessible to Admin & Super Admin)
   ...ADMIN_TOGGLEABLE_TABS.map(
     (tab): ModuleRoleMatrixRow => ({
       key: `adminTab:${tab.id}`,
@@ -2408,13 +2412,27 @@ export const MODULE_ROLE_MATRIX_ROWS: readonly ModuleRoleMatrixRow[] = [
     })
   ),
 
-  // Super Admin Exclusive Module (H. Modules is the ONLY functional exclusion for Admin)
+  // Super Admin Exclusive Modules (H. Modules and Report Configuration are strictly Super Admin-only)
   {
     key: 'adminTab:modules',
     label: 'H. Modules (Global Station Switches)',
     description: 'Enable/disable operational modules globally for the entire station (Super Admin exclusive)',
     category: 'super_admin_only',
     adminTabId: 'modules',
+  },
+  {
+    key: 'adminTab:reportConfig',
+    label: 'Report Configuration (16 Reports)',
+    description: 'Configure report roles, export formats, approval gates & DRAFT watermarks (Super Admin exclusive)',
+    category: 'super_admin_only',
+    adminTabId: 'reportConfig',
+  },
+  {
+    key: 'adminTab:cloudFunctions',
+    label: 'Cloud Functions',
+    description: 'Enable or disable Firebase Cloud Functions backend mode vs Firestore Security Rules (Super Admin exclusive)',
+    category: 'super_admin_only',
+    adminTabId: 'cloudFunctions',
   },
 ] as const;
 
@@ -2427,7 +2445,118 @@ export const CONFIGURABLE_ROLES: readonly ConfigurableRole[] = [
 
 const SUPER_ADMIN_ONLY_MODULE_KEYS = new Set<ConfigurableModuleKey>([
   'adminTab:modules',
+  'adminTab:reportConfig',
+  'adminTab:cloudFunctions',
 ]);
+
+/**
+ * Resolves whether Firebase Cloud Functions execution mode is enabled for a station.
+ * - Explicit boolean in stationConfig always wins.
+ * - When unset: defaults to `false` (Option A — Firestore Security Rules mode) in live/published
+ *   environments so Google AI Studio Spark projects work immediately with zero billing setup,
+ *   and `true` inside local Firebase Emulators where Cloud Functions are running.
+ */
+export function resolveCloudFunctionsEnabled(
+  config?: { cloudFunctionsEnabled?: boolean } | null,
+  isEmulator = false
+): boolean {
+  if (typeof config?.cloudFunctionsEnabled === 'boolean') {
+    return config.cloudFunctionsEnabled;
+  }
+  return Boolean(isEmulator);
+}
+
+export const ALL_STATION_MODULE_KEYS: readonly (keyof ModuleConfig)[] = [
+  'dashboard',
+  'retail',
+  'tankStock',
+  'collections',
+  'creditLedger',
+  'cashDenominations',
+  'expenses',
+  'dailySummary',
+  'reports',
+  'lubricants',
+] as const;
+
+export const FAIL_CLOSED_MODULE_CONFIG: ModuleConfig = {
+  dashboard: false,
+  retail: false,
+  tankStock: false,
+  collections: false,
+  creditLedger: false,
+  cashDenominations: false,
+  expenses: false,
+  dailySummary: false,
+  reports: false,
+  lubricants: false,
+};
+
+/**
+ * Fail-closed station module hydration:
+ * Every module flag MUST be explicitly `=== true` to be considered enabled.
+ * Missing, undefined, null, or false flags ALWAYS resolve to `false`.
+ */
+export function resolveStationModulesFailClosed(
+  rawModules?: Partial<ModuleConfig> | null
+): ModuleConfig {
+  if (!rawModules || typeof rawModules !== 'object') {
+    return { ...FAIL_CLOSED_MODULE_CONFIG };
+  }
+  return {
+    dashboard: rawModules.dashboard === true,
+    retail: rawModules.retail === true,
+    tankStock: rawModules.tankStock === true,
+    collections: rawModules.collections === true,
+    creditLedger: rawModules.creditLedger === true,
+    cashDenominations: rawModules.cashDenominations === true,
+    expenses: rawModules.expenses === true,
+    dailySummary: rawModules.dailySummary === true,
+    reports: rawModules.reports === true,
+    lubricants: rawModules.lubricants === true,
+  };
+}
+
+/**
+ * Fail-closed check for a single station module toggle.
+ */
+export function isStationModuleEnabled(
+  modules: Partial<ModuleConfig> | null | undefined,
+  moduleKey: keyof ModuleConfig
+): boolean {
+  return Boolean(modules && modules[moduleKey] === true);
+}
+
+/**
+ * Maps operational reports to their backing station module so disabled modules
+ * fail-closed hide corresponding reports in ReportsScreen.
+ */
+export const REPORT_TO_STATION_MODULE_MAP: Partial<Record<ReportTypeId, keyof ModuleConfig>> = {
+  daily_sales: 'retail',
+  monthly_ms: 'retail',
+  monthly_hsd: 'retail',
+  combined_fuel: 'retail',
+  day_wise_register: 'retail',
+  nozzle_wise_register: 'retail',
+  payment_mode_collections: 'collections',
+  cash_denomination: 'cashDenominations',
+  expense_register: 'expenses',
+  daily_closing_reconciliation: 'dailySummary',
+  tank_stock_dip_reconciliation: 'tankStock',
+  tanker_receipt_register: 'tankStock',
+  credit_ledger_statement: 'creditLedger',
+  lubricants_stock_sales: 'lubricants',
+};
+
+export function isReportAllowedByStationModules(
+  reportId: ReportTypeId,
+  modules: Partial<ModuleConfig> | null | undefined
+): boolean {
+  if (!isStationModuleEnabled(modules, 'reports')) return false;
+  const requiredModule = REPORT_TO_STATION_MODULE_MAP[reportId];
+  if (!requiredModule) return true;
+  return isStationModuleEnabled(modules, requiredModule);
+}
 
 export function getDefaultModuleAccessForRole(
   role: UserRole,
@@ -2467,8 +2596,9 @@ export function isModuleEnabledForRole(
 
 /**
  * Determines whether `actorRole` is allowed to toggle `moduleKey` for `targetRole` in the Roles x Modules Matrix.
- * - Super Admin & Admin: full functional parity across all non-exclusive modules for Shift Operator,
- *   Supervisor/Manager, Owner, and Admin — NEVER `super_admin` column and NEVER `adminTab:modules` (H. Modules).
+ * - Super Admin & Admin: full parity across all non-exclusive modules for Shift Operator,
+ *   Supervisor/Manager, Owner, and Admin — NEVER `super_admin` column and NEVER Super Admin-exclusive
+ *   modules (`adminTab:modules`, `adminTab:reportConfig`).
  * - Other roles: read-only / no access.
  */
 export function canActorEditModuleForRole(
@@ -2488,13 +2618,15 @@ export function extractAdminTabVisibilityFromRoleMatrix(
   roleModuleAccess?: RoleModuleAccessMap,
   fallback?: AdminTabVisibilityMap
 ): AdminTabVisibilityMap {
-  const result: AdminTabVisibilityMap = { ...(fallback || {}) };
+  const result: AdminTabVisibilityMap = {};
   for (const tab of ADMIN_TOGGLEABLE_TABS) {
     const key: ConfigurableModuleKey = `adminTab:${tab.id}`;
     const explicit = roleModuleAccess?.admin?.[key];
     if (typeof explicit === 'boolean') {
       result[tab.id] = explicit;
-    } else if (typeof result[tab.id] !== 'boolean') {
+    } else if (fallback && typeof fallback[tab.id] === 'boolean') {
+      result[tab.id] = fallback[tab.id] as boolean;
+    } else {
       result[tab.id] = true;
     }
   }
@@ -2505,16 +2637,27 @@ export function canAccessScreen(
   role: UserRole,
   screenId: AppScreenId,
   roleModuleAccess?: RoleModuleAccessMap,
-  adminTabVisibility?: AdminTabVisibilityMap
+  adminTabVisibility?: AdminTabVisibilityMap,
+  stationModules?: Partial<ModuleConfig> | null
 ): boolean {
-  if (role === 'super_admin') return true;
-  if (screenId === 'superAdmin') return false;
+  if (screenId === 'superAdmin') return role === 'super_admin';
   if (screenId === 'admin') {
+    if (role === 'super_admin') return true;
     // Admin or any role granted at least one Admin Console tab in the Modules x Roles Matrix
     return ADMIN_TOGGLEABLE_TABS.some((tab) =>
       isModuleEnabledForRole(role, `adminTab:${tab.id}`, roleModuleAccess, adminTabVisibility)
     );
   }
+
+  // Fail-closed global station module enforcement: when stationModules is provided,
+  // a disabled or missing module flag hides the screen completely.
+  if (stationModules !== undefined) {
+    if (!isStationModuleEnabled(stationModules, screenId)) {
+      return false;
+    }
+  }
+
+  if (role === 'super_admin') return true;
 
   const screenPermMap: Record<Exclude<AppScreenId, 'admin' | 'superAdmin'>, PermissionKey> = {
     dashboard: 'screen.dashboard',
@@ -2544,8 +2687,8 @@ export function canAccessAdminTab(
   roleModuleAccess?: RoleModuleAccessMap
 ): boolean {
   if (role === 'super_admin') return true;
-  // H. Modules is the ONLY functional exclusion for Admin
-  if (tabId === 'modules') return false;
+  // H. Modules and Report Configuration are strictly Super Admin-only
+  if (SUPER_ADMIN_ONLY_TABS.includes(tabId)) return false;
   return isModuleEnabledForRole(role, `adminTab:${tabId}`, roleModuleAccess, adminTabVisibility);
 }
 
@@ -2735,9 +2878,9 @@ export function canApproveSubmittedRecord(
 }
 
 /**
- * Protected field editability aligned with Correction 1:
- * - 'module_toggles' (H. Modules) is strictly Super Admin-only.
- * - All other administrative/master/report/rate fields are editable by both Super Admin and Admin.
+ * Protected field editability:
+ * - 'module_toggles' (H. Modules) and 'report_config_fields' (Report Configuration) are strictly Super Admin-only.
+ * - All other administrative/master/rate fields are editable by both Super Admin and Admin.
  */
 export type SuperAdminProtectedField =
   | 'retail_selling_rate'
@@ -2755,7 +2898,7 @@ export function isSuperAdminEditableOnly(role: UserRole): boolean {
 }
 
 export function canEditProtectedField(role: UserRole, field: SuperAdminProtectedField): boolean {
-  if (field === 'module_toggles') {
+  if (field === 'module_toggles' || field === 'report_config_fields') {
     return role === 'super_admin';
   }
   return role === 'super_admin' || role === 'admin';
@@ -2818,6 +2961,35 @@ export class DuplicateIdempotencyError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'DuplicateIdempotencyError';
+  }
+}
+
+export class AuthenticationRequiredError extends Error {
+  readonly code = 'UNAUTHENTICATED';
+  constructor(message: string) {
+    super(message);
+    this.name = 'AuthenticationRequiredError';
+  }
+}
+
+export class InvalidConfigurationError extends Error {
+  readonly code = 'INVALID_ARGUMENT';
+  constructor(message: string) {
+    super(message);
+    this.name = 'InvalidConfigurationError';
+  }
+}
+
+export class BackendFunctionError extends Error {
+  readonly code: string;
+  readonly functionName: string;
+  readonly originalCode: string;
+  constructor(functionName: string, originalCode: string, message: string) {
+    super(message);
+    this.name = 'BackendFunctionError';
+    this.functionName = functionName;
+    this.originalCode = originalCode;
+    this.code = originalCode || 'functions/internal';
   }
 }
 

@@ -26,8 +26,15 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { canAccessScreen, getStationTodayISO, ROLE_LABELS } from '../utils/calculations';
+import { canAccessScreen, getStationTodayISO, isStationModuleEnabled, ROLE_LABELS } from '../utils/calculations';
 import { recordSystemError } from '../services/firestoreService';
+import {
+  resolveGuidedError,
+  type GuidedError,
+  type GuidedErrorContext,
+  type GuidedNavigationTarget,
+} from '../utils/errorCatalog';
+import { GuidedErrorAlert } from './GuidedErrorAlert';
 import type {
   AdminTabVisibilityMap,
   AppScreenId,
@@ -165,10 +172,10 @@ export const AppShell: React.FC<AppShellProps> = ({
   };
 
   const visibleNav = NAV_ITEMS.filter((item) => {
-    if (!canAccessScreen(effectiveRole, item.id, roleModuleAccess, adminTabVisibility)) return false;
+    if (!canAccessScreen(effectiveRole, item.id, roleModuleAccess, adminTabVisibility, modules)) return false;
     // Super Admin uses the Super Admin panel (avoid showing duplicate Admin tab for Super Admin, while Admin gets Admin Panel)
     if (item.id === 'admin' && effectiveRole === 'super_admin') return false;
-    if (item.moduleKey && modules[item.moduleKey] === false) return false;
+    if (item.moduleKey && !isStationModuleEnabled(modules, item.moduleKey)) return false;
     return true;
   });
 
@@ -500,12 +507,33 @@ export interface ScopedToast {
   scope: ToastScope;
   type: ToastType;
   text: string;
+  guidedError?: GuidedError;
   createdAt: number;
+}
+
+export interface ErrorGuidanceRuntimeContext {
+  role?: UserRole;
+  modules?: Partial<ModuleConfig> | null;
+  roleModuleAccess?: RoleModuleAccessMap;
+  adminTabVisibility?: AdminTabVisibilityMap;
+  onNavigate?: (target: GuidedNavigationTarget) => void;
 }
 
 interface ToastContextValue {
   toastsByScope: Partial<Record<ToastScope, ScopedToast[]>>;
-  pushToast: (scope: ToastScope, type: ToastType, text: string) => void;
+  runtimeContext: ErrorGuidanceRuntimeContext;
+  setRuntimeContext: (ctx: ErrorGuidanceRuntimeContext) => void;
+  pushToast: (
+    scope: ToastScope,
+    type: ToastType,
+    text: string,
+    extraContext?: Partial<GuidedErrorContext>
+  ) => void;
+  pushGuidedError: (
+    scope: ToastScope,
+    error: unknown,
+    extraContext?: Partial<GuidedErrorContext>
+  ) => GuidedError;
   dismissToast: (scope: ToastScope, id: string) => void;
   clearScope: (scope: ToastScope) => void;
 }
@@ -514,6 +542,23 @@ const ToastContext = createContext<ToastContextValue | null>(null);
 
 export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [toastsByScope, setToastsByScope] = useState<Partial<Record<ToastScope, ScopedToast[]>>>({});
+  const [runtimeContext, setRuntimeContextState] = useState<ErrorGuidanceRuntimeContext>({});
+  const runtimeContextRef = useRef<ErrorGuidanceRuntimeContext>({});
+
+  const setRuntimeContext = useCallback((ctx: ErrorGuidanceRuntimeContext) => {
+    const prev = runtimeContextRef.current;
+    if (
+      prev.role === ctx.role &&
+      prev.modules === ctx.modules &&
+      prev.roleModuleAccess === ctx.roleModuleAccess &&
+      prev.adminTabVisibility === ctx.adminTabVisibility &&
+      prev.onNavigate === ctx.onNavigate
+    ) {
+      return;
+    }
+    runtimeContextRef.current = ctx;
+    setRuntimeContextState(ctx);
+  }, []);
 
   const dismissToast = useCallback((scope: ToastScope, id: string) => {
     setToastsByScope((prev) => ({
@@ -529,8 +574,53 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }));
   }, []);
 
+  const pushGuidedError = useCallback(
+    (scope: ToastScope, error: unknown, extraContext?: Partial<GuidedErrorContext>): GuidedError => {
+      const rt = runtimeContextRef.current;
+      const guided = resolveGuidedError(error, {
+        role: rt.role,
+        screen: scope,
+        modules: rt.modules,
+        roleModuleAccess: rt.roleModuleAccess,
+        adminTabVisibility: rt.adminTabVisibility,
+        ...extraContext,
+      });
+      const id = `toast_${scope}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const toast: ScopedToast = {
+        id,
+        scope,
+        type: 'error',
+        text: `${guided.title}: ${guided.problem}`,
+        guidedError: guided,
+        createdAt: Date.now(),
+      };
+      recordSystemError({
+        screen: scope,
+        operation: extraContext?.operation || guided.code,
+        message: `[${guided.refId}] ${guided.title} — ${guided.problem}`,
+        severity: guided.severity === 'critical' ? 'critical' : guided.severity === 'warning' ? 'warning' : 'error',
+        actorRole: rt.role,
+      });
+      setToastsByScope((prev) => ({
+        ...prev,
+        [scope]: [toast, ...(prev[scope] || [])].slice(0, 3),
+      }));
+      return guided;
+    },
+    []
+  );
+
   const pushToast = useCallback(
-    (scope: ToastScope, type: ToastType, text: string) => {
+    (
+      scope: ToastScope,
+      type: ToastType,
+      text: string,
+      extraContext?: Partial<GuidedErrorContext>
+    ) => {
+      if (type === 'error') {
+        pushGuidedError(scope, text, extraContext);
+        return;
+      }
       const id = `toast_${scope}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       const toast: ScopedToast = {
         id,
@@ -539,28 +629,45 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         text,
         createdAt: Date.now(),
       };
-      if (type === 'error') {
-        recordSystemError({
-          screen: scope,
-          operation: 'screen_notification_error',
-          message: text,
-        });
-      }
       setToastsByScope((prev) => ({
         ...prev,
         [scope]: [toast, ...(prev[scope] || [])].slice(0, 3),
       }));
     },
-    []
+    [pushGuidedError]
   );
 
   const value = useMemo(
-    () => ({ toastsByScope, pushToast, dismissToast, clearScope }),
-    [toastsByScope, pushToast, dismissToast, clearScope]
+    () => ({
+      toastsByScope,
+      runtimeContext,
+      setRuntimeContext,
+      pushToast,
+      pushGuidedError,
+      dismissToast,
+      clearScope,
+    }),
+    [toastsByScope, runtimeContext, setRuntimeContext, pushToast, pushGuidedError, dismissToast, clearScope]
   );
 
   return <ToastContext.Provider value={value}>{children}</ToastContext.Provider>;
 };
+
+export function useRegisterErrorGuidanceContext(ctx: ErrorGuidanceRuntimeContext): void {
+  const toastCtx = useContext(ToastContext);
+  const setRuntimeContext = toastCtx?.setRuntimeContext;
+  const { role, modules, roleModuleAccess, adminTabVisibility, onNavigate } = ctx;
+  useEffect(() => {
+    if (!setRuntimeContext) return;
+    setRuntimeContext({
+      role,
+      modules,
+      roleModuleAccess,
+      adminTabVisibility,
+      onNavigate,
+    });
+  }, [setRuntimeContext, role, modules, roleModuleAccess, adminTabVisibility, onNavigate]);
+}
 
 /**
  * Screen-isolated toast hook.
@@ -573,7 +680,13 @@ export function useScreenToast(scope: ToastScope) {
   }
   const toasts = ctx.toastsByScope[scope] || [];
   const notify = useCallback(
-    (type: ToastType, text: string) => ctx.pushToast(scope, type, text),
+    (type: ToastType, text: string, extraContext?: Partial<GuidedErrorContext>) =>
+      ctx.pushToast(scope, type, text, extraContext),
+    [ctx, scope]
+  );
+  const notifyError = useCallback(
+    (error: unknown, extraContext?: Partial<GuidedErrorContext>) =>
+      ctx.pushGuidedError(scope, error, extraContext),
     [ctx, scope]
   );
   const dismiss = useCallback(
@@ -582,7 +695,7 @@ export function useScreenToast(scope: ToastScope) {
   );
   const clear = useCallback(() => ctx.clearScope(scope), [ctx, scope]);
 
-  return { toasts, notify, dismiss, clear };
+  return { toasts, notify, notifyError, dismiss, clear };
 }
 
 interface ScreenToastBarProps {
@@ -591,11 +704,24 @@ interface ScreenToastBarProps {
 }
 
 export const ScreenToastBar: React.FC<ScreenToastBarProps> = ({ toasts, onDismiss }) => {
+  const ctx = useContext(ToastContext);
   if (toasts.length === 0) return null;
 
   return (
-    <div className="space-y-2 no-print" aria-live="polite">
+    <div className="space-y-2.5 no-print" aria-live="polite">
       {toasts.map((toast) => {
+        if (toast.type === 'error' && toast.guidedError) {
+          return (
+            <GuidedErrorAlert
+              key={toast.id}
+              error={toast.guidedError}
+              viewerRole={ctx?.runtimeContext.role}
+              onNavigate={ctx?.runtimeContext.onNavigate}
+              onDismiss={() => onDismiss(toast.id)}
+            />
+          );
+        }
+
         const styles =
           toast.type === 'success'
             ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-100'

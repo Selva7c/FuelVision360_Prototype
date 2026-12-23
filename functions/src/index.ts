@@ -12,14 +12,42 @@
 
 import * as admin from 'firebase-admin';
 import { FieldValue, getFirestore, type Transaction } from 'firebase-admin/firestore';
+import { setGlobalOptions } from 'firebase-functions/v2';
 import { onCall, HttpsError, type CallableRequest } from 'firebase-functions/v2/https';
 import { onDocumentWritten } from 'firebase-functions/v2/firestore';
 
+setGlobalOptions({ region: 'us-central1' });
 admin.initializeApp();
 const FIRESTORE_DATABASE_ID =
   process.env.FIRESTORE_DATABASE_ID || 'ai-studio-bc8d5f10-7960-433e-938f-831ab68ff49c';
 const db = getFirestore(admin.app(), FIRESTORE_DATABASE_ID);
 const BOOTSTRAPPED_SUPER_ADMIN_EMAIL = 'kumar.selva.c@gmail.com';
+
+const KNOWN_MODULE_KEYS = [
+  'dashboard',
+  'retail',
+  'tankStock',
+  'collections',
+  'creditLedger',
+  'cashDenominations',
+  'expenses',
+  'dailySummary',
+  'reports',
+  'lubricants',
+] as const;
+
+const DEFAULT_SERVER_MODULE_CONFIG: Record<(typeof KNOWN_MODULE_KEYS)[number], boolean> = {
+  dashboard: true,
+  retail: true,
+  tankStock: true,
+  collections: true,
+  creditLedger: false,
+  cashDenominations: true,
+  expenses: true,
+  dailySummary: true,
+  reports: true,
+  lubricants: false,
+};
 
 type UserRole = 'shift_operator' | 'supervisor_manager' | 'owner' | 'admin' | 'super_admin';
 
@@ -699,60 +727,159 @@ export const settleDigitalCollectionUtr = onCall(async (request) => {
 
 /**
  * 5. Super Admin-ONLY Module Toggles (H. Modules Guard)
+ * Preserves existing unrelated module flags and stationConfig settings atomically.
+ * Idempotent: retries with the same idempotencyKey or unchanged module flags succeed
+ * without bumping configVersion or creating duplicate audit entries.
  */
-export const updateStationModulesSuperAdminOnly = onCall(async (request) => {
-  const caller = await resolveVerifiedCaller(request);
-  // STRICT EXCLUSION: Admin is explicitly NOT allowed here — Super Admin ONLY
-  requireRoles(caller, ['super_admin'], 'updateStationModulesSuperAdminOnly');
+export const updateStationModulesSuperAdminOnly = onCall(
+  { region: 'us-central1' },
+  async (request) => {
+    const caller = await resolveVerifiedCaller(request);
+    // STRICT EXCLUSION: Admin is explicitly NOT allowed here — Super Admin ONLY
+    requireRoles(caller, ['super_admin'], 'updateStationModulesSuperAdminOnly');
 
-  const { stationId, modules, reason } = request.data as {
-    stationId: string;
-    modules: Record<string, boolean>;
-    reason?: string;
-  };
-  assertStationScope(caller, stationId);
-  if (
-    !modules ||
-    typeof modules !== 'object' ||
-    Array.isArray(modules) ||
-    Object.keys(modules).length === 0 ||
-    Object.values(modules).some((v) => typeof v !== 'boolean')
-  ) {
-    throw new HttpsError('invalid-argument', 'modules must be a non-empty map of boolean flags.');
-  }
+    const { stationId, modules, reason, idempotencyKey } = (request.data || {}) as {
+      stationId?: string;
+      modules?: Record<string, boolean>;
+      reason?: string;
+      idempotencyKey?: string;
+    };
+    if (!stationId || typeof stationId !== 'string' || !stationId.trim()) {
+      throw new HttpsError('invalid-argument', 'A valid stationId is required.');
+    }
+    const cleanStationId = stationId.trim();
+    assertStationScope(caller, cleanStationId);
+    if (
+      !modules ||
+      typeof modules !== 'object' ||
+      Array.isArray(modules) ||
+      Object.keys(modules).length === 0
+    ) {
+      throw new HttpsError('invalid-argument', 'modules must be a non-empty map of boolean flags.');
+    }
 
-  const cfgRef = db.collection('stationConfig').doc(stationId);
-  await db.runTransaction(async (tx) => {
-    const snap = await tx.get(cfgRef);
-    const cur = snap.exists ? snap.data() : {};
-    const nextVersion = (typeof cur?.configVersion === 'number' ? cur.configVersion : 0) + 1;
-    tx.set(
-      cfgRef,
-      {
-        stationId,
-        modules,
-        configVersion: nextVersion,
-        updatedAt: FieldValue.serverTimestamp(),
-        updatedBy: caller.uid,
-      },
-      { merge: true }
-    );
-    writeAuditInTx(tx, {
-      stationId,
-      entityType: 'stationConfig',
-      entityId: stationId,
-      operation: 'update_station_modules',
-      summary: `Super Admin updated H. Modules (v${nextVersion})`,
-      caller,
-      before: (cur?.modules as Record<string, unknown>) || null,
-      after: modules,
-      reason: reason || 'Module toggle change',
-      recordVersion: nextVersion,
+    const allowedKeySet = new Set<string>(KNOWN_MODULE_KEYS);
+    for (const [k, v] of Object.entries(modules)) {
+      if (!allowedKeySet.has(k)) {
+        throw new HttpsError('invalid-argument', `Unknown module key "${k}".`);
+      }
+      if (typeof v !== 'boolean') {
+        throw new HttpsError('invalid-argument', `Module "${k}" must have a boolean value.`);
+      }
+    }
+
+    const cleanIdempotencyKey =
+      typeof idempotencyKey === 'string' && idempotencyKey.trim().length > 0
+        ? idempotencyKey.trim().slice(0, 120)
+        : undefined;
+
+    const cfgRef = db.collection('stationConfig').doc(cleanStationId);
+    let savedModules: Record<string, boolean> = {};
+    let savedVersion = 1;
+    let unchanged = false;
+    let changedKeys: string[] = [];
+
+    await db.runTransaction(async (tx) => {
+      const snap = await tx.get(cfgRef);
+      const cur = snap.exists ? snap.data() : undefined;
+      const existingModules =
+        cur?.modules && typeof cur.modules === 'object'
+          ? (cur.modules as Record<string, unknown>)
+          : {};
+
+      const existingNormalized: Record<string, boolean> = {};
+      const mergedModules: Record<string, boolean> = {};
+      let existingHasAllExplicitKeys = snap.exists;
+
+      for (const key of KNOWN_MODULE_KEYS) {
+        const hasExistingBool = typeof existingModules[key] === 'boolean';
+        if (!hasExistingBool) {
+          existingHasAllExplicitKeys = false;
+        }
+        const currentVal = hasExistingBool
+          ? (existingModules[key] as boolean)
+          : DEFAULT_SERVER_MODULE_CONFIG[key];
+        existingNormalized[key] = currentVal;
+        mergedModules[key] = typeof modules[key] === 'boolean' ? modules[key] : currentVal;
+      }
+
+      const curVersion = typeof cur?.configVersion === 'number' ? cur.configVersion : 0;
+      const diffKeys = KNOWN_MODULE_KEYS.filter((k) => mergedModules[k] !== existingNormalized[k]);
+
+      // Idempotency guard: if this exact request key was already applied OR no module value changed
+      // on an already-normalized stationConfig doc, return cleanly without duplicate audit logs.
+      if (
+        snap.exists &&
+        ((cleanIdempotencyKey && cur?.lastModulesIdempotencyKey === cleanIdempotencyKey) ||
+          (existingHasAllExplicitKeys && diffKeys.length === 0))
+      ) {
+        savedModules = existingNormalized;
+        savedVersion = curVersion || 1;
+        unchanged = true;
+        changedKeys = [];
+        return;
+      }
+
+      const nextVersion = curVersion + 1;
+      savedModules = mergedModules;
+      savedVersion = nextVersion;
+      unchanged = false;
+      changedKeys = [...diffKeys];
+
+      const baseFields = snap.exists
+        ? {}
+        : {
+            currency: 'INR',
+            currencySymbol: '₹',
+            dateFormat: 'DD-MM-YYYY',
+            timeZone: 'Asia/Kolkata',
+            pettyCashFloatAmount: 5000,
+            defaultMeterCapacity: 999999.99,
+          };
+
+      tx.set(
+        cfgRef,
+        {
+          ...baseFields,
+          stationId: cleanStationId,
+          modules: mergedModules,
+          configVersion: nextVersion,
+          ...(cleanIdempotencyKey ? { lastModulesIdempotencyKey: cleanIdempotencyKey } : {}),
+          updatedAt: FieldValue.serverTimestamp(),
+          updatedBy: caller.uid,
+        },
+        { merge: true }
+      );
+
+      const changeSummary =
+        diffKeys.length > 0
+          ? diffKeys.map((k) => `${k}=${mergedModules[k]}`).join(', ')
+          : 'normalized module defaults';
+
+      writeAuditInTx(tx, {
+        stationId: cleanStationId,
+        entityType: 'stationConfig',
+        entityId: cleanStationId,
+        operation: 'update_station_modules',
+        summary: `Super Admin updated H. Modules (v${nextVersion}): ${changeSummary}`,
+        caller,
+        before: existingModules as Record<string, unknown>,
+        after: mergedModules,
+        reason: reason || 'Module toggle change',
+        recordVersion: nextVersion,
+        idempotencyKey: cleanIdempotencyKey,
+      });
     });
-  });
 
-  return { ok: true };
-});
+    return {
+      ok: true,
+      modules: savedModules,
+      configVersion: savedVersion,
+      unchanged,
+      changedKeys,
+    };
+  }
+);
 
 /**
  * 6. Trusted Daily Closing State Machine (OPEN -> SUBMITTED -> CLOSED -> VERIFIED)
@@ -1223,6 +1350,7 @@ export const postCreditSettlement = onCall(async (request) => {
 
   const entryRef = db.collection('creditLedger').doc(entryId);
   const custRef = db.collection('creditCustomers').doc(customerId);
+  const cfgRef = db.collection('stationConfig').doc(stationId);
   const utrRef = normUtr ? db.collection('utrRegistry').doc(`${stationId}_${normUtr}`) : null;
   const ledgerQuery = db
     .collection('creditLedger')
@@ -1235,12 +1363,21 @@ export const postCreditSettlement = onCall(async (request) => {
     await assertBusinessDayOpenInTx(tx, stationId, businessDate);
 
     // ALL reads MUST execute inside the transaction so concurrent settlements strictly serialize!
-    const [existingEntrySnap, custSnap, ledgerSnap, utrSnap] = await Promise.all([
+    const [cfgSnap, existingEntrySnap, custSnap, ledgerSnap, utrSnap] = await Promise.all([
+      tx.get(cfgRef),
       tx.get(entryRef),
       tx.get(custRef),
       tx.get(ledgerQuery),
       utrRef ? tx.get(utrRef) : Promise.resolve(null),
     ]);
+
+    const cfgData = cfgSnap.exists ? cfgSnap.data() : undefined;
+    if (cfgData?.modules?.creditLedger !== true) {
+      throw new HttpsError(
+        'failed-precondition',
+        'Credit Ledger module is currently disabled by Super Admin. Enable Credit Ledger in Super Admin Console → H. Modules before posting settlements.'
+      );
+    }
 
     if (!custSnap.exists) {
       throw new HttpsError('not-found', `Credit customer "${customerId}" does not exist.`);

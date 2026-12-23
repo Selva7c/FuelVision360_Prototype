@@ -220,14 +220,14 @@ test('Firestore Rules (Defect 16): Admin has full functional parity with Super A
     })
   );
 
-  // Defect 16: Admin CAN update adminTabVisibility & roleModuleAccess (including admin & lower roles) EXCEPT super_admin
+  // Admin CAN update adminTabVisibility & roleModuleAccess for non-exclusive tabs EXCEPT super_admin, modules, and reportConfig
   await assertSucceeds(
     updateDoc(doc(adminDb, 'stationConfig', STATION_ID), {
-      adminTabVisibility: { products: true, reportConfig: true },
+      adminTabVisibility: { products: true, errorLog: true },
       roleModuleAccess: {
         shift_operator: { 'screen:reports': false },
         supervisor_manager: { 'screen:lubricants': false },
-        admin: { 'adminTab:products': true, 'adminTab:reportConfig': true },
+        admin: { 'adminTab:products': true, 'adminTab:errorLog': true },
       },
       updatedAt: serverTimestamp(),
       updatedBy: 'adm_uid',
@@ -245,7 +245,23 @@ test('Firestore Rules (Defect 16): Admin has full functional parity with Super A
     })
   );
 
-  // Admin editing Report Configuration -> ALLOWED (Owner DENIED)
+  // Admin attempting to grant reportConfig or modules via stationConfig -> DENIED
+  await assertFails(
+    updateDoc(doc(adminDb, 'stationConfig', STATION_ID), {
+      adminTabVisibility: { reportConfig: true },
+      updatedAt: serverTimestamp(),
+      updatedBy: 'adm_uid',
+    })
+  );
+  await assertFails(
+    updateDoc(doc(adminDb, 'stationConfig', STATION_ID), {
+      roleModuleAccess: { admin: { 'adminTab:reportConfig': true } },
+      updatedAt: serverTimestamp(),
+      updatedBy: 'adm_uid',
+    })
+  );
+
+  // Report Configuration -> STRICTLY Super Admin ONLY (Admin, Owner, Supervisor, Operator DENIED both reads and writes!)
   const validReportConfig = {
     reportId: 'daily_sales',
     stationId: STATION_ID,
@@ -260,7 +276,7 @@ test('Firestore Rules (Defect 16): Admin has full functional parity with Super A
     configVersion: 1,
     updatedAt: serverTimestamp(),
   };
-  await assertSucceeds(
+  await assertFails(
     setDoc(doc(adminDb, 'reportConfigurations', `${STATION_ID}_daily_sales`), {
       ...validReportConfig,
       updatedBy: 'adm_uid',
@@ -275,8 +291,25 @@ test('Firestore Rules (Defect 16): Admin has full functional parity with Super A
   await assertSucceeds(
     setDoc(doc(saDb, 'reportConfigurations', `${STATION_ID}_daily_sales`), {
       ...validReportConfig,
+      updatedBy: 'sa_uid',
+    })
+  );
+  // Super Admin can read & update; Admin and Owner are DENIED both get and update!
+  await assertSucceeds(getDoc(doc(saDb, 'reportConfigurations', `${STATION_ID}_daily_sales`)));
+  await assertSucceeds(
+    setDoc(doc(saDb, 'reportConfigurations', `${STATION_ID}_daily_sales`), {
+      ...validReportConfig,
       configVersion: 2,
       updatedBy: 'sa_uid',
+    })
+  );
+  await assertFails(getDoc(doc(adminDb, 'reportConfigurations', `${STATION_ID}_daily_sales`)));
+  await assertFails(getDoc(doc(ownDb, 'reportConfigurations', `${STATION_ID}_daily_sales`)));
+  await assertFails(
+    setDoc(doc(adminDb, 'reportConfigurations', `${STATION_ID}_daily_sales`), {
+      ...validReportConfig,
+      configVersion: 3,
+      updatedBy: 'adm_uid',
     })
   );
 
@@ -1048,8 +1081,37 @@ test('Firestore Rules (Defect 8): Tanker Receipts enforce tank capacity on backe
   );
 });
 
-test('Firestore Rules (Defect 9): Credit Ledger rejects arbitrary status strings & requires idempotencyKey', async () => {
+test('Firestore Rules (Defect 9): Credit Ledger disabled by default blocks reads/writes; when enabled rejects arbitrary status strings & requires idempotencyKey', async () => {
   const opDb = authedDb('op_uid', 'op@durai.in');
+  const saDb = authedDb('sa_uid', 'sa@durai.in');
+
+  // Credit Ledger disabled by default -> non-Super Admin read & write MUST FAIL!
+  await assertFails(getDoc(doc(opDb, 'creditCustomers', 'cust_1')));
+  await assertFails(
+    setDoc(doc(opDb, 'creditLedger', 'cl_blocked_disabled'), {
+      stationId: STATION_ID,
+      businessDate: TODAY_IST,
+      customerId: 'cust_1',
+      customerName: 'ABC Fleet Logistics',
+      entryType: 'credit_sale',
+      amount: 500,
+      status: 'posted',
+      idempotencyKey: 'idem_cl_blocked',
+      createdBy: 'op_uid',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      updatedBy: 'op_uid',
+    })
+  );
+
+  // Super Admin enables Credit Ledger -> validation rules apply
+  await assertSucceeds(
+    updateDoc(doc(saDb, 'stationConfig', STATION_ID), {
+      modules: { dashboard: true, retail: true, creditLedger: true, lubricants: false },
+      updatedAt: serverTimestamp(),
+      updatedBy: 'sa_uid',
+    })
+  );
 
   // Arbitrary status -> DENIED!
   await assertFails(
@@ -1447,6 +1509,16 @@ test('Firestore Rules (Defect 14): Disabled Lubricants blocks writes; 2T reading
 
 test('Real Emulator Concurrency (Defect 6): Simultaneous credit settlements serialize atomically & prevent over-settlement', async () => {
   const supDb = authedDb('sup_uid', 'sup@durai.in');
+  const saDb = authedDb('sa_uid', 'sa@durai.in');
+
+  // Enable Credit Ledger for this station so settlement concurrency can run
+  await assertSucceeds(
+    updateDoc(doc(saDb, 'stationConfig', STATION_ID), {
+      modules: { dashboard: true, retail: true, creditLedger: true, lubricants: false },
+      updatedAt: serverTimestamp(),
+      updatedBy: 'sa_uid',
+    })
+  );
 
   // Helper replicating atomic transactional settlement with customer ledgerVersion & balance check
   const attemptAtomicSettlement = async (settlementId: string, amount: number) => {
@@ -1509,10 +1581,9 @@ test('Real Emulator Concurrency (Defect 6): Simultaneous credit settlements seri
 
 test('Super Admin & 6-Role Dashboard Query Matrix: All 11 affected collections + bootstrap consistency + deactivation + cross-station isolation', async () => {
   const OTHER_STATION = 'station-other';
-  const TEN_STAFF_LIST_COLLECTIONS = [
+  const NINE_STAFF_LIST_COLLECTIONS = [
     'staff',
     'tanks',
-    'reportConfigurations',
     'tankerReceipts',
     'tankDips',
     'stockAdjustments',
@@ -1520,6 +1591,10 @@ test('Super Admin & 6-Role Dashboard Query Matrix: All 11 affected collections +
     'lubricantTransactions',
     'lubricant2TMeterReadings',
     'pettyCashMovements',
+  ] as const;
+  const TEN_LIST_COLLECTIONS_INCLUDING_REPORT_CONFIG = [
+    ...NINE_STAFF_LIST_COLLECTIONS,
+    'reportConfigurations',
   ] as const;
 
   // Seed one document per collection in BOTH station-main and station-other (plus users for cross-station & deactivated)
@@ -1656,6 +1731,30 @@ test('Super Admin & 6-Role Dashboard Query Matrix: All 11 affected collections +
     await seedStationRecords(STATION_ID);
     await seedStationRecords(OTHER_STATION);
 
+    // Enable optional modules on station-main & station-other for the full 11-collection matrix test
+    await setDoc(doc(db, 'stationConfig', STATION_ID), {
+      stationId: STATION_ID,
+      modules: { dashboard: true, retail: true, creditLedger: true, lubricants: true },
+      currency: 'INR',
+      currencySymbol: '₹',
+      dateFormat: 'DD-MM-YYYY',
+      timeZone: 'Asia/Kolkata',
+      allowFutureDates: false,
+      updatedAt: now,
+      updatedBy: 'sa_uid',
+    });
+    await setDoc(doc(db, 'stationConfig', OTHER_STATION), {
+      stationId: OTHER_STATION,
+      modules: { dashboard: true, retail: true, creditLedger: true, lubricants: true },
+      currency: 'INR',
+      currencySymbol: '₹',
+      dateFormat: 'DD-MM-YYYY',
+      timeZone: 'Asia/Kolkata',
+      allowFutureDates: false,
+      updatedAt: now,
+      updatedBy: 'other_sa_uid',
+    });
+
     // Other-station Super Admin
     await setDoc(doc(db, 'users', 'other_sa_uid'), {
       uid: 'other_sa_uid',
@@ -1721,22 +1820,20 @@ test('Super Admin & 6-Role Dashboard Query Matrix: All 11 affected collections +
     })
   );
 
-  // Authorized Owner+ roles (Bootstrap Super Admin, Mixed-case Bootstrap, Standard Super Admin, Admin, Owner)
-  // MUST succeed on ALL 11 affected collections for station-main (and fail on station-other)
-  const ownerPlusActors = [
+  // Super Admin roles (Bootstrap Super Admin, Mixed-case Bootstrap, Standard Super Admin)
+  // MUST succeed on ALL 11 affected collections (including reportConfigurations) for station-main and FAIL on station-other
+  const superAdminActors = [
     ['bootstrap Super Admin (provisioned)', bootFreshDb],
     ['bootstrap Super Admin (mixed-case, unprovisioned)', bootMixedCaseDb],
     ['standard Super Admin', saDb],
-    ['Admin', admDb],
-    ['Owner', ownDb],
   ] as const;
 
-  for (const [label, db] of ownerPlusActors) {
+  for (const [label, db] of superAdminActors) {
     const baseSnap = await assertSucceeds(runBaselineGet(db, STATION_ID));
     assert.equal(baseSnap.exists(), true, `${label} must read baselineReferences`);
     await assertFails(runBaselineGet(db, OTHER_STATION));
     await assertSucceeds(runStaffSimpleListQuery(db, 'staff', STATION_ID));
-    for (const colName of TEN_STAFF_LIST_COLLECTIONS) {
+    for (const colName of TEN_LIST_COLLECTIONS_INCLUDING_REPORT_CONFIG) {
       const snap = await assertSucceeds(runStaffListQuery(db, colName, STATION_ID));
       assert.ok(snap.docs.length >= 1, `${label} must read ${colName} in ${STATION_ID}`);
       // Cross-station query MUST be DENIED!
@@ -1744,8 +1841,30 @@ test('Super Admin & 6-Role Dashboard Query Matrix: All 11 affected collections +
     }
   }
 
-  // Supervisor/Manager and Shift Operator MUST succeed on the 10 staff collections for station-main,
-  // MUST be DENIED on baselineReferences (Owner+ only), and MUST be DENIED on station-other
+  // Admin & Owner MUST succeed on baselineReferences + 9 staff collections for station-main,
+  // MUST be DENIED on reportConfigurations (STRICTLY Super Admin ONLY!), and MUST be DENIED on station-other
+  const adminAndOwnerActors = [
+    ['Admin', admDb],
+    ['Owner', ownDb],
+  ] as const;
+
+  for (const [label, db] of adminAndOwnerActors) {
+    const baseSnap = await assertSucceeds(runBaselineGet(db, STATION_ID));
+    assert.equal(baseSnap.exists(), true, `${label} must read baselineReferences`);
+    await assertFails(runBaselineGet(db, OTHER_STATION));
+    await assertFails(runStaffListQuery(db, 'reportConfigurations', STATION_ID));
+    await assertFails(getDoc(doc(db, 'reportConfigurations', `${STATION_ID}_rep_1`)));
+    await assertSucceeds(runStaffSimpleListQuery(db, 'staff', STATION_ID));
+    for (const colName of NINE_STAFF_LIST_COLLECTIONS) {
+      const snap = await assertSucceeds(runStaffListQuery(db, colName, STATION_ID));
+      assert.ok(snap.docs.length >= 1, `${label} must read ${colName} in ${STATION_ID}`);
+      await assertFails(runStaffListQuery(db, colName, OTHER_STATION));
+    }
+  }
+
+  // Supervisor/Manager and Shift Operator MUST succeed on the 9 staff collections for station-main,
+  // MUST be DENIED on baselineReferences (Owner+ only) AND reportConfigurations (Super Admin only),
+  // and MUST be DENIED on station-other
   const nonOwnerStaffActors = [
     ['Supervisor/Manager', supDb],
     ['Shift Operator', opDb],
@@ -1754,8 +1873,10 @@ test('Super Admin & 6-Role Dashboard Query Matrix: All 11 affected collections +
   for (const [label, db] of nonOwnerStaffActors) {
     await assertFails(runBaselineGet(db, STATION_ID));
     await assertFails(runBaselineGet(db, OTHER_STATION));
+    await assertFails(runStaffListQuery(db, 'reportConfigurations', STATION_ID));
+    await assertFails(getDoc(doc(db, 'reportConfigurations', `${STATION_ID}_rep_1`)));
     await assertSucceeds(runStaffSimpleListQuery(db, 'staff', STATION_ID));
-    for (const colName of TEN_STAFF_LIST_COLLECTIONS) {
+    for (const colName of NINE_STAFF_LIST_COLLECTIONS) {
       const snap = await assertSucceeds(runStaffListQuery(db, colName, STATION_ID));
       assert.ok(snap.docs.length >= 1, `${label} must read ${colName} in ${STATION_ID}`);
       await assertFails(runStaffListQuery(db, colName, OTHER_STATION));
@@ -1773,7 +1894,7 @@ test('Super Admin & 6-Role Dashboard Query Matrix: All 11 affected collections +
   for (const [, db] of unauthorizedActors) {
     await assertFails(runBaselineGet(db, STATION_ID));
     await assertFails(runStaffSimpleListQuery(db, 'staff', STATION_ID));
-    for (const colName of TEN_STAFF_LIST_COLLECTIONS) {
+    for (const colName of TEN_LIST_COLLECTIONS_INCLUDING_REPORT_CONFIG) {
       await assertFails(runStaffListQuery(db, colName, STATION_ID));
     }
   }
@@ -1781,7 +1902,7 @@ test('Super Admin & 6-Role Dashboard Query Matrix: All 11 affected collections +
   // Cross-station Super Admin (station-other) MUST succeed on station-other and be DENIED on ALL 11 collections of station-main!
   await assertSucceeds(runBaselineGet(otherStationSaDb, OTHER_STATION));
   await assertFails(runBaselineGet(otherStationSaDb, STATION_ID));
-  for (const colName of TEN_STAFF_LIST_COLLECTIONS) {
+  for (const colName of TEN_LIST_COLLECTIONS_INCLUDING_REPORT_CONFIG) {
     await assertSucceeds(runStaffListQuery(otherStationSaDb, colName, OTHER_STATION));
     await assertFails(runStaffListQuery(otherStationSaDb, colName, STATION_ID));
   }
@@ -1804,8 +1925,10 @@ test('Super Admin & 6-Role Dashboard Query Matrix: All 11 affected collections +
   const bootCustomStationDb = authedDb('boot_custom_station', 'kumar.selva.c@gmail.com', true);
   await assertSucceeds(runBaselineGet(bootCustomStationDb, OTHER_STATION));
   await assertSucceeds(runStaffListQuery(bootCustomStationDb, 'tanks', OTHER_STATION));
+  await assertSucceeds(runStaffListQuery(bootCustomStationDb, 'reportConfigurations', OTHER_STATION));
   await assertFails(runBaselineGet(bootCustomStationDb, STATION_ID));
   await assertFails(runStaffListQuery(bootCustomStationDb, 'tanks', STATION_ID));
+  await assertFails(runStaffListQuery(bootCustomStationDb, 'reportConfigurations', STATION_ID));
 
   // SECURITY INVARIANT: Deactivating the bootstrap Super Admin account (active: false) MUST revoke ALL 11 collections!
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
@@ -1814,7 +1937,7 @@ test('Super Admin & 6-Role Dashboard Query Matrix: All 11 affected collections +
   });
   await assertFails(runBaselineGet(bootFreshDb, STATION_ID));
   await assertFails(runStaffSimpleListQuery(bootFreshDb, 'staff', STATION_ID));
-  for (const colName of TEN_STAFF_LIST_COLLECTIONS) {
+  for (const colName of TEN_LIST_COLLECTIONS_INCLUDING_REPORT_CONFIG) {
     await assertFails(runStaffListQuery(bootFreshDb, colName, STATION_ID));
   }
   // Deactivated user can still read their own /users/{uid} doc so the UI can show Account Deactivated,
@@ -1827,4 +1950,378 @@ test('Super Admin & 6-Role Dashboard Query Matrix: All 11 affected collections +
     })
   );
 });
+
+test('Firestore Rules (Module Access Enforcement): Disabled Lubricants & Credit Ledger deny non-Super Admin reads/writes, allow Super Admin inspection, and preserve historical data on re-enable', async () => {
+  const admDb = authedDb('adm_uid', 'admin@durai.in');
+  const ownDb = authedDb('own_uid', 'owner@durai.in');
+  const supDb = authedDb('sup_uid', 'sup@durai.in');
+  const opDb = authedDb('op_uid', 'op@durai.in');
+  const saDb = authedDb('sa_uid', 'sa@durai.in');
+
+  // Seed historical lubricant & credit records while both modules are disabled (default state)
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    const now = serverTimestamp();
+    await setDoc(doc(db, 'lubricantProducts', 'lube_hist_1'), {
+      id: 'lube_hist_1',
+      stationId: STATION_ID,
+      name: 'Servo 4T Historical',
+      active: true,
+      updatedAt: now,
+    });
+    await setDoc(doc(db, 'lubricantTransactions', 'lt_hist_1'), {
+      stationId: STATION_ID,
+      businessDate: TODAY_IST,
+      productId: 'lube_hist_1',
+      quantity: 3,
+      status: 'approved',
+      createdBy: 'op_uid',
+      createdAt: now,
+      updatedAt: now,
+      updatedBy: 'sup_uid',
+    });
+    await setDoc(doc(db, 'lubricant2TMeterReadings', `2t_${STATION_ID}_${TODAY_IST}_hist`), {
+      stationId: STATION_ID,
+      businessDate: TODAY_IST,
+      openingMeter: 50,
+      closingMeter: 55,
+      idempotencyKey: `2t_${STATION_ID}_${TODAY_IST}_hist`,
+      status: 'approved',
+      createdBy: 'op_uid',
+      createdAt: now,
+      updatedAt: now,
+      updatedBy: 'sup_uid',
+    });
+    await setDoc(doc(db, 'creditLedger', 'cl_hist_1'), {
+      stationId: STATION_ID,
+      businessDate: TODAY_IST,
+      customerId: 'cust_1',
+      customerName: 'ABC Fleet Logistics',
+      entryType: 'credit_sale',
+      amount: 1000,
+      status: 'posted',
+      idempotencyKey: 'hist_cl_1',
+      createdBy: 'op_uid',
+      createdAt: now,
+      updatedAt: now,
+      updatedBy: 'op_uid',
+    });
+    await setDoc(doc(db, 'stationConfig', STATION_ID), {
+      stationId: STATION_ID,
+      modules: { dashboard: true, retail: true, creditLedger: false, lubricants: false },
+      currency: 'INR',
+      currencySymbol: '₹',
+      dateFormat: 'DD-MM-YYYY',
+      timeZone: 'Asia/Kolkata',
+      allowFutureDates: false,
+      updatedAt: now,
+      updatedBy: 'sa_uid',
+    });
+  });
+
+  // All non-Super Admin roles MUST be denied reads (get & list) AND writes on disabled Lubricants & Credit Ledger
+  for (const db of [admDb, ownDb, supDb, opDb]) {
+    await assertFails(getDoc(doc(db, 'lubricantProducts', 'lube_hist_1')));
+    await assertFails(getDocs(query(collection(db, 'lubricantProducts'), where('stationId', '==', STATION_ID))));
+    await assertFails(getDoc(doc(db, 'lubricantTransactions', 'lt_hist_1')));
+    await assertFails(getDocs(query(collection(db, 'lubricantTransactions'), where('stationId', '==', STATION_ID))));
+    await assertFails(getDoc(doc(db, 'lubricant2TMeterReadings', `2t_${STATION_ID}_${TODAY_IST}_hist`)));
+    await assertFails(getDocs(query(collection(db, 'lubricant2TMeterReadings'), where('stationId', '==', STATION_ID))));
+    await assertFails(getDoc(doc(db, 'creditCustomers', 'cust_1')));
+    await assertFails(getDocs(query(collection(db, 'creditCustomers'), where('stationId', '==', STATION_ID))));
+    await assertFails(getDoc(doc(db, 'creditLedger', 'cl_hist_1')));
+    await assertFails(getDocs(query(collection(db, 'creditLedger'), where('stationId', '==', STATION_ID))));
+  }
+
+  // Super Admin CAN still inspect historical records & config while disabled
+  assert.equal((await assertSucceeds(getDoc(doc(saDb, 'lubricantProducts', 'lube_hist_1')))).exists(), true);
+  assert.equal((await assertSucceeds(getDoc(doc(saDb, 'lubricantTransactions', 'lt_hist_1')))).exists(), true);
+  assert.equal((await assertSucceeds(getDoc(doc(saDb, 'creditCustomers', 'cust_1')))).exists(), true);
+  assert.equal((await assertSucceeds(getDoc(doc(saDb, 'creditLedger', 'cl_hist_1')))).exists(), true);
+
+  // Re-enabling both modules immediately restores Admin/Staff access with all historical records intact
+  await assertSucceeds(
+    updateDoc(doc(saDb, 'stationConfig', STATION_ID), {
+      modules: { dashboard: true, retail: true, creditLedger: true, lubricants: true },
+      updatedAt: serverTimestamp(),
+      updatedBy: 'sa_uid',
+    })
+  );
+  assert.equal((await assertSucceeds(getDoc(doc(admDb, 'lubricantProducts', 'lube_hist_1')))).exists(), true);
+  assert.equal((await assertSucceeds(getDoc(doc(admDb, 'lubricantTransactions', 'lt_hist_1')))).exists(), true);
+  assert.equal((await assertSucceeds(getDoc(doc(admDb, 'creditCustomers', 'cust_1')))).exists(), true);
+  assert.equal((await assertSucceeds(getDoc(doc(opDb, 'creditLedger', 'cl_hist_1')))).exists(), true);
+});
+
+test('Firestore Rules (H. Modules Security Rules Atomic Tx): enforces strict boolean schema, idempotency, audit log, and Super Admin-only access when Cloud Functions are undeployed', async () => {
+  const { saveStationModulesViaSecurityRulesTx } = await import('../services/firestoreService');
+  const saDb = authedDb('sa_uid', 'sa@durai.in');
+  const admDb = authedDb('adm_uid', 'admin@durai.in');
+  const ownDb = authedDb('own_uid', 'owner@durai.in');
+
+  // 1. Unknown module key or non-boolean flag MUST be rejected by isValidModulesMap even for Super Admin!
+  await assertFails(
+    updateDoc(doc(saDb, 'stationConfig', STATION_ID), {
+      modules: { dashboard: true, unknownHackKey: true },
+      updatedAt: serverTimestamp(),
+      updatedBy: 'sa_uid',
+    })
+  );
+  await assertFails(
+    updateDoc(doc(saDb, 'stationConfig', STATION_ID), {
+      modules: { dashboard: true, creditLedger: 'yes' },
+      updatedAt: serverTimestamp(),
+      updatedBy: 'sa_uid',
+    })
+  );
+
+  // 2. Super Admin enabling tankStock + creditLedger via atomic Firestore Security Rules tx -> SUCCEEDS!
+  const res1 = await assertSucceeds(
+    saveStationModulesViaSecurityRulesTx({
+      stationId: STATION_ID,
+      modules: { tankStock: true, creditLedger: true },
+      actorUid: 'sa_uid',
+      actorName: 'Super Admin',
+      reason: 'Enable Fuel Stock & Credit Ledger',
+      idempotencyKey: 'rules_tx_key_1',
+      firestoreDb: saDb as unknown as Parameters<typeof saveStationModulesViaSecurityRulesTx>[0]['firestoreDb'],
+    })
+  );
+  assert.equal(res1.ok, true);
+  assert.equal(res1.unchanged, false);
+  assert.equal(res1.modules.tankStock, true);
+  assert.equal(res1.modules.creditLedger, true);
+  assert.equal(res1.modules.lubricants, false, 'Unrelated lubricants flag must remain false');
+  assert.equal(res1.modules.dashboard, true, 'Unrelated dashboard flag must remain true');
+  assert.equal(res1.configVersion, 1);
+
+  // 3. Idempotent retry with same key OR unchanged flags -> succeeds with unchanged=true & NO version bump!
+  const resRetry = await assertSucceeds(
+    saveStationModulesViaSecurityRulesTx({
+      stationId: STATION_ID,
+      modules: { tankStock: true, creditLedger: true },
+      actorUid: 'sa_uid',
+      actorName: 'Super Admin',
+      idempotencyKey: 'rules_tx_key_1',
+      firestoreDb: saDb as unknown as Parameters<typeof saveStationModulesViaSecurityRulesTx>[0]['firestoreDb'],
+    })
+  );
+  assert.equal(resRetry.unchanged, true);
+  assert.equal(resRetry.configVersion, res1.configVersion);
+
+  // 4. Verify audit log written atomically & Admin/Owner attempts via the exact same tx MUST BE DENIED by Firestore Rules!
+  const auditsSnap = await assertSucceeds(
+    getDocs(query(collection(saDb, 'auditLogs'), where('stationId', '==', STATION_ID)))
+  );
+  const modAudits = auditsSnap.docs.filter((d) => d.data().operation === 'update_station_modules');
+  assert.equal(modAudits.length, 1, 'Exactly one atomic audit log entry must be written for the real change');
+
+  await assertFails(
+    saveStationModulesViaSecurityRulesTx({
+      stationId: STATION_ID,
+      modules: { lubricants: true },
+      actorUid: 'adm_uid',
+      actorName: 'Admin',
+      idempotencyKey: 'adm_attempt_1',
+      firestoreDb: admDb as unknown as Parameters<typeof saveStationModulesViaSecurityRulesTx>[0]['firestoreDb'],
+    })
+  );
+  await assertFails(
+    saveStationModulesViaSecurityRulesTx({
+      stationId: STATION_ID,
+      modules: { lubricants: true },
+      actorUid: 'own_uid',
+      actorName: 'Owner',
+      idempotencyKey: 'own_attempt_1',
+      firestoreDb: ownDb as unknown as Parameters<typeof saveStationModulesViaSecurityRulesTx>[0]['firestoreDb'],
+    })
+  );
+});
+
+test('Firestore Rules (Option A & Cloud Functions Switch): Super Admin-only toggle and secure Option A dailyClosings lifecycle', async () => {
+  const { saveCloudFunctionsSetting } = await import('../services/firestoreService');
+  const opDb = authedDb('op_uid', 'op@durai.in');
+  const supDb = authedDb('sup_uid', 'sup@durai.in');
+  const ownDb = authedDb('own_uid', 'owner@durai.in');
+  const admDb = authedDb('adm_uid', 'admin@durai.in');
+  const saDb = authedDb('sa_uid', 'sa@durai.in');
+
+  // 1. Admin & Owner CANNOT toggle cloudFunctionsEnabled on stationConfig
+  await assertFails(
+    updateDoc(doc(admDb, 'stationConfig', STATION_ID), {
+      cloudFunctionsEnabled: false,
+      updatedAt: serverTimestamp(),
+      updatedBy: 'adm_uid',
+    })
+  );
+  await assertFails(
+    updateDoc(doc(ownDb, 'stationConfig', STATION_ID), {
+      cloudFunctionsEnabled: false,
+      updatedAt: serverTimestamp(),
+      updatedBy: 'own_uid',
+    })
+  );
+
+  // 2. Super Admin CAN switch Cloud Functions OFF (Option A) via atomic tx + audit log
+  await assertSucceeds(
+    saveCloudFunctionsSetting({
+      stationId: STATION_ID,
+      enabled: false,
+      actorUid: 'sa_uid',
+      actorName: 'Super Admin',
+      actorRole: 'super_admin',
+      reason: 'Activate Option A (Firestore Security Rules mode)',
+      firestoreDb: saDb as unknown as Parameters<typeof saveCloudFunctionsSetting>[0]['firestoreDb'],
+    })
+  );
+
+  const cfgSnap = await assertSucceeds(getDoc(doc(saDb, 'stationConfig', STATION_ID)));
+  assert.equal(cfgSnap.data()?.cloudFunctionsEnabled, false);
+
+  // 3. In Option A (cloudFunctionsEnabled == false), dailyClosings enforces RBAC + separation of duties + anti-forgery
+  const closingDocId = `${STATION_ID}_${TODAY_IST}`;
+  await assertSucceeds(
+    setDoc(doc(supDb, 'dailyClosings', closingDocId), {
+      stationId: STATION_ID,
+      businessDate: TODAY_IST,
+      status: 'open',
+      createdBy: 'sup_uid',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      updatedBy: 'sup_uid',
+    })
+  );
+  await assertSucceeds(
+    updateDoc(doc(supDb, 'dailyClosings', closingDocId), {
+      status: 'submitted',
+      submittedBy: 'sup_uid',
+      updatedAt: serverTimestamp(),
+      updatedBy: 'sup_uid',
+    })
+  );
+
+  // 3a. Shift Operator CANNOT close; Supervisor CANNOT self-close; forging computedByServer == true is STILL DENIED!
+  await assertFails(
+    updateDoc(doc(opDb, 'dailyClosings', closingDocId), {
+      status: 'closed',
+      closedBy: 'op_uid',
+      updatedAt: serverTimestamp(),
+      updatedBy: 'op_uid',
+    })
+  );
+  await assertFails(
+    updateDoc(doc(supDb, 'dailyClosings', closingDocId), {
+      status: 'closed',
+      closedBy: 'sup_uid',
+      updatedAt: serverTimestamp(),
+      updatedBy: 'sup_uid',
+    })
+  );
+  await assertFails(
+    updateDoc(doc(ownDb, 'dailyClosings', closingDocId), {
+      status: 'closed',
+      closedBy: 'own_uid',
+      computedByServer: true,
+      updatedAt: serverTimestamp(),
+      updatedBy: 'own_uid',
+    })
+  );
+
+  // 3b. Owner (different from submittedBy sup_uid) CAN close cleanly in Option A
+  await assertSucceeds(
+    updateDoc(doc(ownDb, 'dailyClosings', closingDocId), {
+      status: 'closed',
+      closedBy: 'own_uid',
+      locked: true,
+      expectedCash: 50000,
+      actualCash: 50000,
+      updatedAt: serverTimestamp(),
+      updatedBy: 'own_uid',
+    })
+  );
+
+  // 3c. Owner CANNOT self-verify (closedBy == own_uid); Admin (different uid) CAN verify with verifiedSnapshot!
+  await assertFails(
+    updateDoc(doc(ownDb, 'dailyClosings', closingDocId), {
+      status: 'verified',
+      verifiedBy: 'own_uid',
+      verifiedSnapshot: { expectedCash: 50000, actualCash: 50000, cashDifference: 0 },
+      updatedAt: serverTimestamp(),
+      updatedBy: 'own_uid',
+    })
+  );
+  await assertSucceeds(
+    updateDoc(doc(admDb, 'dailyClosings', closingDocId), {
+      status: 'verified',
+      verifiedBy: 'adm_uid',
+      verifiedSnapshot: { expectedCash: 50000, actualCash: 50000, cashDifference: 0 },
+      updatedAt: serverTimestamp(),
+      updatedBy: 'adm_uid',
+    })
+  );
+
+  // 3d. Reopen requires Owner+ with reopenApproved == true, reason >= 5 chars, and growing reopenHistory
+  await assertFails(
+    updateDoc(doc(supDb, 'dailyClosings', closingDocId), {
+      status: 'open',
+      locked: false,
+      reopenApproved: true,
+      reopenReason: 'Supervisor should not reopen',
+      reopenHistory: [{ reopenedAt: '2026-12-23T00:00:00Z', reopenedBy: 'sup_uid', reason: 'Supervisor should not reopen' }],
+      updatedAt: serverTimestamp(),
+      updatedBy: 'sup_uid',
+    })
+  );
+  await assertSucceeds(
+    updateDoc(doc(ownDb, 'dailyClosings', closingDocId), {
+      status: 'open',
+      locked: false,
+      reopenApproved: true,
+      reopenReason: 'Correct missed tanker receipt entry',
+      reopenHistory: [
+        {
+          reopenedAt: '2026-12-23T10:00:00Z',
+          reopenedBy: 'own_uid',
+          reopenedByName: 'Owner',
+          reason: 'Correct missed tanker receipt entry',
+        },
+      ],
+      updatedAt: serverTimestamp(),
+      updatedBy: 'own_uid',
+    })
+  );
+
+  // 4. Super Admin switches Cloud Functions back ON -> direct client close on dailyClosings is DENIED again!
+  await assertSucceeds(
+    saveCloudFunctionsSetting({
+      stationId: STATION_ID,
+      enabled: true,
+      actorUid: 'sa_uid',
+      actorName: 'Super Admin',
+      actorRole: 'super_admin',
+      reason: 'Re-enable Cloud Functions mode',
+      firestoreDb: saDb as unknown as Parameters<typeof saveCloudFunctionsSetting>[0]['firestoreDb'],
+    })
+  );
+  await assertSucceeds(
+    updateDoc(doc(supDb, 'dailyClosings', closingDocId), {
+      status: 'submitted',
+      submittedBy: 'sup_uid',
+      updatedAt: serverTimestamp(),
+      updatedBy: 'sup_uid',
+    })
+  );
+  await assertFails(
+    updateDoc(doc(ownDb, 'dailyClosings', closingDocId), {
+      status: 'closed',
+      closedBy: 'own_uid',
+      locked: true,
+      updatedAt: serverTimestamp(),
+      updatedBy: 'own_uid',
+    })
+  );
+});
+
+
+
 

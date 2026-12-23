@@ -1,8 +1,14 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   Database,
+  Edit2,
+  Fuel,
+  Info,
+  Link2,
   ShieldAlert,
+  SlidersHorizontal,
   Truck,
   CheckCircle2,
   Lock,
@@ -13,6 +19,7 @@ import {
   Trash2,
   Unlock,
 } from 'lucide-react';
+import { buildFriendlyTankMappingGuide } from '../utils/tankMappingGuidance';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { ScreenToastBar, useScreenToast } from '../components/AppShell';
 import { parseFriendlyError } from '../firebase';
@@ -411,6 +418,23 @@ export const RetailScreen: React.FC<RetailScreenProps> = ({
     if (!opts?.isExceptionalUnlock && !opts?.isReturnForCorrection && validationErrors.length > 0) {
       notify('error', validationErrors[0]);
       return;
+    }
+
+    if (!opts?.isExceptionalUnlock && !opts?.isReturnForCorrection && targetStatus !== 'draft') {
+      const activeTankIds = new Set(masterData.tanks.filter((t) => t.active).map((t) => t.id));
+      const unmappedRow = evaluatedRows.find(({ row }) => !row.tankId || !activeTankIds.has(row.tankId));
+      if (unmappedRow) {
+        notify(
+          'error',
+          `Nozzle "${unmappedRow.row.nozzleNumber}" is not linked to an active fuel tank.`,
+          {
+            explicitCode: 'FV_CFG_NOZZLE_UNMAPPED',
+            nozzleLabel: unmappedRow.row.nozzleNumber,
+            operation: 'submit_retail_shift',
+          }
+        );
+        return;
+      }
     }
 
     if (!selectedTx) {
@@ -1188,6 +1212,8 @@ interface TankStockScreenProps {
   stockAdjustments: StockAdjustment[];
   userProfile: UserProfile;
   effectiveRole: UserRole;
+  canOpenDispensersTab?: boolean;
+  onOpenDispenserSetup?: () => void;
   onDataChanged: () => Promise<void>;
 }
 
@@ -1201,6 +1227,8 @@ export const TankStockScreen: React.FC<TankStockScreenProps> = ({
   stockAdjustments,
   userProfile,
   effectiveRole,
+  canOpenDispensersTab = false,
+  onOpenDispenserSetup,
   onDataChanged,
 }) => {
   const { toasts, notify, dismiss } = useScreenToast('tankStock');
@@ -1232,6 +1260,27 @@ export const TankStockScreen: React.FC<TankStockScreenProps> = ({
     () => tankCalcs.find((c) => c.tankId === selectedTank?.id) ?? null,
     [tankCalcs, selectedTank]
   );
+
+  // Deduplicated friendly tank-to-nozzle setup guides (one per affected fuel product: MS / HSD)
+  const unmappedGuides = useMemo(() => {
+    const seenProducts = new Set<string>();
+    const guides = [];
+    for (const tc of tankCalcs) {
+      if (!tc.mappingError || seenProducts.has(tc.productCode)) continue;
+      seenProducts.add(tc.productCode);
+      guides.push({
+        productCode: tc.productCode,
+        guide: buildFriendlyTankMappingGuide({
+          productCode: tc.productCode,
+          unmappedNozzleIds: tc.unmappedNozzleIds,
+          sameProductTanks: activeTanks,
+          effectiveRole,
+          canOpenDispensersTab: canOpenDispensersTab && Boolean(onOpenDispenserSetup),
+        }),
+      });
+    }
+    return guides;
+  }, [tankCalcs, activeTanks, effectiveRole, canOpenDispensersTab, onOpenDispenserSetup]);
 
   // Tanker Receipt Form State
   const [invoiceNumber, setInvoiceNumber] = useState('');
@@ -1390,6 +1439,95 @@ export const TankStockScreen: React.FC<TankStockScreenProps> = ({
     <div className="space-y-6">
       <ScreenToastBar toasts={toasts} onDismiss={dismiss} />
 
+      {/* Friendly Non-Technical Tank-to-Nozzle Setup Helper (deduplicated per fuel type) */}
+      {unmappedGuides.map(({ productCode, guide }) => (
+        <section
+          key={productCode}
+          aria-label={guide.headline}
+          className="rounded-xl border border-amber-300 dark:border-amber-700/70 bg-amber-50/90 dark:bg-amber-950/35 p-5 shadow-sm"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-lg bg-amber-100 dark:bg-amber-900/60 border border-amber-300 dark:border-amber-700 flex items-center justify-center shrink-0 text-amber-800 dark:text-amber-300">
+                <Link2 className="w-5 h-5" aria-hidden="true" />
+              </div>
+              <div className="space-y-1">
+                <h2 className="font-display text-sm sm:text-base font-bold text-amber-950 dark:text-amber-100">
+                  {guide.headline}
+                </h2>
+                <p className="text-xs sm:text-sm text-amber-900/90 dark:text-amber-200/90 leading-relaxed max-w-3xl">
+                  {guide.summary}
+                </p>
+              </div>
+            </div>
+
+            {guide.canFixDirectly && onOpenDispenserSetup && (
+              <button
+                type="button"
+                onClick={onOpenDispenserSetup}
+                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-amber-600 hover:bg-amber-700 dark:bg-amber-500 dark:hover:bg-amber-400 text-white dark:text-slate-950 text-xs sm:text-sm font-semibold shadow-sm shrink-0 transition-colors cursor-pointer"
+              >
+                <SlidersHorizontal className="w-4 h-4" aria-hidden="true" />
+                <span>{guide.actionButtonLabel}</span>
+                <ArrowRight className="w-4 h-4" aria-hidden="true" />
+              </button>
+            )}
+          </div>
+
+          {guide.unmappedNozzles.length > 0 && (
+            <div className="mt-4 pt-3 border-t border-amber-200/80 dark:border-amber-800/60">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-amber-800 dark:text-amber-300 mb-2">
+                Nozzles waiting to be connected ({guide.unmappedNozzles.length})
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {guide.unmappedNozzles.map((nozzleLabel) => (
+                  <span
+                    key={nozzleLabel}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white dark:bg-slate-900/80 border border-amber-300/90 dark:border-amber-700/80 text-xs font-semibold text-slate-900 dark:text-amber-100"
+                  >
+                    <Fuel className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" aria-hidden="true" />
+                    <span>{nozzleLabel}</span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {guide.canFixDirectly ? (
+            <div className="mt-4 grid grid-cols-1 md:grid-cols-3 gap-3">
+              {guide.steps.map((step) => {
+                const StepIcon =
+                  step.icon === 'menu' ? SlidersHorizontal : step.icon === 'edit' ? Edit2 : Link2;
+                return (
+                  <div
+                    key={step.number}
+                    className="rounded-lg bg-white/90 dark:bg-slate-900/70 border border-amber-200/90 dark:border-amber-800/70 p-3 flex items-start gap-2.5"
+                  >
+                    <span className="w-6 h-6 rounded-full bg-amber-600 dark:bg-amber-500 text-white dark:text-slate-950 text-xs font-bold flex items-center justify-center shrink-0 mt-0.5">
+                      {step.number}
+                    </span>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-slate-100">
+                        <StepIcon className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400 shrink-0" aria-hidden="true" />
+                        <span>{step.title}</span>
+                      </div>
+                      <p className="mt-1 text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
+                        {step.detail}
+                      </p>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="mt-4 rounded-lg bg-white/85 dark:bg-slate-900/65 border border-amber-200/90 dark:border-amber-800/70 p-3 flex items-start gap-2.5 text-xs text-slate-700 dark:text-slate-200">
+              <Info className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
+              <span>{guide.nonAdminMessage}</span>
+            </div>
+          )}
+        </section>
+      ))}
+
       {/* Tank Stock Overview Cards */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {tankCalcs.map((tc) => (
@@ -1397,27 +1535,48 @@ export const TankStockScreen: React.FC<TankStockScreenProps> = ({
             key={tc.tankId}
             onClick={() => setSelectedTankId(tc.tankId)}
             className={`bg-white border rounded-lg p-5 cursor-pointer transition-colors ${
-              selectedTank?.id === tc.tankId ? 'border-slate-900 ring-1 ring-slate-900' : 'border-slate-200 hover:border-slate-400'
+              selectedTank?.id === tc.tankId ? 'border-slate-900 ring-1 ring-slate-900 dark:border-amber-400 dark:ring-amber-400' : 'border-slate-200 hover:border-slate-400'
             }`}
           >
             <div className="flex items-center justify-between gap-2">
               <div>
                 <h3 className="font-display text-sm font-bold text-slate-900">{tc.tankName}</h3>
                 <div className="text-xs text-slate-500">
-                  Product: <strong className={tc.productCode === 'MS' ? 'text-emerald-700' : 'text-amber-700'}>{tc.productCode}</strong> · Capacity: <span className="font-num">{formatIndianNumber(tc.tankCapacityLitres, 0)} L</span>
+                  Product: <strong className={tc.productCode === 'MS' ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'}>{tc.productCode}</strong> · Capacity: <span className="font-num">{formatIndianNumber(tc.tankCapacityLitres, 0)} L</span>
                 </div>
               </div>
               {tc.abnormalVariance && (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold bg-red-100 text-red-800 rounded">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold bg-red-100 dark:bg-red-950/70 text-red-800 dark:text-red-200 rounded">
                   <AlertTriangle className="w-3 h-3" /> Abnormal Variance
                 </span>
               )}
             </div>
 
             {tc.mappingError && (
-              <div className="mt-3 p-2.5 rounded border border-red-300 bg-red-50 text-red-900 text-xs flex items-start gap-2">
-                <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-red-700" />
-                <span>{tc.mappingError}</span>
+              <div className="mt-3 px-3 py-2 rounded-md border border-amber-300/90 dark:border-amber-700/70 bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-200 text-xs flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Link2 className="w-3.5 h-3.5 shrink-0 text-amber-700 dark:text-amber-400" aria-hidden="true" />
+                  <span>
+                    Meter sales paused until {tc.unmappedNozzleIds.length || 'the'}{' '}
+                    {tc.productCode === 'MS' ? 'Petrol (MS)' : 'Diesel (HSD)'}{' '}
+                    {tc.unmappedNozzleIds.length === 1 ? 'nozzle is' : 'nozzles are'} connected to a tank.
+                  </span>
+                </div>
+                {(effectiveRole === 'super_admin' || effectiveRole === 'admin') &&
+                  canOpenDispensersTab &&
+                  onOpenDispenserSetup && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenDispenserSetup();
+                      }}
+                      className="shrink-0 inline-flex items-center gap-1 font-semibold text-amber-800 dark:text-amber-300 hover:underline cursor-pointer"
+                    >
+                      <span>Link</span>
+                      <ArrowRight className="w-3 h-3" aria-hidden="true" />
+                    </button>
+                  )}
               </div>
             )}
 

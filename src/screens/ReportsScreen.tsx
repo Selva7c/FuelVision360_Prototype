@@ -38,6 +38,7 @@ import {
   buildPeriodAuditReport,
   calculateCustomerBalancesFromLedger,
   calculateLubricantsSummary,
+  isReportAllowedByStationModules,
 } from '../utils/calculations';
 import {
   exportToCSV,
@@ -106,16 +107,16 @@ export const ReportsScreen: React.FC<ReportsScreenProps> = ({
   const today = getTodayISO();
   const [todayYear, todayMonth] = today.split('-').map(Number);
 
-  // Respect persisted 16-report configuration AND hide Lubricant reports when modules.lubricants === false
-  const lubricantsEnabled = masterData.config?.modules.lubricants === true;
+  // Respect persisted 16-report configuration AND fail-closed hide reports whose backing module is disabled
+  const stationModules = masterData.config?.modules;
   const visibleReports = useMemo(() => {
     return masterData.reportConfigurations.filter(
       (cfg) =>
         cfg.visible &&
         cfg.allowedRoles.includes(effectiveRole) &&
-        (lubricantsEnabled || cfg.reportId !== 'lubricants_stock_sales')
+        isReportAllowedByStationModules(cfg.reportId, stationModules)
     );
-  }, [masterData.reportConfigurations, effectiveRole, lubricantsEnabled]);
+  }, [masterData.reportConfigurations, effectiveRole, stationModules]);
 
   const [reportType, setReportType] = useState<ReportTypeId>(
     visibleReports[0]?.reportId || 'monthly_summary'

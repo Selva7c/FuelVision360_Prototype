@@ -41,6 +41,7 @@
       "properties": {
         "stationId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "modules": { "type": "object" },
+        "cloudFunctionsEnabled": { "type": "boolean", "description": "Super Admin toggle: true uses deployed Firebase Cloud Functions, false uses server-enforced Firestore Security Rules (Option A)." },
         "currency": { "type": "string", "maxLength": 10 },
         "currencySymbol": { "type": "string", "maxLength": 6 },
         "dateFormat": { "type": "string", "maxLength": 20 },

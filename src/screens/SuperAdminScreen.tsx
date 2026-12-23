@@ -10,10 +10,12 @@ import {
   Calculator,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   ClipboardCheck,
   Clock,
+  Cloud,
   Copy,
   Database,
   Download,
@@ -30,6 +32,7 @@ import {
   Info,
   KeyRound,
   LayoutDashboard,
+  Loader2,
   Lock,
   Plus,
   Receipt,
@@ -49,8 +52,11 @@ import {
   X,
 } from 'lucide-react';
 import { ScreenToastBar, useScreenToast } from '../components/AppShell';
+import { CloudFunctionsPanel } from '../components/CloudFunctionsPanel';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { GuidedErrorAlert } from '../components/GuidedErrorAlert';
 import { parseFriendlyError } from '../firebase';
+import { resolveGuidedError, type GuidedError } from '../utils/errorCatalog';
 import {
   ALL_ROLES,
   canAccessAdminTab,
@@ -63,8 +69,10 @@ import {
   getPermissionMatrixRows,
   isModuleEnabledForRole,
   MODULE_ROLE_MATRIX_ROWS,
+  resolveStationModulesFailClosed,
   ROLE_LABELS,
   ROLE_RESPONSIBILITY_GUIDE,
+  SUPER_ADMIN_ONLY_TABS,
   type ModuleMatrixCategory,
 } from '../utils/calculations';
 import {
@@ -77,8 +85,10 @@ import {
   fetchSystemErrorLogs,
   import17Dec2026WorkbookBaseline,
   initializeDefaultStationMasterData,
+  isCloudFunctionsEnabled,
   parseAndValidate17Dec2026Workbook,
   recordBaselineMetadataSnapshot,
+  recordSystemError,
   saveDispenser,
   saveExpenseCategory,
   saveFuelProduct,
@@ -91,6 +101,7 @@ import {
   saveShift,
   saveStationConfig,
   saveStationDetails,
+  saveStationModules,
   subscribeToSystemErrorLogs,
   updateFuelRateWithHistory,
   updateUserRoleAndStatus,
@@ -131,30 +142,198 @@ import { ALL_EXPORT_FORMATS, REPORT_APPROVAL_LABELS } from '../utils/exportRepor
 import { DEFAULT_PETTY_CASH_FLOAT } from '../utils/calculations';
 import { formatDateDDMMYYYY, formatINR, formatTimestampIST, getTodayISO } from '../utils/formatting';
 
+type AdminNavGroupId = 'master' | 'controls' | 'diagnostics';
+
+const ADMIN_NAV_GROUPS: Array<{ id: AdminNavGroupId; label: string }> = [
+  { id: 'master', label: 'Station Master' },
+  { id: 'controls', label: 'Access & Controls' },
+  { id: 'diagnostics', label: 'Diagnostics & Guides' },
+];
+
 const ALL_ADMIN_TABS: Array<{
   id: AdminTabId;
   label: string;
+  group: AdminNavGroupId;
   icon: React.ComponentType<{ className?: string }>;
+  iconBoxClass: string;
+  activeIconBoxClass: string;
+  activeRowClass: string;
   superAdminOnly?: boolean;
 }> = [
-  { id: 'station', label: 'A. Station Details', icon: Building2 },
-  { id: 'products', label: 'B. Fuel Products', icon: Fuel },
-  { id: 'lubricantsCatalog', label: 'Lubricants Catalog', icon: Droplets },
-  { id: 'dispensers', label: 'C. Dispensers & Nozzles', icon: Gauge },
-  { id: 'tanks', label: 'Fuel Tanks', icon: Database },
-  { id: 'rates', label: 'D. Fuel Rates', icon: IndianRupee },
-  { id: 'shifts', label: 'E. Shifts', icon: Clock },
-  { id: 'paymentModes', label: 'F. Payment Modes', icon: Wallet },
-  { id: 'expenseCategories', label: 'G. Expense Categories', icon: Receipt },
-  { id: 'modules', label: 'H. Modules', icon: Sliders, superAdminOnly: true },
-  { id: 'general', label: 'I. General Settings', icon: Settings },
-  { id: 'staffAudit', label: 'Staff & Audit Log', icon: Users },
-  { id: 'rolesPermissions', label: 'Roles & Responsibilities', icon: ShieldCheck },
-  { id: 'reportConfig', label: 'Report Configuration (16 Reports)', icon: FileBarChart2 },
-  { id: 'errorLog', label: 'Error Log', icon: Bug },
-  { id: 'productGuide', label: 'Product Guide & Formulas', icon: Calculator },
-  { id: 'screenFlow', label: 'Screen Flow & Usage Guide', icon: GitBranch },
-  { id: 'referenceLoader', label: 'Reference Data Loader (17-12-2026)', icon: HardDriveDownload },
+  {
+    id: 'station',
+    label: 'A. Station Details',
+    group: 'master',
+    icon: Building2,
+    iconBoxClass: 'bg-indigo-100 text-indigo-700 dark:bg-indigo-950/80 dark:text-indigo-300',
+    activeIconBoxClass: 'bg-indigo-500 text-white',
+    activeRowClass: 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-950 dark:text-indigo-100 border-indigo-200 dark:border-indigo-800',
+  },
+  {
+    id: 'products',
+    label: 'B. Fuel Products',
+    group: 'master',
+    icon: Fuel,
+    iconBoxClass: 'bg-amber-100 text-amber-700 dark:bg-amber-950/80 dark:text-amber-300',
+    activeIconBoxClass: 'bg-amber-500 text-white',
+    activeRowClass: 'bg-amber-50 dark:bg-amber-950/60 text-amber-950 dark:text-amber-100 border-amber-200 dark:border-amber-800',
+  },
+  {
+    id: 'lubricantsCatalog',
+    label: 'Lubricants Catalog',
+    group: 'master',
+    icon: Droplets,
+    iconBoxClass: 'bg-cyan-100 text-cyan-700 dark:bg-cyan-950/80 dark:text-cyan-300',
+    activeIconBoxClass: 'bg-cyan-600 text-white',
+    activeRowClass: 'bg-cyan-50 dark:bg-cyan-950/60 text-cyan-950 dark:text-cyan-100 border-cyan-200 dark:border-cyan-800',
+  },
+  {
+    id: 'dispensers',
+    label: 'C. Dispensers & Nozzles',
+    group: 'master',
+    icon: Gauge,
+    iconBoxClass: 'bg-orange-100 text-orange-700 dark:bg-orange-950/80 dark:text-orange-300',
+    activeIconBoxClass: 'bg-orange-500 text-white',
+    activeRowClass: 'bg-orange-50 dark:bg-orange-950/60 text-orange-950 dark:text-orange-100 border-orange-200 dark:border-orange-800',
+  },
+  {
+    id: 'tanks',
+    label: 'Fuel Tanks',
+    group: 'master',
+    icon: Database,
+    iconBoxClass: 'bg-blue-100 text-blue-700 dark:bg-blue-950/80 dark:text-blue-300',
+    activeIconBoxClass: 'bg-blue-600 text-white',
+    activeRowClass: 'bg-blue-50 dark:bg-blue-950/60 text-blue-950 dark:text-blue-100 border-blue-200 dark:border-blue-800',
+  },
+  {
+    id: 'rates',
+    label: 'D. Fuel Rates',
+    group: 'master',
+    icon: IndianRupee,
+    iconBoxClass: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/80 dark:text-emerald-300',
+    activeIconBoxClass: 'bg-emerald-600 text-white',
+    activeRowClass: 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-950 dark:text-emerald-100 border-emerald-200 dark:border-emerald-800',
+  },
+  {
+    id: 'shifts',
+    label: 'E. Shifts',
+    group: 'master',
+    icon: Clock,
+    iconBoxClass: 'bg-sky-100 text-sky-700 dark:bg-sky-950/80 dark:text-sky-300',
+    activeIconBoxClass: 'bg-sky-600 text-white',
+    activeRowClass: 'bg-sky-50 dark:bg-sky-950/60 text-sky-950 dark:text-sky-100 border-sky-200 dark:border-sky-800',
+  },
+  {
+    id: 'paymentModes',
+    label: 'F. Payment Modes',
+    group: 'master',
+    icon: Wallet,
+    iconBoxClass: 'bg-teal-100 text-teal-700 dark:bg-teal-950/80 dark:text-teal-300',
+    activeIconBoxClass: 'bg-teal-600 text-white',
+    activeRowClass: 'bg-teal-50 dark:bg-teal-950/60 text-teal-950 dark:text-teal-100 border-teal-200 dark:border-teal-800',
+  },
+  {
+    id: 'expenseCategories',
+    label: 'G. Expense Categories',
+    group: 'master',
+    icon: Receipt,
+    iconBoxClass: 'bg-pink-100 text-pink-700 dark:bg-pink-950/80 dark:text-pink-300',
+    activeIconBoxClass: 'bg-pink-600 text-white',
+    activeRowClass: 'bg-pink-50 dark:bg-pink-950/60 text-pink-950 dark:text-pink-100 border-pink-200 dark:border-pink-800',
+  },
+  {
+    id: 'modules',
+    label: 'H. Modules',
+    group: 'controls',
+    icon: Sliders,
+    iconBoxClass: 'bg-violet-100 text-violet-700 dark:bg-violet-950/80 dark:text-violet-300',
+    activeIconBoxClass: 'bg-violet-600 text-white',
+    activeRowClass: 'bg-violet-50 dark:bg-violet-950/60 text-violet-950 dark:text-violet-100 border-violet-200 dark:border-violet-800',
+    superAdminOnly: true,
+  },
+  {
+    id: 'cloudFunctions',
+    label: 'Cloud Functions',
+    group: 'controls',
+    icon: Cloud,
+    iconBoxClass: 'bg-sky-100 text-sky-700 dark:bg-sky-950/80 dark:text-sky-300',
+    activeIconBoxClass: 'bg-sky-600 text-white',
+    activeRowClass: 'bg-sky-50 dark:bg-sky-950/60 text-sky-950 dark:text-sky-100 border-sky-200 dark:border-sky-800',
+    superAdminOnly: true,
+  },
+  {
+    id: 'general',
+    label: 'I. General Settings',
+    group: 'controls',
+    icon: Settings,
+    iconBoxClass: 'bg-slate-200/80 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
+    activeIconBoxClass: 'bg-slate-800 dark:bg-slate-600 text-white',
+    activeRowClass: 'bg-slate-100 dark:bg-slate-800/80 text-slate-950 dark:text-slate-100 border-slate-300 dark:border-slate-700',
+  },
+  {
+    id: 'staffAudit',
+    label: 'Staff & Audit Log',
+    group: 'controls',
+    icon: Users,
+    iconBoxClass: 'bg-purple-100 text-purple-700 dark:bg-purple-950/80 dark:text-purple-300',
+    activeIconBoxClass: 'bg-purple-600 text-white',
+    activeRowClass: 'bg-purple-50 dark:bg-purple-950/60 text-purple-950 dark:text-purple-100 border-purple-200 dark:border-purple-800',
+  },
+  {
+    id: 'rolesPermissions',
+    label: 'Roles & Responsibilities',
+    group: 'controls',
+    icon: ShieldCheck,
+    iconBoxClass: 'bg-green-100 text-green-700 dark:bg-green-950/80 dark:text-green-300',
+    activeIconBoxClass: 'bg-green-600 text-white',
+    activeRowClass: 'bg-green-50 dark:bg-green-950/60 text-green-950 dark:text-green-100 border-green-200 dark:border-green-800',
+  },
+  {
+    id: 'reportConfig',
+    label: 'Report Configuration (16 Reports)',
+    group: 'controls',
+    icon: FileBarChart2,
+    iconBoxClass: 'bg-fuchsia-100 text-fuchsia-700 dark:bg-fuchsia-950/80 dark:text-fuchsia-300',
+    activeIconBoxClass: 'bg-fuchsia-600 text-white',
+    activeRowClass: 'bg-fuchsia-50 dark:bg-fuchsia-950/60 text-fuchsia-950 dark:text-fuchsia-100 border-fuchsia-200 dark:border-fuchsia-800',
+    superAdminOnly: true,
+  },
+  {
+    id: 'errorLog',
+    label: 'Error Log',
+    group: 'diagnostics',
+    icon: Bug,
+    iconBoxClass: 'bg-rose-100 text-rose-700 dark:bg-rose-950/80 dark:text-rose-300',
+    activeIconBoxClass: 'bg-rose-600 text-white',
+    activeRowClass: 'bg-rose-50 dark:bg-rose-950/60 text-rose-950 dark:text-rose-100 border-rose-200 dark:border-rose-800',
+  },
+  {
+    id: 'productGuide',
+    label: 'Product Guide & Formulas',
+    group: 'diagnostics',
+    icon: Calculator,
+    iconBoxClass: 'bg-yellow-100 text-yellow-800 dark:bg-yellow-950/80 dark:text-yellow-300',
+    activeIconBoxClass: 'bg-amber-600 text-white',
+    activeRowClass: 'bg-yellow-50 dark:bg-yellow-950/60 text-yellow-950 dark:text-yellow-100 border-yellow-200 dark:border-yellow-800',
+  },
+  {
+    id: 'screenFlow',
+    label: 'Screen Flow & Usage Guide',
+    group: 'diagnostics',
+    icon: GitBranch,
+    iconBoxClass: 'bg-lime-100 text-lime-700 dark:bg-lime-950/80 dark:text-lime-300',
+    activeIconBoxClass: 'bg-lime-600 text-white',
+    activeRowClass: 'bg-lime-50 dark:bg-lime-950/60 text-lime-950 dark:text-lime-100 border-lime-200 dark:border-lime-800',
+  },
+  {
+    id: 'referenceLoader',
+    label: 'Reference Data Loader (17-12-2026)',
+    group: 'diagnostics',
+    icon: HardDriveDownload,
+    iconBoxClass: 'bg-sky-100 text-sky-800 dark:bg-sky-950/80 dark:text-sky-300',
+    activeIconBoxClass: 'bg-sky-700 text-white',
+    activeRowClass: 'bg-sky-50 dark:bg-sky-950/60 text-sky-950 dark:text-sky-100 border-sky-200 dark:border-sky-800',
+  },
 ];
 
 const MODULE_META: Array<{ key: keyof ModuleConfig; label: string; description: string }> = [
@@ -162,7 +341,11 @@ const MODULE_META: Array<{ key: keyof ModuleConfig; label: string; description: 
   { key: 'retail', label: 'Retail MS & HSD', description: 'Combined MS & HSD nozzle meter readings with DRAFT → SUBMITTED → APPROVED hard-lock.' },
   { key: 'tankStock', label: 'Fuel Stock, Tank Dip & Tanker Receipts', description: 'Authoritative tank book stock, capacity validation, and tank dip lifecycle.' },
   { key: 'collections', label: 'Collections', description: 'Separated Cash, UPI, Card/POS, and Credit collections with UTR settlement idempotency.' },
-  { key: 'creditLedger', label: 'Credit Ledger', description: 'Normalized customer identities and immutable credit sales/collections ledger.' },
+  {
+    key: 'creditLedger',
+    label: 'Credit Ledger (Disabled by Default)',
+    description: 'Normalized customer identities and immutable credit sales/collections ledger. Toggling never deletes historical records.',
+  },
   { key: 'cashDenominations', label: 'Cash Denominations', description: 'Physical ₹500–₹1 cash count sheet with ₹5,000 Petty Cash float separated.' },
   { key: 'expenses', label: 'Expenses', description: 'Custody-separated expenses with duplicate voucher protection and reversals.' },
   { key: 'dailySummary', label: 'Daily Summary', description: 'Authoritative daily closing (OPEN → SUBMITTED → CLOSED → VERIFIED) and cash reconciliation.' },
@@ -180,6 +363,8 @@ interface SuperAdminScreenProps {
   masterData: MasterDataBundle;
   userProfile: UserProfile;
   effectiveRole: UserRole;
+  requestedTab?: AdminTabId | null;
+  onBlockedTabAccess?: (tabId: AdminTabId) => void;
   onDataChanged: () => Promise<void>;
 }
 
@@ -189,6 +374,8 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
   masterData,
   userProfile,
   effectiveRole,
+  requestedTab = null,
+  onBlockedTabAccess,
   onDataChanged,
 }) => {
   const toastScope = panelMode === 'super_admin' ? 'superAdmin' : 'admin';
@@ -226,7 +413,13 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
   );
 
   const [activeTab, setActiveTab] = useState<AdminTabId>(() => visibleTabs[0]?.id || 'station');
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [savingModules, setSavingModules] = useState(false);
+  const [moduleSaveSuccess, setModuleSaveSuccess] = useState<string | null>(null);
+  const [moduleSaveError, setModuleSaveError] = useState<GuidedError | null>(null);
+  const actionInFlightRef = useRef(false);
+  const moduleSaveInFlightRef = useRef(false);
   const [deleteTarget, setDeleteTarget] = useState<{
     collectionName: DeletableMasterCollection;
     id: string;
@@ -265,6 +458,18 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
   const [selectedFlowIdx, setSelectedFlowIdx] = useState<number>(0);
   const [showAllFlowCards, setShowAllFlowCards] = useState<boolean>(false);
   const flowDetailRef = useRef<HTMLDivElement | null>(null);
+
+  // Honor deep-linked requestedTab when authorized; block and notify if unauthorized
+  useEffect(() => {
+    if (!requestedTab) return;
+    if (canAccessAdminTab(effectiveRole, requestedTab, adminTabVisibility, roleModuleAccess)) {
+      setActiveTab(requestedTab);
+    } else {
+      onBlockedTabAccess?.(requestedTab);
+      const fallback = visibleTabs[0]?.id || 'station';
+      setActiveTab(fallback);
+    }
+  }, [requestedTab, effectiveRole, adminTabVisibility, roleModuleAccess, visibleTabs, onBlockedTabAccess]);
 
   // Ensure Admin or other roles can never land on excluded or disabled tabs
   useEffect(() => {
@@ -366,36 +571,45 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
   const [loaderModalOpen, setLoaderModalOpen] = useState(false);
   const [loaderReason, setLoaderReason] = useState('');
 
+  // Sync Station Details ONLY when masterData.station changes (never overwritten by live staff snapshots)
   useEffect(() => {
-    if (masterData.station) {
-      setStationName(masterData.station.name);
-      setStationAddress(masterData.station.address || '');
-      setStationPhone(masterData.station.phone || '');
-      setStationEmail(masterData.station.email || '');
-      setOilCompany(masterData.station.oilCompany || '');
-      setDealerCode(masterData.station.dealerCode || '');
-      setBusinessDetails(masterData.station.businessDetails || '');
-    }
-    if (masterData.config) {
-      setModules({ ...DEFAULT_MODULE_CONFIG, ...masterData.config.modules });
-      setAdminTabVisibility(masterData.config.adminTabVisibility || {});
-      setRoleModuleAccess(masterData.config.roleModuleAccess || {});
-      setCurrency(masterData.config.currency || 'INR');
-      setCurrencySymbol(masterData.config.currencySymbol || '₹');
-      setDateFormat(masterData.config.dateFormat || 'DD-MM-YYYY');
-      setReportFooterNote(masterData.config.reportFooterNote || '');
-      setAllowOperatorEditDrafts(Boolean(masterData.config.allowOperatorEditDrafts));
-      setRequireClosingRemarks(Boolean(masterData.config.requireClosingRemarks));
-      setPettyCashFloatAmount(String(masterData.config.pettyCashFloatAmount ?? DEFAULT_PETTY_CASH_FLOAT));
-      setDefaultMeterCapacity(String(masterData.config.defaultMeterCapacity ?? 999999.99));
-    }
+    if (!masterData.station) return;
+    setStationName(masterData.station.name);
+    setStationAddress(masterData.station.address || '');
+    setStationPhone(masterData.station.phone || '');
+    setStationEmail(masterData.station.email || '');
+    setOilCompany(masterData.station.oilCompany || '');
+    setDealerCode(masterData.station.dealerCode || '');
+    setBusinessDetails(masterData.station.businessDetails || '');
+  }, [masterData.station]);
+
+  // Sync Station Config & H. Modules ONLY when masterData.config changes (preserves unsaved toggles on live staff updates)
+  useEffect(() => {
+    if (!masterData.config) return;
+    setModules(resolveStationModulesFailClosed(masterData.config.modules));
+    setAdminTabVisibility(masterData.config.adminTabVisibility || {});
+    setRoleModuleAccess(masterData.config.roleModuleAccess || {});
+    setCurrency(masterData.config.currency || 'INR');
+    setCurrencySymbol(masterData.config.currencySymbol || '₹');
+    setDateFormat(masterData.config.dateFormat || 'DD-MM-YYYY');
+    setReportFooterNote(masterData.config.reportFooterNote || '');
+    setAllowOperatorEditDrafts(Boolean(masterData.config.allowOperatorEditDrafts));
+    setRequireClosingRemarks(Boolean(masterData.config.requireClosingRemarks));
+    setPettyCashFloatAmount(String(masterData.config.pettyCashFloatAmount ?? DEFAULT_PETTY_CASH_FLOAT));
+    setDefaultMeterCapacity(String(masterData.config.defaultMeterCapacity ?? 999999.99));
+  }, [masterData.config]);
+
+  useEffect(() => {
     if (!nozDispenserId && masterData.dispensers.length > 0) {
       setNozDispenserId(masterData.dispensers[0].id);
     }
+  }, [masterData.dispensers, nozDispenserId]);
+
+  useEffect(() => {
     if (!rateProductId && masterData.fuelProducts.length > 0) {
       setRateProductId(masterData.fuelProducts[0].id);
     }
-  }, [masterData, nozDispenserId, rateProductId]);
+  }, [masterData.fuelProducts, rateProductId]);
 
   // Live error log subscription for Admin & Super Admin (immediately shows any error thrown on any screen)
   useEffect(() => {
@@ -427,6 +641,8 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
   }, [activeTab, stationId, isAdminOrAbove, notify]);
 
   const runAction = async (fn: () => Promise<unknown>, successMessage: string) => {
+    if (actionInFlightRef.current) return;
+    actionInFlightRef.current = true;
     setSaving(true);
     try {
       await fn();
@@ -435,7 +651,62 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
     } catch (err) {
       notify('error', parseFriendlyError(err));
     } finally {
+      actionInFlightRef.current = false;
       setSaving(false);
+    }
+  };
+
+  const handleSaveModuleSettings = async () => {
+    if (!isSuperAdmin || moduleSaveInFlightRef.current || savingModules) return;
+    moduleSaveInFlightRef.current = true;
+    setSavingModules(true);
+    setModuleSaveSuccess(null);
+    setModuleSaveError(null);
+    try {
+      const attemptKey = `mod_${stationId}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const res = await saveStationModules(
+        stationId,
+        modules,
+        effectiveRole,
+        'Super Admin H. Modules toggle update',
+        attemptKey,
+        { uid: userProfile.uid, displayName: userProfile.displayName }
+      );
+      setModules(res.modules);
+      await onDataChanged();
+      const versionTag = typeof res.configVersion === 'number' ? ` (v${res.configVersion})` : '';
+      const summaryMsg = res.unchanged
+        ? `Module settings are already up to date${versionTag}. Lubricants: ${
+            res.modules.lubricants ? 'ENABLED' : 'DISABLED'
+          } · Credit Ledger: ${res.modules.creditLedger ? 'ENABLED' : 'DISABLED'}.`
+        : `Module settings saved${versionTag}. Lubricants: ${
+            res.modules.lubricants ? 'ENABLED' : 'DISABLED'
+          } · Credit Ledger: ${res.modules.creditLedger ? 'ENABLED' : 'DISABLED'}.`;
+      setModuleSaveSuccess(summaryMsg);
+      notify('success', summaryMsg);
+    } catch (err) {
+      const guided = resolveGuidedError(err, {
+        role: effectiveRole,
+        screen: 'superAdmin',
+        operation: 'updateStationModulesSuperAdminOnly',
+        modules,
+        roleModuleAccess,
+        adminTabVisibility,
+      });
+      setModuleSaveError(guided);
+      recordSystemError({
+        stationId,
+        screen: 'superAdmin',
+        operation: 'updateStationModulesSuperAdminOnly',
+        message: `[${guided.code} | ${guided.refId}] ${guided.title}: ${guided.diagnosticSummary}`,
+        severity: guided.severity === 'critical' ? 'critical' : guided.severity === 'warning' ? 'warning' : 'error',
+        actorUid: userProfile.uid,
+        actorName: userProfile.displayName,
+        actorRole: effectiveRole,
+      });
+    } finally {
+      moduleSaveInFlightRef.current = false;
+      setSavingModules(false);
     }
   };
 
@@ -548,19 +819,19 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
       <ScreenToastBar toasts={toasts} onDismiss={dismiss} />
 
       {/* Role Context Banner */}
-      <div className="bg-white border border-slate-200 rounded-lg p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
         <div className="flex items-start gap-3">
-          <div className="w-9 h-9 rounded-lg bg-slate-900 text-amber-400 flex items-center justify-center shrink-0">
+          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white flex items-center justify-center shrink-0 shadow-xs">
             <ShieldCheck className="w-5 h-5" aria-hidden="true" />
           </div>
           <div>
-            <strong className="text-slate-900 font-display text-sm">
+            <strong className="text-slate-900 dark:text-slate-100 font-display text-sm">
               {isSuperAdmin ? 'Super Admin Console — Full System Authority' : 'Admin Panel — Station Administration'}
             </strong>
-            <p className="text-slate-500 mt-0.5">
+            <p className="text-slate-500 dark:text-slate-400 mt-0.5">
               {isSuperAdmin
                 ? 'Full access including H. Modules, Report Configuration (16 Reports), System Error Log, Roles & Responsibilities, 17-12-2026 Reference Loader, and full master CRUD.'
-                : 'Full administrative parity with Super Admin — including Report Configuration (16 Reports), System Error Log, 17-12-2026 Reference Loader, Roles & Responsibilities, and Shared Staff Management — except H. Modules (Super Admin exclusive) and Super Admin identity creation/promotion safeguard.'}
+                : 'Station administration covering Station Master, System Error Log, 17-12-2026 Reference Loader, Roles & Responsibilities, and Shared Staff Management — H. Modules, Report Configuration (16 Reports), and Super Admin identity controls are reserved exclusively for Super Admin.'}
             </p>
           </div>
         </div>
@@ -573,13 +844,13 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
 
       {/* Super Admin First-Time Station Setup Card */}
       {!masterData.station && isSuperAdmin && (
-        <div className="bg-amber-50 border border-amber-200 rounded-lg p-5 flex flex-wrap items-center justify-between gap-4">
+        <div className="bg-amber-50 border border-amber-200 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
           <div className="space-y-1 max-w-2xl">
             <h2 className="font-display text-base font-bold text-amber-950">
               Initialize DURAI ENERGY FUELS Master Data
             </h2>
             <p className="text-xs text-amber-900">
-              Creates MS/HSD products, 20,000 L tanks, dispensers, nozzles, shifts, payment modes, expense categories, and 16-report registry (Lubricants disabled by default).
+              Creates MS/HSD products, 20,000 L tanks, dispensers, nozzles, shifts, payment modes, expense categories, and 16-report registry (Lubricants &amp; Credit Ledger disabled by default).
             </p>
           </div>
           <button
@@ -599,33 +870,110 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
         </div>
       )}
 
-      {/* Horizontal Section Tabs with Icons (Dynamic Admin Visibility + Super Admin Exclusions) */}
-      <div className="bg-white border border-slate-200 rounded-lg p-2 flex flex-wrap gap-1.5">
-        {visibleTabs.map((t) => {
-          const TabIcon = t.icon;
-          const isActive = activeTab === t.id;
-          return (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setActiveTab(t.id)}
-              className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                isActive
-                  ? 'bg-slate-900 text-white shadow-xs'
-                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-              }`}
-            >
-              <TabIcon className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-amber-400' : 'text-slate-500'}`} aria-hidden="true" />
-              <span>{t.label}</span>
-              {t.id === 'errorLog' && errorLogs.length > 0 && (
-                <span className={`ml-0.5 px-1.5 py-0.5 text-[10px] font-bold rounded-full font-num ${isActive ? 'bg-red-500 text-white' : 'bg-red-100 text-red-700'}`}>
-                  {errorLogs.length}
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </div>
+      {/* Vertical Colourful Super Admin Console Layout (Sidebar Nav + Active Workspace) */}
+      <div className="grid grid-cols-1 lg:grid-cols-[276px_minmax(0,1fr)] gap-5 items-start">
+        {/* Mobile Collapsible Vertical Menu Trigger */}
+        <div className="lg:hidden">
+          {(() => {
+            const currentTabMeta = visibleTabs.find((t) => t.id === activeTab) || visibleTabs[0];
+            const ActiveIcon = currentTabMeta?.icon || Settings;
+            return (
+              <button
+                type="button"
+                onClick={() => setMobileNavOpen((prev) => !prev)}
+                aria-expanded={mobileNavOpen}
+                className="w-full flex items-center justify-between gap-3 px-3.5 py-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-left shadow-xs"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${currentTabMeta?.activeIconBoxClass || 'bg-slate-900 text-white'}`}>
+                    <ActiveIcon className="w-4 h-4" aria-hidden="true" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                      Console Section
+                    </div>
+                    <div className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                      {currentTabMeta?.label || 'Station Details'}
+                    </div>
+                  </div>
+                </div>
+                <ChevronDown
+                  className={`w-4 h-4 text-slate-500 transition-transform shrink-0 ${mobileNavOpen ? 'rotate-180' : ''}`}
+                  aria-hidden="true"
+                />
+              </button>
+            );
+          })()}
+        </div>
+
+        {/* Vertical Left Sidebar Rail with Colourful Icons */}
+        <nav
+          aria-label="Super Admin Console Navigation"
+          data-testid="super-admin-vertical-nav"
+          className={`${
+            mobileNavOpen ? 'block' : 'hidden'
+          } lg:block lg:sticky lg:top-20 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 space-y-4 shadow-xs`}
+        >
+          {ADMIN_NAV_GROUPS.map((group) => {
+            const groupTabs = visibleTabs.filter((t) => t.group === group.id);
+            if (groupTabs.length === 0) return null;
+            return (
+              <div key={group.id} className="space-y-1">
+                <div className="px-2.5 pb-1 text-[10px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                  {group.label}
+                </div>
+                <div className="space-y-1">
+                  {groupTabs.map((t) => {
+                    const TabIcon = t.icon;
+                    const isActive = activeTab === t.id;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        data-testid={`admin-tab-${t.id}`}
+                        aria-current={isActive ? 'page' : undefined}
+                        onClick={() => {
+                          setActiveTab(t.id);
+                          setMobileNavOpen(false);
+                        }}
+                        className={`w-full flex items-center justify-between gap-2.5 px-2.5 py-2 text-xs rounded-lg border transition-all text-left ${
+                          isActive
+                            ? `${t.activeRowClass} font-semibold shadow-xs`
+                            : 'border-transparent text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/70 hover:text-slate-950 dark:hover:text-white font-medium'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2.5 min-w-0">
+                          <span
+                            className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 transition-colors ${
+                              isActive ? t.activeIconBoxClass : t.iconBoxClass
+                            }`}
+                          >
+                            <TabIcon className="w-3.5 h-3.5" aria-hidden="true" />
+                          </span>
+                          <span className="truncate">{t.label}</span>
+                        </span>
+                        {t.id === 'errorLog' && errorLogs.length > 0 && (
+                          <span
+                            className={`px-1.5 py-0.5 text-[10px] font-bold rounded-md font-num shrink-0 ${
+                              isActive
+                                ? 'bg-rose-600 text-white'
+                                : 'bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300'
+                            }`}
+                          >
+                            {errorLogs.length}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })}
+        </nav>
+
+        {/* Right Active Tab Workspace Column */}
+        <div className="min-w-0 space-y-6">
 
       {/* A. Station Details */}
       {activeTab === 'station' && (
@@ -1155,8 +1503,13 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
                   </button>
                 </div>
                 {masterData.tanks.length > 0 && (
-                  <select value={nozTankId} onChange={(e) => setNozTankId(e.target.value)} className="sm:col-span-2 px-2 py-1.5 border border-slate-300 rounded">
-                    <option value="">Linked Tank (optional)</option>
+                  <select
+                    value={nozTankId}
+                    onChange={(e) => setNozTankId(e.target.value)}
+                    aria-label="Select Linked Tank"
+                    className="sm:col-span-2 px-2 py-1.5 border border-slate-300 rounded"
+                  >
+                    <option value="">Select Linked Tank</option>
                     {masterData.tanks.map((t) => (
                       <option key={t.id} value={t.id}>{t.tankCode} · {t.name} ({t.productCode})</option>
                     ))}
@@ -1175,14 +1528,35 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
               </form>
             )}
             <div className="divide-y divide-slate-200 border border-slate-200 rounded-md">
-              {masterData.nozzles.map((n: Nozzle) => (
+              {masterData.nozzles.map((n: Nozzle) => {
+                const linkedTank = n.tankId ? masterData.tanks.find((t) => t.id === n.tankId) : undefined;
+                const sameProductTankCount = masterData.tanks.filter(
+                  (t) => t.productCode === n.productCode && t.active !== false
+                ).length;
+                const needsTankLink = n.active !== false && !linkedTank && sameProductTankCount > 1;
+                return (
                 <div key={n.id} className="p-3 flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <strong className="text-slate-900">{n.nozzleNumber}</strong> · {n.dispenserName} ({n.productCode})
-                    {n.meterCapacity ? <span className="text-slate-500 font-num"> · Cap {n.meterCapacity}</span> : null}{' '}
-                    <span className={`ml-1.5 font-semibold ${n.active ? 'text-emerald-700' : 'text-red-700'}`}>
-                      {n.active ? 'Active' : 'Disabled'}
-                    </span>
+                  <div className="space-y-1">
+                    <div>
+                      <strong className="text-slate-900">{n.nozzleNumber}</strong> · {n.dispenserName} ({n.productCode})
+                      {n.meterCapacity ? <span className="text-slate-500 font-num"> · Cap {n.meterCapacity}</span> : null}{' '}
+                      <span className={`ml-1.5 font-semibold ${n.active ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-700 dark:text-red-400'}`}>
+                        {n.active ? 'Active' : 'Disabled'}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      {linkedTank ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300 font-medium">
+                          Linked Tank: {linkedTank.name} ({linkedTank.productCode})
+                        </span>
+                      ) : needsTankLink ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 font-semibold">
+                          No tank linked — click Edit to choose a {n.productCode} tank
+                        </span>
+                      ) : (
+                        <span className="text-slate-500">Auto-linked to single {n.productCode} tank</span>
+                      )}
+                    </div>
                   </div>
                   {canEditMasterFields && (
                     <div className="flex items-center gap-1.5">
@@ -1228,7 +1602,8 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
                     </div>
                   )}
                 </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         </div>
@@ -1295,18 +1670,99 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
                   setTankActive(true);
                 }, editingTankId ? 'Fuel tank updated.' : 'Fuel tank added.');
               }}
-              className="grid grid-cols-1 sm:grid-cols-7 gap-2"
+              className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-[minmax(140px,1.2fr)_minmax(145px,1.4fr)_minmax(82px,0.7fr)_minmax(108px,1fr)_minmax(118px,1fr)_minmax(104px,1fr)_auto] gap-3 items-end"
             >
-              <input type="text" required value={tankCode} onChange={(e) => setTankCode(e.target.value)} placeholder="TANK-MS-02 *" className="px-2.5 py-2 border border-slate-300 rounded font-num" />
-              <input type="text" required value={tankName} onChange={(e) => setTankName(e.target.value)} placeholder="Tank Name *" className="px-2.5 py-2 border border-slate-300 rounded" />
-              <select value={tankProduct} onChange={(e) => setTankProduct(e.target.value as FuelProductCode)} className="px-2.5 py-2 border border-slate-300 rounded">
-                <option value="MS">MS</option>
-                <option value="HSD">HSD</option>
-              </select>
-              <input type="number" min="1" required value={tankCapacity} onChange={(e) => setTankCapacity(e.target.value)} placeholder="Capacity (L) *" className="px-2.5 py-2 border border-slate-300 rounded font-num" />
-              <input type="number" min="0" required value={tankOpening} onChange={(e) => setTankOpening(e.target.value)} placeholder="Opening (L)" className="px-2.5 py-2 border border-slate-300 rounded font-num" />
-              <input type="number" min="0" value={tankMinSafe} onChange={(e) => setTankMinSafe(e.target.value)} placeholder="Min Safe (L)" className="px-2.5 py-2 border border-slate-300 rounded font-num" />
-              <button type="submit" disabled={saving} className="px-3 py-2 font-semibold text-white bg-slate-900 rounded">
+              <div className="min-w-0">
+                <label htmlFor="tank-code-input" className="block text-xs font-medium text-slate-700 mb-1 whitespace-nowrap">
+                  Tank Code *
+                </label>
+                <input
+                  id="tank-code-input"
+                  type="text"
+                  required
+                  value={tankCode}
+                  onChange={(e) => setTankCode(e.target.value)}
+                  placeholder="e.g., TANK-MS-02"
+                  className="w-full min-w-[135px] px-2.5 py-2 border border-slate-300 rounded font-num"
+                />
+              </div>
+              <div className="min-w-0">
+                <label htmlFor="tank-name-input" className="block text-xs font-medium text-slate-700 mb-1 whitespace-nowrap">
+                  Tank Name *
+                </label>
+                <input
+                  id="tank-name-input"
+                  type="text"
+                  required
+                  value={tankName}
+                  onChange={(e) => setTankName(e.target.value)}
+                  placeholder="Tank Name"
+                  className="w-full px-2.5 py-2 border border-slate-300 rounded"
+                />
+              </div>
+              <div className="min-w-0">
+                <label htmlFor="tank-product-select" className="block text-xs font-medium text-slate-700 mb-1 whitespace-nowrap">
+                  Product
+                </label>
+                <select
+                  id="tank-product-select"
+                  value={tankProduct}
+                  onChange={(e) => setTankProduct(e.target.value as FuelProductCode)}
+                  className="w-full px-2.5 py-2 border border-slate-300 rounded"
+                >
+                  <option value="MS">MS</option>
+                  <option value="HSD">HSD</option>
+                </select>
+              </div>
+              <div className="min-w-0">
+                <label htmlFor="tank-capacity-input" className="block text-xs font-medium text-slate-700 mb-1 whitespace-nowrap">
+                  Capacity (L) *
+                </label>
+                <input
+                  id="tank-capacity-input"
+                  type="number"
+                  min="1"
+                  required
+                  value={tankCapacity}
+                  onChange={(e) => setTankCapacity(e.target.value)}
+                  placeholder="20000"
+                  className="w-full px-2.5 py-2 border border-slate-300 rounded font-num"
+                />
+              </div>
+              <div className="min-w-0">
+                <label htmlFor="tank-opening-input" className="block text-xs font-medium text-slate-700 mb-1 whitespace-nowrap">
+                  Opening Stock (L) *
+                </label>
+                <input
+                  id="tank-opening-input"
+                  type="number"
+                  min="0"
+                  required
+                  value={tankOpening}
+                  onChange={(e) => setTankOpening(e.target.value)}
+                  placeholder="0"
+                  className="w-full px-2.5 py-2 border border-slate-300 rounded font-num"
+                />
+              </div>
+              <div className="min-w-0">
+                <label htmlFor="tank-min-alert-input" className="block text-xs font-medium text-slate-700 mb-1 whitespace-nowrap">
+                  Min Alert (L)
+                </label>
+                <input
+                  id="tank-min-alert-input"
+                  type="number"
+                  min="0"
+                  value={tankMinSafe}
+                  onChange={(e) => setTankMinSafe(e.target.value)}
+                  placeholder="2000"
+                  className="w-full px-2.5 py-2 border border-slate-300 rounded font-num"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={saving}
+                className="w-full xl:w-auto px-3.5 py-2 font-semibold text-white bg-slate-900 rounded whitespace-nowrap hover:bg-slate-800 transition-colors"
+              >
                 {editingTankId ? 'Update Tank' : 'Add Tank'}
               </button>
             </form>
@@ -1776,69 +2232,138 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
 
       {/* H. Modules — STRICTLY SUPER ADMIN ONLY */}
       {activeTab === 'modules' && isSuperAdmin && (
-        <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-5">
-          <div>
-            <h2 className="font-display text-base font-bold text-slate-900">H. Application Modules (Super Admin Only)</h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Admin is strictly excluded from H. Modules in UI, backend Cloud Functions, and Firestore Security Rules. Toggling a module never deletes historical records.
-            </p>
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="font-display text-base font-bold text-slate-900 dark:text-slate-100">
+                H. Application Modules (Super Admin Only)
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Admin is strictly excluded from H. Modules in UI, backend Cloud Functions, and Firestore Security Rules. Lubricants &amp; Credit Ledger are disabled by default. Toggling a module never deletes historical records.
+              </p>
+            </div>
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold rounded-md bg-violet-50 dark:bg-violet-950/60 text-violet-800 dark:text-violet-200 border border-violet-200 dark:border-violet-800">
+              <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+              {isCloudFunctionsEnabled() ? 'Cloud Function Protected' : 'Security Rules Protected (Option A)'}
+            </span>
           </div>
-          <div className="divide-y divide-slate-200 border border-slate-200 rounded-md">
+
+          {moduleSaveSuccess && (
+            <div
+              role="status"
+              data-testid="module-save-success"
+              className="p-3.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-100 text-xs flex items-start justify-between gap-2.5"
+            >
+              <div className="flex items-start gap-2">
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                <span className="font-medium leading-relaxed">{moduleSaveSuccess}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setModuleSaveSuccess(null)}
+                aria-label="Dismiss save confirmation"
+                className="p-0.5 opacity-70 hover:opacity-100"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {moduleSaveError && (
+            <div data-testid="module-save-error">
+              <GuidedErrorAlert
+                error={moduleSaveError}
+                viewerRole={effectiveRole}
+                onRetry={() => void handleSaveModuleSettings()}
+                onDismiss={() => setModuleSaveError(null)}
+              />
+            </div>
+          )}
+
+          <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
             {MODULE_META.map((item) => {
-              const enabled = modules[item.key] !== false;
+              const enabled = modules[item.key] === true;
               return (
-                <div key={item.key} className="p-4 flex items-center justify-between gap-4">
+                <div
+                  key={item.key}
+                  className="p-4 flex items-center justify-between gap-4 hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
+                >
                   <div>
-                    <div className="text-sm font-semibold text-slate-900">{item.label}</div>
-                    <p className="text-xs text-slate-500">{item.description}</p>
+                    <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">{item.label}</div>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">{item.description}</p>
                   </div>
-                  <label className="inline-flex items-center gap-2 cursor-pointer shrink-0">
+                  <label className="inline-flex items-center gap-2.5 cursor-pointer shrink-0">
                     <input
                       type="checkbox"
+                      data-testid={`module-toggle-${item.key}`}
+                      disabled={savingModules}
                       checked={enabled}
-                      onChange={(e) => setModules((prev) => ({ ...prev, [item.key]: e.target.checked }))}
-                      className="w-4 h-4 accent-slate-900"
+                      onChange={(e) => {
+                        setModuleSaveSuccess(null);
+                        setModuleSaveError(null);
+                        setModules((prev) => ({ ...prev, [item.key]: e.target.checked }));
+                      }}
+                      className="w-4 h-4 accent-violet-600 cursor-pointer disabled:opacity-50"
                     />
-                    <span className="text-xs font-semibold w-16">{enabled ? 'ENABLED' : 'DISABLED'}</span>
+                    <span
+                      className={`text-xs font-bold w-20 text-right ${
+                        enabled
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
+                      {enabled ? 'ENABLED' : 'DISABLED'}
+                    </span>
                   </label>
                 </div>
               );
             })}
           </div>
-          <div className="flex justify-end">
+          <div className="flex items-center justify-between gap-3 pt-1">
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              {isCloudFunctionsEnabled() ? (
+                <>
+                  Changes persist via <code className="font-mono">updateStationModulesSuperAdminOnly</code> (us-central1) and take effect immediately across all roles.
+                </>
+              ) : (
+                <>
+                  Changes persist via server-enforced Firestore Security Rules (Option A) and take effect immediately across all roles.
+                </>
+              )}
+            </span>
             <button
               type="button"
-              disabled={saving}
-              onClick={() =>
-                void runAction(
-                  () =>
-                    saveStationConfig(
-                      {
-                        stationId,
-                        modules,
-                        currency,
-                        currencySymbol,
-                        dateFormat,
-                        reportFooterNote,
-                        allowOperatorEditDrafts,
-                        requireClosingRemarks,
-                        pettyCashFloatAmount: Number(pettyCashFloatAmount) || DEFAULT_PETTY_CASH_FLOAT,
-                        defaultMeterCapacity: Number(defaultMeterCapacity) || 999999.99,
-                      },
-                      userProfile.uid,
-                      userProfile.displayName,
-                      effectiveRole,
-                      true
-                    ),
-                  'H. Modules updated by Super Admin.'
-                )
-              }
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-md"
+              data-testid="save-module-settings-btn"
+              disabled={saving || savingModules}
+              onClick={() => void handleSaveModuleSettings()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-violet-700 hover:bg-violet-800 rounded-md transition-colors disabled:opacity-60 whitespace-nowrap"
             >
-              <Save className="w-3.5 h-3.5" /> Save Module Settings
+              {savingModules ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                  Saving Module Settings...
+                </>
+              ) : (
+                <>
+                  <Save className="w-3.5 h-3.5" aria-hidden="true" />
+                  Save Module Settings
+                </>
+              )}
             </button>
           </div>
         </div>
+      )}
+
+      {/* Cloud Functions & Backend Mode — STRICTLY SUPER ADMIN ONLY */}
+      {activeTab === 'cloudFunctions' && isSuperAdmin && (
+        <CloudFunctionsPanel
+          stationId={stationId}
+          config={masterData.config}
+          userProfile={userProfile}
+          effectiveRole={effectiveRole}
+          onDataChanged={onDataChanged}
+          notify={notify}
+        />
       )}
 
       {/* I. General Settings */}
@@ -2172,9 +2697,11 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
                 },
               };
               setRoleModuleAccess(nextMatrix);
-              if (isAdminOrAbove && targetRole === 'admin' && moduleKey.startsWith('adminTab:') && moduleKey !== 'adminTab:modules') {
+              if (isAdminOrAbove && targetRole === 'admin' && moduleKey.startsWith('adminTab:')) {
                 const tabId = moduleKey.slice('adminTab:'.length) as AdminTabId;
-                setAdminTabVisibility((prev) => ({ ...prev, [tabId]: checked }));
+                if (!SUPER_ADMIN_ONLY_TABS.includes(tabId)) {
+                  setAdminTabVisibility((prev) => ({ ...prev, [tabId]: checked }));
+                }
               }
             };
 
@@ -2194,7 +2721,12 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
                   continue;
                 }
                 updatedForRole[row.key] = checked;
-                if (isAdminOrAbove && targetRole === 'admin' && row.adminTabId && row.adminTabId !== 'modules') {
+                if (
+                  isAdminOrAbove &&
+                  targetRole === 'admin' &&
+                  row.adminTabId &&
+                  !SUPER_ADMIN_ONLY_TABS.includes(row.adminTabId)
+                ) {
                   updatedAdminVis[row.adminTabId] = checked;
                 }
               }
@@ -2223,11 +2755,11 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
                         <p className="text-slate-500 mt-0.5 leading-relaxed">
                           {isSuperAdmin ? (
                             <>
-                              Enable or disable any Operational Screen or Admin Console module for <strong>Shift Operator</strong>, <strong>Supervisor / Manager</strong>, <strong>Owner</strong>, and <strong>Admin</strong>. <strong>Admin</strong> has full functional parity with Super Admin (including Report Configuration, System Error Log, and Reference Data Loader), with only <strong>H. Modules</strong> and <strong>Super Admin</strong> identity controls reserved exclusively for Super Admin.
+                              Enable or disable any Operational Screen or Admin Console module for <strong>Shift Operator</strong>, <strong>Supervisor / Manager</strong>, <strong>Owner</strong>, and <strong>Admin</strong>. <strong>H. Modules</strong>, <strong>Report Configuration (16 Reports)</strong>, and <strong>Super Admin</strong> identity controls are reserved exclusively for Super Admin.
                             </>
                           ) : (
                             <>
-                              As <strong>Admin</strong>, you have full functional parity with Super Admin across all modules and roles (<strong>Shift Operator</strong>, <strong>Supervisor / Manager</strong>, <strong>Owner</strong>, and <strong>Admin</strong>) except <strong>H. Modules</strong> and <strong>Super Admin</strong> identity controls, which are strictly reserved for Super Admin.
+                              As <strong>Admin</strong>, you can manage non-exclusive modules across <strong>Shift Operator</strong>, <strong>Supervisor / Manager</strong>, <strong>Owner</strong>, and <strong>Admin</strong>. <strong>H. Modules</strong>, <strong>Report Configuration (16 Reports)</strong>, and <strong>Super Admin</strong> identity controls are strictly reserved for Super Admin.
                             </>
                           )}
                         </p>
@@ -2739,8 +3271,8 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
         </div>
       )}
 
-      {/* Report Configuration (16 Reports) — Admin & Super Admin */}
-      {activeTab === 'reportConfig' && isAdminOrAbove && (
+      {/* Report Configuration (16 Reports) — STRICTLY SUPER ADMIN ONLY */}
+      {activeTab === 'reportConfig' && isSuperAdmin && (
         <ReportConfigurationPanel
           configs={masterData.reportConfigurations}
           userProfile={userProfile}
@@ -3910,6 +4442,8 @@ export const SuperAdminScreen: React.FC<SuperAdminScreenProps> = ({
           );
         }}
       />
+        </div>
+      </div>
     </div>
   );
 };
@@ -4305,8 +4839,8 @@ export const ReportConfigurationPanel: React.FC<ReportConfigurationPanelProps> =
   onNotify,
   onDataChanged,
 }) => {
-  // Respects user requirement: "Keep the fields editable for only super admin"
-  const canEditFields = canEditProtectedField(effectiveRole, 'report_config_fields');
+  const isSuperAdmin = effectiveRole === 'super_admin';
+  const canEditFields = isSuperAdmin && canEditProtectedField(effectiveRole, 'report_config_fields');
 
   const [selectedId, setSelectedId] = useState(configs[0]?.reportId || 'daily_sales');
   const currentSaved = configs.find((c) => c.reportId === selectedId) ?? configs[0];
@@ -4325,6 +4859,24 @@ export const ReportConfigurationPanel: React.FC<ReportConfigurationPanelProps> =
       setReason('');
     }
   }, [currentSaved]);
+
+  if (!isSuperAdmin) {
+    return (
+      <div
+        role="alert"
+        data-testid="report-config-access-denied"
+        className="bg-white border border-amber-200 rounded-lg p-6 flex items-start gap-3 text-sm text-amber-950"
+      >
+        <Lock className="w-5 h-5 shrink-0 mt-0.5 text-amber-700" aria-hidden="true" />
+        <div>
+          <div className="font-display font-bold">Access Denied — Report Configuration (Super Admin Only)</div>
+          <p className="text-xs text-amber-900 mt-1">
+            Report Configuration can only be viewed or modified by a Super Admin account.
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   const toggleRole = (role: UserRole) => {
     if (!canEditFields) return;
