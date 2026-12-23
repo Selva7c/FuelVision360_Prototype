@@ -149,7 +149,21 @@ Git commit messages are useful change clues, not independent proof that every de
 9. **Deployment:** verify hosting target, domain, HTTPS, release rollback and production environment separation.
 10. **Pilot:** run in parallel with existing Excel process for an agreed period; obtain station owner/accountant approval before the app becomes the system of record.
 
-## 10. Readiness decision
+## 10. Updated local test report supplied on 23 December 2026
+
+The project owner subsequently supplied a local test summary using Node.js 22.24.0, Temurin OpenJDK 25.0.5.1 LTS, firebase-tools 16.0.1 and @playwright/cli 0.1.22. Gates 1–6 were reported PASS; Gate 7 reported 45 unit tests PASS, one external workbook test SKIP/BLOCKED because 17.12.2026.xlsx was missing, and load tests 3/3 PASS; Gate 8 reported 16/16 PASS; Gate 9 reported 25/25 scenarios PASS against the named Firestore database; Gate 10 reported local browser E2E PASS; Gate 11 reported no critical/high findings but nine moderate transitive UUID findings in Functions; Gate 12 reported no likely secret leaks across 69 scanned files.
+
+These results are owner-supplied and not independently reproduced by this repository inspection. Gate 7 must be described as PASS WITH EXCEPTION, not a complete workbook pass. Local Gate 10 success does not resolve the hosted CI mismatch: the checked-in workflow still uses `npx playwright install --with-deps chromium`, while the prior hosted run reported that Playwright CLI expected `chrome-for-testing`. A fresh GitHub Actions run is required after correcting that step.
+
+## 11. Updated source-level audit findings
+
+A separate detailed report is in [04_PRODUCTION_READINESS_AUDIT.md](04_PRODUCTION_READINESS_AUDIT.md). The principal source-level findings are:
+- The bootstrap Super Admin email is hard-coded in frontend, Firestore Rules and Cloud Functions; replace the personal-account bootstrap bypass with controlled provisioning before production.
+- The hosted CI browser installation mismatch remains in `.github/workflows/ci.yml`.
+- Workbook test/reconciliation, live deployment, backup restore and station acceptance remain unverified.
+- Confirm whether any active station staff member is intentionally allowed to submit another user's draft retail shift; add explicit ownership/override tests.
+
+## 12. Readiness decision
 
 **Current decision: NOT YET APPROVED FOR PRODUCTION USE based on available evidence.**
 
